@@ -386,18 +386,20 @@ func TestReadDropsAGenerationThatDoesNotCoverItsSelection(t *testing.T) {
 // a real search that builds the vectors of the same files. Then the search
 // embeds nothing and takes no exclusive wait. Its check after the wait serves
 // the read. When the user ends the wait, the folder preparation serves the
-// text index (corpusStale).
+// text index (corpusStale). Each search of file:b/ runs from the folder on
+// ".", so the filter reads only the fixture path, not the temporary folder.
 func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 	requireTools(t)
-	// setup writes the folder, builds its text index, and returns the folder
-	// and its node.
-	setup := func(t *testing.T) (string, node) {
+	// setup writes the folder, makes it the current folder, builds its text
+	// index, and returns its node.
+	setup := func(t *testing.T) node {
 		t.Helper()
 		setTestUserCache(t)
 		folder := t.TempDir()
 		writeFileAt(t, folder, "a/a1.go", "package a\n// routes the request\n")
 		writeFileAt(t, folder, "b/b1.go", "package b\n// parses the first reply\n")
 		writeFileAt(t, folder, "b/b2.go", "package b\n// parses the second reply\n")
+		t.Chdir(folder)
 		if _, err := seek(t, "--lexical-only", "zqnone", folder); !errors.Is(err, errNoMatch) {
 			t.Fatalf("text index: %v", err)
 		}
@@ -405,20 +407,20 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		if err != nil || len(plans) != 1 {
 			t.Fatalf("plans=%d err=%v", len(plans), err)
 		}
-		return folder, plans[0]
+		return plans[0]
 	}
 
 	t.Run("wait", func(t *testing.T) {
-		folder, plan := setup(t)
+		plan := setup(t)
 		release := holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 		_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plan.cacheDir, lockShared)
 		acted := onLockWait(t, waiting, func() error { return nil }, release)
-		output, model, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:b/", folder)
+		output, model, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:b/", ".")
 		lockWaitActed(t, acted)
 		if err != nil {
 			t.Fatalf("search: %v\n%s", err, output)
 		}
-		want := []string{filepath.Join(folder, "b", "b1.go"), filepath.Join(folder, "b", "b2.go")}
+		want := []string{filepath.Join("b", "b1.go"), filepath.Join("b", "b2.go")}
 		if got := headerPaths(output); !slices.Equal(got, want) {
 			t.Fatalf("headers=%v, want %v", got, want)
 		}
@@ -428,7 +430,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 	})
 
 	t.Run("peer result", func(t *testing.T) {
-		folder, plan := setup(t)
+		plan := setup(t)
 		// The peer is a real search of the same cache. Its model holds its
 		// first embed call, so the peer holds the build lock while the
 		// vectors miss. Its model rejects every row, so it prints nothing
@@ -450,7 +452,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		peerDone := make(chan struct{})
 		go func() {
 			defer close(peerDone)
-			peerErr = seekRoot(t.Context(), t, peer.factory(), "zqalpha zqbeta file:b/", folder)
+			peerErr = seekRoot(t.Context(), t, peer.factory(), "zqalpha zqbeta file:b/", ".")
 		}()
 		t.Cleanup(func() { resume(); <-peerDone })
 		select {
@@ -490,7 +492,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		logs := installTestLogHandler(t, handler)
 		t.Cleanup(releaseShared)
 		onLockWait(t, handler.signaled, func() error { return nil }, releaseShared)
-		output, model, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:b/", folder)
+		output, model, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:b/", ".")
 		if window[1] < 0 || sharedErr != nil {
 			t.Fatalf("the search did not wait for the build of the peer, or the shared hold failed: %v", sharedErr)
 		}
@@ -503,7 +505,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		if embedded := slices.Compact(slices.Sorted(slices.Values(peer.unitPaths()))); !slices.Equal(embedded, []string{"b/b1.go", "b/b2.go"}) {
 			t.Fatalf("the peer embedded %v, want the two b/ files", embedded)
 		}
-		want := []string{filepath.Join(folder, "b", "b1.go"), filepath.Join(folder, "b", "b2.go")}
+		want := []string{filepath.Join("b", "b1.go"), filepath.Join("b", "b2.go")}
 		if got := headerPaths(output); !slices.Equal(got, want) {
 			t.Fatalf("headers=%v, want %v", got, want)
 		}
@@ -531,7 +533,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 	})
 
 	t.Run("interrupt", func(t *testing.T) {
-		folder, plan := setup(t)
+		plan := setup(t)
 		holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 		_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plan.cacheDir, lockShared)
 		waits := newLockWaits(t.Context())
@@ -546,7 +548,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		execution.query, execution.operands = qp, newDisplayOperands([]string{folder})
+		execution.query, execution.operands = qp, newDisplayOperands([]string{"."})
 		opened, err := (&folderNode{}).prepare(withLockWaits(t.Context(), waits), plan, execution)
 		lockWaitActed(t, acted)
 		if err != nil || opened.indexState != corpusStale {

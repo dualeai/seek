@@ -1119,8 +1119,7 @@ func TestUncommittedStageIsSwept(t *testing.T) {
 
 // TestKeptFileReadAloneNextTime makes the read of one dirty file fail with
 // EIO. The build publishes the rest with a pending manifest. So the next
-// search opens only that file (a delta) and does not build the committed
-// family again.
+// search opens only that file (a delta).
 func TestKeptFileReadAloneNextTime(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -1332,16 +1331,19 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 // files that one filtered search selects. The probe pass of the next estimate
 // of a search with no filter counts the vectors of every other file. A partial
 // generation does not count as present (semanticManifestPresent), and the
-// build embeds the files that it lacks.
+// build embeds the files that it lacks. The temporary folder of one CI runner
+// holds "f0", so an absolute operand made file:f0 match every file. So the
+// test searches "." from the fixture folder.
 func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
 	budgetFolder(t, root)
-	if _, _, err := stubSearch(t, payloadFar, "zqalpha file:f0", root); err != nil && !errors.Is(err, errNoMatch) {
+	t.Chdir(root)
+	if _, _, err := stubSearch(t, payloadFar, "zqalpha file:f0", "."); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatal(err)
 	}
-	plans, err := planCorpora(t.Context(), []string{root})
+	plans, err := planCorpora(t.Context(), []string{"."})
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
@@ -1363,16 +1365,20 @@ func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 // every file that the query selects. The first pass counts the vectors of
 // every file, and the probe pass adds nothing. So the search passes a budget
 // below the vectors of every file, and also a budget below its published size.
+// The temporary folder of one CI runner holds "f0", so an absolute operand
+// made file:f0 match every file. So the test searches "." from the fixture
+// folder.
 func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
 	budgetFolder(t, root)
+	t.Chdir(root)
 	const search = "zqalpha file:f0"
-	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
+	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatal(err)
 	}
-	plans, err := planCorpora(t.Context(), []string{root})
+	plans, err := planCorpora(t.Context(), []string{"."})
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
@@ -1396,12 +1402,12 @@ func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	// The budget adds half of the vectors of every file, so the first pass
 	// alone would stop this search.
 	t.Setenv(envCacheBudget, strconv.FormatInt(published+576_182, 10))
-	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
+	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatalf("second search under the budget: %v", err)
 	}
 	// The search builds nothing, so the cache cannot grow.
 	t.Setenv(envCacheBudget, strconv.FormatInt(published/2, 10))
-	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
+	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatalf("third search under a budget below the published size: %v", err)
 	}
 }

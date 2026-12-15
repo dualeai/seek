@@ -31,7 +31,9 @@ type semanticFileCandidate struct {
 // shard mapping. The read checked under the lock that the shards and the rows
 // hold the same index state. For a Git node, both then describe the same
 // bytes. A folder build reads each file once for Zoekt and once for the
-// vectors, so a save between the two reads makes them differ. On Kubernetes,
+// vectors, so a save between the two reads makes them differ. The two reads
+// can run at the same time. When both get the same bytes, the shards and the
+// rows agree, and the read serves that version of the file. On Kubernetes,
 // 1,500 candidates take 9 ms. A read of the same files from Git blobs takes
 // 98 ms, and a read from the disk takes 171 ms. A warm search of the
 // Kubernetes repository that uses the model takes about 150 ms less than with

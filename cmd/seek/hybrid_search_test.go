@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -838,10 +837,8 @@ func TestRunDefaultFolderJoinedSearchKeepsGuardedFileByName(t *testing.T) {
 		!strings.Contains(output, oneNameOnlyNotice) {
 		t.Fatalf("headers=%v, want %v and the name-only notice:\n%s", got, want, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") {
-			t.Fatalf("the guarded file gave %q", record.Message)
-		}
+	if shards, vectors, _, _ := repairWarnings(logs, 0); shards+vectors != 0 {
+		t.Fatalf("the guarded file gave %d shard and %d vector repairs", shards, vectors)
 	}
 
 	// The text index holds only the name: the exact term has no match there.
@@ -879,10 +876,10 @@ func TestEditDuringSearchShowsInTheNextSearch(t *testing.T) {
 }
 
 // TestFolderFileSavedDuringTheBuildIsATreeChange saves a folder file between
-// the two reads of one build: Zoekt indexes the old bytes and the vectors the
-// new ones. With a model that accepts every row, the search sees a tree
-// change, not index damage. It reads the node again and shows the vector hit
-// with the new text, with no damage warning.
+// the two reads of one build (writeFolderFileOnEachOpen): one read gets the
+// old bytes and the other the new ones. With a model that accepts every row,
+// the search sees a tree change, not index damage. It reads the node again and
+// shows the vector hit with the new text, with no damage warning.
 func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -894,23 +891,12 @@ func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 	after := "package sample\n// dispatches a requesT\n"
 	writeFileAt(t, folder, "semantic.go", before)
 	target := filepath.Join(folder, "semantic.go")
-	snapshot := filepath.Join(t.TempDir(), "snapshot.go")
-	writeFixtureFile(t, snapshot, before)
-	var opens atomic.Int32
-	realOpen := folderOpenFile
-	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
-		if filepath.Base(path) == "semantic.go" && opens.Add(1) == 1 {
-			// The first read gets the old bytes; the save lands before the
-			// second read.
-			file, err := realOpen(ctx, snapshot)
-			if err == nil {
-				writeFixtureFile(t, target, after)
-			}
-			return file, err
-		}
-		return realOpen(ctx, path)
-	}
-	t.Cleanup(func() { folderOpenFile = realOpen })
+	opens := 0
+	// The first open saves the new bytes; later opens read them.
+	writeFolderFileOnEachOpen(t, target, func(n int) (string, bool) {
+		opens = n
+		return after, n == 1
+	})
 	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatal(err)
@@ -920,20 +906,65 @@ func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 		for _, record := range logs.Records() {
 			t.Logf("log %s: %s", record.Level, record.Message)
 		}
-		t.Fatalf("want the vector hit with the new text (opens=%d):\n%s", opens.Load(), output)
+		t.Fatalf("want the vector hit with the new text (opens=%d):\n%s", opens, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") {
-			t.Fatalf("a save during the build was taken for damage: %s", record.Message)
-		}
+	// Two reads in the first build, and two in the build of the retry.
+	if opens != 4 {
+		t.Fatalf("opens=%d, want 4: the search reads the node again", opens)
+	}
+	if shards, vectors, _, _ := repairWarnings(logs, 0); shards+vectors != 0 {
+		t.Fatalf("a save during the build was taken for damage: %d shard and %d vector repairs", shards, vectors)
 	}
 }
 
+// writeFolderFileOnEachOpen replaces folderOpenFile for the folder file at
+// path, as a log or an autosave writes it. The nth open opens the file. Then,
+// when next(n) asks for a write, the hook renames the new content over path.
+// The open file keeps the bytes of the moment, and the next open gets the new
+// ones. The text read and the vector read of a build can run at the same time.
+// So a lock makes each open and its write run before the next open. The new
+// content must keep the size of the file, because the read keeps a file that
+// grew since the walk by name only. The hook runs on build goroutines, so it
+// returns an error and does not stop the test.
+func writeFolderFileOnEachOpen(t *testing.T, path string, next func(n int) (content string, write bool)) {
+	t.Helper()
+	temp := filepath.Join(t.TempDir(), "next")
+	var write sync.Mutex
+	opens := 0
+	realOpen := folderOpenFile
+	folderOpenFile = func(ctx context.Context, name string) (*os.File, error) {
+		if filepath.Base(name) != filepath.Base(path) {
+			return realOpen(ctx, name)
+		}
+		write.Lock()
+		defer write.Unlock()
+		file, err := realOpen(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		opens++
+		content, ok := next(opens)
+		if !ok {
+			return file, nil
+		}
+		err = os.WriteFile(temp, []byte(content), 0o644)
+		if err == nil {
+			err = os.Rename(temp, path)
+		}
+		if err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		return file, nil
+	}
+	t.Cleanup(func() { folderOpenFile = realOpen })
+}
+
 // TestFolderFileWrittenDuringEveryBuildKeepsTheNode writes a folder file
-// between the two reads of every build, as a log or an autosave does. The
-// model accepts every row, so the file would print if the search read its
-// rows. The retry sees the file change again, so the file gives no vector hit.
-// The node keeps its strict hit, with no damage warning and no skip.
+// between the two reads of every build (writeFolderFileOnEachOpen). The model
+// accepts every row, so the file would print if the search read its rows. The
+// retry sees the file change again, so the file gives no vector hit. The node
+// keeps its strict hit, with no damage warning and no skip.
 func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -941,30 +972,10 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	logs := captureTestLogs(t, slog.LevelWarn)
 	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\n// alpha beta\n")
-	writeFileAt(t, folder, "semantic.go", "package sample\n// version 0\n")
-	target := filepath.Join(folder, "semantic.go")
-	var opens atomic.Int32
-	realOpen := folderOpenFile
-	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
-		if filepath.Base(path) != "semantic.go" {
-			return realOpen(ctx, path)
-		}
-		// Each read gets the bytes of the moment, then the file changes.
-		file, err := realOpen(ctx, path)
-		if err == nil {
-			snapshot := filepath.Join(t.TempDir(), "snapshot.go")
-			content, readErr := io.ReadAll(file)
-			_ = file.Close()
-			if readErr != nil {
-				return nil, readErr
-			}
-			writeFixtureFile(t, snapshot, string(content))
-			writeFixtureFile(t, target, fmt.Sprintf("package sample\n// version %d\n", opens.Add(1)))
-			return realOpen(ctx, snapshot)
-		}
-		return nil, err
-	}
-	t.Cleanup(func() { folderOpenFile = realOpen })
+	writeFileAt(t, folder, "semantic.go", "package sample\n// version 0000\n")
+	writeFolderFileOnEachOpen(t, filepath.Join(folder, "semantic.go"), func(n int) (string, bool) {
+		return fmt.Sprintf("package sample\n// version %04d\n", n), true
+	})
 	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatalf("err=%v output:\n%s", err, output)
@@ -973,10 +984,8 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 		t.Fatalf("headers=%v, want %v: the node keeps its strict hit, and the file written during every build gives no vector hit:\n%s",
 			got, want, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") || strings.Contains(record.Message, "Skipped a search node") {
-			t.Fatalf("a file written during every build gave %q", record.Message)
-		}
+	if shards, vectors, skips, _ := repairWarnings(logs, 0); shards+vectors+skips != 0 {
+		t.Fatalf("a file written during every build gave repair warnings %d/%d/%d", shards, vectors, skips)
 	}
 }
 
@@ -1010,13 +1019,12 @@ func TestGitDirtyFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err=%v output:\n%s", err, output)
 	}
-	if got, want := headerPaths(output), []string{"strict.go"}; opens.Load() < 2 || !slices.Equal(got, want) {
+	// Two reads in the first build, and two in the build of the retry.
+	if got, want := headerPaths(output), []string{"strict.go"}; opens.Load() != 4 || !slices.Equal(got, want) {
 		t.Fatalf("headers=%v (opens=%d), want %v: the node keeps its strict hit, and the dirty file gives no vector hit:\n%s",
 			got, opens.Load(), want, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") || strings.Contains(record.Message, "Skipped a search node") {
-			t.Fatalf("a dirty file written during every build gave %q", record.Message)
-		}
+	if shards, vectors, skips, _ := repairWarnings(logs, 0); shards+vectors+skips != 0 {
+		t.Fatalf("a dirty file written during every build gave repair warnings %d/%d/%d", shards, vectors, skips)
 	}
 }

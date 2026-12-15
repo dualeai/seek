@@ -147,15 +147,14 @@ func TestDamagedVectorRowsAreRepairedOnce(t *testing.T) {
 }
 
 // TestDamagedRowsAreRepairedWhileAnotherFileChanges damages the rows of one
-// folder file while another file changes during every build. Each search sees
-// the tree change and reads the node again. The retry compares each file with
-// the published folder manifest (evidenceMismatch). So the changing file gives
-// no vector hit, and the unchanged file with damaged rows makes the vectors
-// rebuild. The next search finds the damaged file with no warning. The test
-// model accepts every row. So semantic.go and writer.log, which hold no query
-// word, print exactly when the search binds their rows. Both print in the
-// warm-up. writer.log prints in no search while it changes, and semantic.go
-// prints again after the repair.
+// folder file while another file grows at each open. A read of a file that
+// grew since the walk keeps it by name only (errFolderFileGrew), so writer.log
+// gets no rows and no mismatch. The first search repairs the shards, finds the
+// same mismatch on fresh shards, and unbinds the vectors. The second search
+// builds the new state with no warning. The test model accepts every row. So
+// semantic.go and writer.log, which hold no query word, print exactly when the
+// search binds their rows. Both print in the warm-up. writer.log prints in no
+// search while it grows, and semantic.go prints again after the repair.
 func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	requireTools(t)
 	home := setTestUserCache(t)
@@ -178,8 +177,8 @@ func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	if damageVectorRows(t, home, "semantic.go") == 0 {
 		t.Fatal("no row of semantic.go to damage")
 	}
-	// From now on, writer.log changes after each read, so every build reads
-	// it twice with different bytes.
+	// From now on, writer.log grows at each open, before the read. Each write
+	// makes it longer than any walk saw, with no lock needed.
 	var versions atomic.Int32
 	realOpen := folderOpenFile
 	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {

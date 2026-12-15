@@ -614,14 +614,15 @@ func TestRunRerankDoesNotStartScorerWhenCorpusPlanningFails(t *testing.T) {
 // model that cannot start. The factory error is a test value. Each shape
 // takes the model route: it asks for the model once and prints the strict
 // output byte for byte. A query of negations only gives the model no text, so
-// it never asks.
+// it never asks. Each search runs from the folder on ".", so file:strict reads
+// only the fixture path. The temporary folder holds the test name.
 func TestRunRerankFailingModelKeepsStrictOutputForEveryShape(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	t.Chdir(t.TempDir())
 	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\nfunc Alpha() {}\n// alpha beta gamma\n")
 	writeFileAt(t, folder, "relaxed.go", "package sample\n// alpha only\n")
+	t.Chdir(folder)
 
 	for pattern, wantFactoryCalls := range map[string]int32{
 		"alpha":                    1,
@@ -640,12 +641,12 @@ func TestRunRerankFailingModelKeepsStrictOutputForEveryShape(t *testing.T) {
 		"-file:missing":            0,
 	} {
 		t.Run(pattern, func(t *testing.T) {
-			baseline, err := seek(t, "--lexical-only", pattern, folder)
+			baseline, err := seek(t, "--lexical-only", pattern, ".")
 			if err != nil || baseline == "" {
 				t.Fatalf("lexical baseline=%q err=%v, want a strict match", baseline, err)
 			}
 			var factoryCalls atomic.Int32
-			got, err := seekWith(t, failingModelFactory(&factoryCalls), pattern, folder)
+			got, err := seekWith(t, failingModelFactory(&factoryCalls), pattern, ".")
 			if err != nil || got != baseline || factoryCalls.Load() != wantFactoryCalls {
 				t.Fatalf("a failing model changed the output: calls=%d err=%v\nwant=%q\ngot=%q",
 					factoryCalls.Load(), err, baseline, got)
