@@ -269,11 +269,14 @@ func TestBytecapFixtureSearchesToTheEnd(t *testing.T) {
 	}
 }
 
-// budgetFolder writes 41 Go files with 109,749 bytes of text into dir.
-func budgetFolder(t *testing.T, dir string) {
+// budgetFolder writes strict.go and docs more Go files into dir. With 1 doc the
+// folder has 2,472 bytes of text, and with 40 docs it has 109,749 bytes. A test
+// whose expected values do not depend on that size uses 1 doc, so the stub model
+// embeds far fewer rows.
+func budgetFolder(t *testing.T, dir string, docs int) {
 	t.Helper()
 	writeFileAt(t, dir, "strict.go", "package sample\n// alpha beta\n")
-	for i := range 40 {
+	for i := range docs {
 		writeFileAt(t, dir, fmt.Sprintf("f%02d.go", i),
 			"package sample\n// alpha lexical candidate "+strings.Repeat(fmt.Sprintf("word%d ", i), 400)+"\n")
 	}
@@ -309,7 +312,7 @@ func TestCacheBudgetCountsVectorBuild(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
-			budgetFolder(t, root)
+			budgetFolder(t, root, 1)
 			budgetGitKind(t, root, kind)
 			t.Chdir(t.TempDir())
 			if _, err := seek(t, "--lexical-only", "alpha beta", root); err != nil {
@@ -346,7 +349,7 @@ func TestCacheLedgerMatchesDirAfterVectorBind(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	folder := t.TempDir()
-	budgetFolder(t, folder)
+	budgetFolder(t, folder, 1)
 	t.Chdir(t.TempDir())
 	if _, err := seek(t, "--lexical-only", "alpha beta", folder); err != nil {
 		t.Fatal(err)
@@ -406,13 +409,13 @@ func TestOpportunisticGCKeepsCorporaOfTheCommand(t *testing.T) {
 }
 
 // TestCacheBudgetCountsCommittedChangeAfterHeadMove moves HEAD to a commit
-// with 2 MB of new text: the estimate counts it.
+// with 152 KB of new text: the estimate counts it.
 func TestCacheBudgetCountsCommittedChangeAfterHeadMove(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	repo := initGitRepo(t, "seed.go", "package sample\n// zqheadmovemarker\n")
 	gitRunIn(t, repo, "checkout", "-q", "-b", "big")
-	writeFileAt(t, repo, "big.txt", strings.Repeat("zqheadmovemarker some committed text\n", 56<<10))
+	writeFileAt(t, repo, "big.txt", strings.Repeat("zqheadmovemarker some committed text\n", 4<<10))
 	gitRunIn(t, repo, "add", ".")
 	gitRunIn(t, repo, "commit", "-q", "-m", "big")
 	gitRunIn(t, repo, "checkout", "-q", "-")
@@ -490,7 +493,7 @@ func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
 		t.Run(row.kind, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
-			budgetFolder(t, root)
+			budgetFolder(t, root, 40)
 			budgetGitKind(t, root, row.kind)
 			plans, err := planCorpora(context.Background(), []string{root})
 			if err != nil || len(plans) != 1 {
@@ -671,15 +674,6 @@ func TestFolderReaderTransientErrorDoesNotPublish(t *testing.T) {
 	}
 }
 
-// gitInitCommitAll makes dir a Git repository with all its files in one
-// commit.
-func gitInitCommitAll(t *testing.T, dir string) {
-	t.Helper()
-	initEmptyGitRepoNoRemoteAt(t, dir)
-	gitRunIn(t, dir, "add", ".")
-	gitRunIn(t, dir, "commit", "-q", "-m", "initial")
-}
-
 // budgetSearchFiles runs a search and counts the files that it prints.
 func budgetSearchFiles(t *testing.T, marker string, operands ...string) int {
 	t.Helper()
@@ -698,7 +692,7 @@ func TestCacheBudgetCleanAgainAfterDirtyBuildFits(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	gitInitCommitAll(t, root)
 	t.Chdir(t.TempDir())
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
@@ -793,7 +787,7 @@ func TestFolderReaderTransientErrorOnWarmFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	folder := t.TempDir()
-	budgetFolder(t, folder)
+	budgetFolder(t, folder, 1)
 	t.Chdir(t.TempDir())
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", folder); err != nil {
 		t.Fatal(err)
@@ -803,10 +797,10 @@ func TestFolderReaderTransientErrorOnWarmFolder(t *testing.T) {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
 	before := readStateFile(plans[0].cacheDir)
-	writeFileAt(t, folder, "f07.go", "package sample\n// alpha beta zqwarmtransient\n")
+	writeFileAt(t, folder, "f00.go", "package sample\n// alpha beta zqwarmtransient\n")
 	realOpen := folderOpenFile
 	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
-		if filepath.Base(path) == "f07.go" {
+		if filepath.Base(path) == "f00.go" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
 		return realOpen(ctx, path)
@@ -1224,7 +1218,7 @@ func TestCacheBudgetEstimatesAnOrphanBranch(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	gitInitCommitAll(t, root)
 	if _, err := seek(t, "--lexical-only", "alpha beta", root); err != nil {
 		t.Fatal(err)
@@ -1249,7 +1243,7 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 40)
 	gitInitCommitAll(t, root)
 	writeFileAt(t, root, "strict.go", "package sample\n// alpha beta dirty\n")
 	if _, err := seek(t, "--lexical-only", "alpha beta", root); err != nil {
@@ -1286,7 +1280,7 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
-			budgetFolder(t, root)
+			budgetFolder(t, root, 1)
 			budgetGitKind(t, root, kind)
 			if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 				t.Fatal(err)
@@ -1338,7 +1332,7 @@ func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 40)
 	t.Chdir(root)
 	if _, _, err := stubSearch(t, payloadFar, "zqalpha file:f0", "."); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatal(err)
@@ -1372,7 +1366,7 @@ func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 40)
 	t.Chdir(root)
 	const search = "zqalpha file:f0"
 	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
@@ -1420,7 +1414,7 @@ func TestCacheBudgetCountsTheChangedFilesOfABoundFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 		t.Fatal(err)
 	}
@@ -1451,7 +1445,7 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	gitInitCommitAll(t, root)
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 		t.Fatal(err)
