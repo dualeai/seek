@@ -105,7 +105,13 @@ func requireCompleteNativeIndex(t *testing.T, repoDir string, want []string) {
 	}
 }
 
+// TestNativeGitFullIndexesFixtureInventory builds a full index of four
+// commits: no file, 3 files, 40 files with loose objects, and the same files in
+// a pack. Each index holds every file. Each subtest adds its files to one
+// repository.
 func TestNativeGitFullIndexesFixtureInventory(t *testing.T) {
+	requireTools(t)
+	repoDir := initEmptyGitRepo(t)
 	for _, tc := range []struct {
 		name  string
 		files int
@@ -113,12 +119,10 @@ func TestNativeGitFullIndexesFixtureInventory(t *testing.T) {
 	}{
 		{name: "empty"},
 		{name: "small", files: 3},
-		{name: "packed", files: 40, pack: true},
 		{name: "loose", files: 40},
+		{name: "packed", files: 40, pack: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			requireTools(t)
-			repoDir := initEmptyGitRepo(t)
 			want := make([]string, 0, tc.files)
 			for i := range tc.files {
 				name := fmt.Sprintf("file-%03d.txt", i)

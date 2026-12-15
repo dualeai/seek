@@ -89,22 +89,8 @@ func TestCommittedGitStateEncodingAndDamage(t *testing.T) {
 // the full base, so a commit on top of it still takes the delta path.
 func TestPrepareNativeGitDeltaAcceptsLargeFullBase(t *testing.T) {
 	repoDir, paths, plan := prepareNativeDeltaFixture(t)
+	linkFamilyShards(t, plan.indexDir, false, 1, maxCommittedDeltaShards)
 	scan, err := scanFamily(plan.indexDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var source familyMember
-	for _, member := range scan.members {
-		if member.shard && !member.uncommitted {
-			source = member
-			break
-		}
-	}
-	if source.name == "" || !source.numbered || source.num != 0 {
-		t.Fatalf("base shard=%+v, want numbered shard zero", source)
-	}
-	linkCommittedShards(t, plan.indexDir, source, 1, maxCommittedDeltaShards)
-	scan, err = scanFamily(plan.indexDir)
 	if err != nil {
 		t.Fatal(err)
 	}

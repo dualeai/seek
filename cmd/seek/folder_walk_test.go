@@ -366,7 +366,7 @@ func TestFolderUnreadableFileInWarmFolderByName(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v, want one folder node", len(plans), err)
 	}
-	baseBefore := firstShardInfo(t, plans[0].indexDir)
+	baseBefore := firstShardInfo(t, plans[0].indexDir, false)
 	locked := f.path("folder/zqlockedname.txt")
 	writeFixtureFile(t, locked, "secret\n")
 	chmodUnreadableOrFatal(t, locked, 0)
@@ -376,7 +376,7 @@ func TestFolderUnreadableFileInWarmFolderByName(t *testing.T) {
 	}
 	// The delta indexes the file by name: no full rebuild. A delta keeps the
 	// base shard file; a full rebuild writes a new one.
-	if !os.SameFile(baseBefore, firstShardInfo(t, plans[0].indexDir)) {
+	if !os.SameFile(baseBefore, firstShardInfo(t, plans[0].indexDir, false)) {
 		t.Fatal("the delta failed and the search rebuilt the folder")
 	}
 }

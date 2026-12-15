@@ -206,12 +206,12 @@ func TestGitIndexCopyFollowsIndexAndTree(t *testing.T) {
 }
 
 // TestGitIndexCopyHeldDuringStatus holds the first git status of a capture,
-// the one on the private index copy. While it runs, the GC cannot evict the
-// corpus: Seek and Git (file descriptor 3) hold its .lock shared. A removal by
-// hand of the corpus folder while Git runs gives no wrong capture. The check
-// after the run sends the status to .git/index. The test compares inode
-// numbers: on macOS a stat of /dev/fd/3 gives another device number, so the
-// shell test -ef fails there.
+// the one on the private index copy (shimGate). While it runs, the GC cannot
+// evict the corpus: Seek and Git (file descriptor 3) hold its .lock shared. A
+// removal by hand of the corpus folder while Git runs gives no wrong capture.
+// The check after the run sends the status to .git/index. The test compares
+// inode numbers: on macOS a stat of /dev/fd/3 gives another device number, so
+// the shell test -ef fails there.
 func TestGitIndexCopyHeldDuringStatus(t *testing.T) {
 	requireGit(t)
 	for _, row := range []string{"gc", "removed by hand"} {
@@ -225,10 +225,11 @@ func TestGitIndexCopyHeldDuringStatus(t *testing.T) {
 			installGitShim(t, `if [ "$subcommand" = status ] && mkdir "$SEEK_TEST_MARKS/held" 2>/dev/null; then
   ls -iL /dev/fd/3 > "$SEEK_TEST_MARKS/fd3" 2>&1
   touch "$SEEK_TEST_MARKS/started"
-  seek_test_hold "$SEEK_TEST_MARKS/go" "$SEEK_TEST_MARKS/late"
+  read -r line < "$SEEK_TEST_MARKS/go"
 fi
 exec "$SEEK_TEST_REAL_GIT" "$@"
 `)
+			release := shimGate(t, filepath.Join(marks, "go"))
 			type result struct {
 				plans []node
 				err   error
@@ -258,11 +259,8 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 			} else if err := os.RemoveAll(cacheDir); err != nil {
 				t.Fatal(err)
 			}
-			writeFixtureFile(t, filepath.Join(marks, "go"), "")
+			release()
 			got := <-done
-			if _, err := os.Stat(filepath.Join(marks, "late")); err == nil {
-				t.Fatal("the held git status ran out of time")
-			}
 			if got.err != nil || len(got.plans) != 1 {
 				t.Fatalf("plans=%d err=%v, want one node", len(got.plans), got.err)
 			}
