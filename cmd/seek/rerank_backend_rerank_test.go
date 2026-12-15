@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -498,11 +499,12 @@ func TestLateOnRuntimeCacheLifecycle(t *testing.T) {
 	}
 }
 
-// TestInstalledAssetMarker installs a small asset and changes it in four ways.
-// A removed marker, or a file of the same bytes renamed over the path, makes
-// the next call install it again. A write in place whose marker the test makes
-// stays: the warm path reads the stat and the marker, never the content. A
-// frame with no checksum fails, because the install trusts the decoder's check.
+// TestInstalledAssetMarker checks installPrivateAsset with a small asset in
+// four cases. A removed marker, or a file of the same bytes renamed over the
+// path, makes the next call install it again. A write in place whose marker
+// the test makes stays: the warm path reads the stat and the marker, never the
+// content. A frame with no checksum fails, because the install trusts the
+// decoder's check.
 func TestInstalledAssetMarker(t *testing.T) {
 	payload := make([]byte, 64<<10)
 	for i := range payload {
@@ -617,19 +619,17 @@ func TestInstallSurvivesAFolderRemovedDuringTheWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "runtime", "key")
-	original := writePrivateAsset
-	t.Cleanup(func() { writePrivateAsset = original })
 	writes := 0
-	writePrivateAsset = func(f *os.File, compressed []byte, size int64) error {
+	write := func(f *os.File, compressed []byte, size int64) error {
 		writes++
 		if writes == 1 {
 			if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
 				return err
 			}
 		}
-		return original(f, compressed, size)
+		return writePrivateAsset(f, compressed, size)
 	}
-	path, err := installPrivateAsset(dir, "asset", compressed)
+	path, err := installPrivateAssetWith(dir, "asset", compressed, write)
 	if err != nil {
 		t.Fatalf("install after the folder was removed: %v", err)
 	}
@@ -675,7 +675,7 @@ func TestLateOnRuntimeCacheAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPath := filepath.Join(cache, rerankerDir, bundle.Version, bundle.SHA256, bundle.FileName)
+	wantPath := filepath.Join(lateOnRuntimeDir(cache, bundle), bundle.FileName)
 	extracted, err := os.Stat(wantPath)
 	if err != nil {
 		t.Fatalf("concurrent extraction left no runtime: %v", err)
@@ -1398,44 +1398,64 @@ func newTestLateOnModel(t *testing.T) *lateOnModel {
 	return lateOn
 }
 
-// heldBuildContext is the context of an encoder build that a test holds.
-// newLateOnRowEncoder and newLateOnCPUBuildEncoder read the context error
-// first, in the build of the model's lazy encoder. The first Err call closes
-// started and waits until release closes. So the build stays running for that
-// time.
+// heldBuildContext is the owner context of a model whose encoder build a test
+// holds (newHeldLateOnModel). Both newLateOnRowEncoder and
+// newLateOnCPUBuildEncoder read the context error first, in the build of the
+// model's lazy encoder.
+// After the test arms it, the first Err call closes started and waits until
+// release closes. So the build stays running for that time. Before that, Err
+// only reads the error, so the model can start.
 type heldBuildContext struct {
 	context.Context
+	armed   atomic.Bool
 	once    sync.Once
 	started chan struct{}
 	release chan struct{}
 }
 
 func (c *heldBuildContext) Err() error {
-	c.once.Do(func() {
-		close(c.started)
-		<-c.release
-	})
+	if c.armed.Load() {
+		c.once.Do(func() {
+			close(c.started)
+			<-c.release
+		})
+	}
 	return c.Context.Err()
 }
 
-// closeDuringBuild starts a call of model that builds an encoder for the index
-// build, and holds the build at its start (heldBuildContext). The encoder
-// builds with the model's context (lazy). So the test gives the held context to
-// the encoder that the call builds. That is the first one, or the build session
-// when the first one is built. It starts Close while it holds the build, then
-// lets the build go on. The call passed the closed check before Close, so it
-// must get its encoder. Close must wait for the build and close what it made.
-func closeDuringBuild(t *testing.T, model *lateOnModel) {
+// newHeldLateOnModel returns a new LateOn model whose owner context is a
+// heldBuildContext of parent, and that context. The caller closes the model.
+func newHeldLateOnModel(t *testing.T, parent context.Context) (*lateOnModel, *heldBuildContext) {
 	t.Helper()
-	ctx := &heldBuildContext{Context: t.Context(), started: make(chan struct{}), release: make(chan struct{})}
+	held := &heldBuildContext{Context: parent, started: make(chan struct{}), release: make(chan struct{})}
+	model, err := newLateOnSemanticModel(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateOn, ok := model.(*lateOnModel)
+	if !ok {
+		t.Fatalf("model type is %T, want *lateOnModel", model)
+	}
+	return lateOn, held
+}
+
+// closeDuringBuild starts a call of model that builds an encoder for the index
+// build, and holds the build at its start. held is the owner context of model
+// (newHeldLateOnModel), and each encoder builds with it (lazy). The test arms
+// it just before the call. The call builds the first encoder, or the build
+// session when the first one is built. The test starts Close while it holds
+// the build, then lets the build go on. The call passed the closed check
+// before Close, so it must get its encoder. Close must wait for the build and
+// close what it made.
+func closeDuringBuild(t *testing.T, model *lateOnModel, held *heldBuildContext) {
+	t.Helper()
 	target := model.first
 	select {
 	case <-model.first.ready:
 		target = model.build
 	default:
 	}
-	// No build of target started, so no goroutine reads its owner yet.
-	target.owner = ctx
+	held.armed.Store(true)
 	built := make(chan error, 1)
 	go func() {
 		encoder, err := model.semanticRowEncoder(t.Context(), false)
@@ -1445,9 +1465,9 @@ func closeDuringBuild(t *testing.T, model *lateOnModel) {
 		built <- err
 	}()
 	select {
-	case <-ctx.started:
+	case <-held.started:
 	case err := <-built:
-		t.Fatalf("the build ended before it read its context, so the test cannot hold it: err=%v", err)
+		t.Fatalf("the build ended before it read its owner context, so the test cannot hold it: err=%v", err)
 	}
 	closed := make(chan error, 1)
 	go func() { closed <- model.Close() }()
@@ -1456,7 +1476,7 @@ func closeDuringBuild(t *testing.T, model *lateOnModel) {
 	for !target.shut.Load() {
 		runtime.Gosched()
 	}
-	close(ctx.release)
+	close(held.release)
 	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
@@ -1498,22 +1518,22 @@ func TestLateOnModelCloseAtEachStage(t *testing.T) {
 		}
 	})
 	t.Run("close during the first build", func(t *testing.T) {
-		model := newTestLateOnModel(t)
-		closeDuringBuild(t, model)
+		model, held := newHeldLateOnModel(t, t.Context())
+		closeDuringBuild(t, model, held)
 		if model.first.value == nil || model.first.value.session != nil {
 			t.Fatal("Close did not close the encoder of the build in flight")
 		}
 	})
 	t.Run("close during the build session", func(t *testing.T) {
 		t.Setenv(envProvider, lateOnCPUProviderName)
-		model := newTestLateOnModel(t)
+		model, held := newHeldLateOnModel(t, t.Context())
 		if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
 			t.Fatal(err)
 		}
 		if !model.first.value.interactive {
 			t.Fatal("the first CPU session is not sized for one call")
 		}
-		closeDuringBuild(t, model)
+		closeDuringBuild(t, model, held)
 		if model.build.value == nil || model.build.value.session != nil {
 			t.Fatal("Close did not close the build session in flight")
 		}
@@ -1536,6 +1556,59 @@ func TestLateOnModelFirstEncoderOutlivesACanceledCaller(t *testing.T) {
 	encoder, err := model.semanticRowEncoder(t.Context(), true)
 	if err != nil || encoder == nil {
 		t.Fatalf("call after a canceled first call: encoder=%v err=%v, want an encoder", encoder, err)
+	}
+}
+
+// TestLateOnModelOwnerCancelEndsTheEncoderBuild cancels the owner context of a
+// model while the build of its first encoder runs (heldBuildContext). The call
+// that waits for that build gets the cancel. So the cancel of the command that
+// owns the model ends the encoder build.
+func TestLateOnModelOwnerCancelEndsTheEncoderBuild(t *testing.T) {
+	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
+	owner, cancel := context.WithCancel(t.Context())
+	model, held := newHeldLateOnModel(t, owner)
+	t.Cleanup(func() { _ = model.Close() })
+	held.armed.Store(true)
+	built := make(chan error, 1)
+	go func() {
+		_, err := model.semanticRowEncoder(t.Context(), false)
+		built <- err
+	}()
+	select {
+	case <-held.started:
+	case err := <-built:
+		t.Fatalf("the build ended before it read its owner context: err=%v", err)
+	}
+	cancel()
+	close(held.release)
+	if err := <-built; !errors.Is(err, context.Canceled) {
+		t.Fatalf("a call during a build whose owner ended: err=%v, want context.Canceled", err)
+	}
+}
+
+// TestLateOnModelBuildEncoderWithAnEndedContext pins the CPU provider and
+// builds both sessions. Then it asks for the build encoder with a canceled
+// context, 200 times. When both a result and the cancel are ready, the wait
+// (lazy.get) takes either one. Each call must give an encoder or an error. A
+// call with neither makes its caller use a nil encoder (SemanticCallCPUs).
+func TestLateOnModelBuildEncoderWithAnEndedContext(t *testing.T) {
+	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
+	t.Setenv(envProvider, lateOnCPUProviderName)
+	model := newTestLateOnModel(t)
+	t.Cleanup(func() { _ = model.Close() })
+	if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.semanticRowEncoder(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for call := range 200 {
+		encoder, err := model.semanticRowEncoder(canceled, false)
+		if encoder == nil && err == nil {
+			t.Fatalf("call %d with a canceled context: no encoder and no error", call)
+		}
 	}
 }
 

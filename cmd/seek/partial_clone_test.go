@@ -212,10 +212,11 @@ func newPartialClone(t *testing.T, extra ...string) string {
 }
 
 // TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs sums the committed
-// blobs of a partial clone that lacks one blob. ls-tree -l prints "BAD" as
-// the size of that blob, and the sum counts it 0, with and without the probe.
-// The estimate writes no missing-blob warning: the build writes it, with the
-// count of its own read.
+// blobs of a partial clone that lacks one blob. Without the probe, ls-tree -l
+// prints "BAD" as the size of that blob; with the probe, the batch finds it
+// missing. Both sums count it 0, and so does the sum of a commit range. The
+// estimate writes no missing-blob warning: the build writes it, with the count
+// of its own read.
 func TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs(t *testing.T) {
 	requireTools(t)
 	clone := newPartialClone(t)

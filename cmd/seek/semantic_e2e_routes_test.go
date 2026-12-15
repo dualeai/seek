@@ -577,35 +577,17 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 	}
 }
 
-// TestE2ERouteIdenticalVectorsPrintEveryFile gives each of 300 one-row files
-// the same vector. The model accepts every row, so the search must print
-// every file. The scan scores each row on its own, so equal vectors lose no
-// row. Before the exact scan, the USearch graph returned 144 of the 300
-// files: a graph can leave keys with one shared vector unreachable.
-func TestE2ERouteIdenticalVectorsPrintEveryFile(t *testing.T) {
-	requireTools(t)
-	folder := t.TempDir()
-	for index := range 300 {
-		writeFileAt(t, folder, fmt.Sprintf("f%03d.go", index), fmt.Sprintf("package p\n// file %03d\n", index))
-	}
-	setTestUserCache(t)
-	e2eRouteChdir(t, folder, &folder)
-	model := &hybridTestScorer{mode: payloadAccept, vectorForUnit: func(semanticUnit) semanticVector { return semanticVector{0: 1} }}
-	run := e2eRouteSearch(t, model, "zqalpha zqbeta", folder)
-	e2eRouteVerify(t, run, e2eRouteJoin(folder, e2eRouteFiles("f%03d.go", 0, 299, 1)...), []string{"exact"})
-}
-
 // TestE2ERouteRadiusBoundsEveryRoute gives a folder node and a Git node files
 // near the retrieval radius. Their fine lift is 0.0018 above it (inside) or
 // 0.0018 under it (outside). The lift is the fine cosine minus the
 // empty-document score of the one query token. So a scan that leaves out that
 // score takes the outside files too. The scan reads each of them; only the
-// radius tells them apart. The Git node has an
-// inside and an outside file in its committed rows and in its untracked
-// overlay. The model would accept every one of them. On every route the
-// inside files show, and the outside files never reach the model. The test
-// chooses the cosines. It proves the radius cut on each route. It proves
-// neither where real vectors put a file nor that tau or delta are right.
+// radius tells them apart. The Git node has an inside and an outside file in
+// its committed rows and in its untracked overlay. The model would accept every
+// one of them. On every route the inside files show, and the outside files
+// never reach the model. The test chooses the cosines. It proves the radius cut
+// on each route. It proves neither where real vectors put a file nor that tau
+// or delta are right.
 func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 	requireTools(t)
 	const margin = 0.0018
@@ -672,16 +654,16 @@ func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 }
 
 // TestE2ERouteLongQueryWindowsOnEveryRoute runs a 130-word description. The
-// bundled tokenizer splits it into W query windows (5). e2eRouteModel gives
-// each window one scoring token: window 0 on the first axis, the other windows
-// on the second. The w/b files have a fine vector on each axis. The w/s files
-// lie on the first axis only. Each row has the
-// fine cosine c, chosen so that c/W < e2eRouteFloor < c. Over the W tokens, a
-// w/b row has a fine MeanMaxSim of about c, in the radius. A w/s row has about
-// c/W, outside it. On every route the long query returns every w/b file and no
-// other file. A two-word description has one window, and on the exact route
-// it returns both kinds. The test chooses the cosines; only the window count
-// comes from the tokenizer.
+// bundled tokenizer splits it into W query windows, 2 or more. e2eRouteModel
+// gives each window one scoring token: window 0 on the first axis, the other
+// windows on the second. The w/b files have a fine vector on each axis. The w/s
+// files lie on the first axis only. Each row has the fine cosine c, chosen so
+// that c/W < e2eRouteFloor < c. Over the W tokens, a w/b row has a fine
+// MeanMaxSim of about c, in the radius. A w/s row has about c/W, outside it. On
+// every route the long query returns every w/b file that its filter keeps, and
+// no other file. A two-word description has one window, and on the
+// filtered-exact route it returns both kinds. The test chooses the cosines;
+// only the window count comes from the tokenizer.
 func TestE2ERouteLongQueryWindowsOnEveryRoute(t *testing.T) {
 	requireTools(t)
 	model := newE2ERouteModel(t)

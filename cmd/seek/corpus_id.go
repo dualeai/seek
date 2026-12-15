@@ -27,7 +27,7 @@ const (
 // gives every corpus of the kind a new name, which a new build fills. The GC
 // evicts the corpora of another key (evictForGC), and the budget counts
 // them until then. It is computed per call: tests change the build options and
-// the Zoekt version, and the hash costs about 1 µs.
+// the Zoekt version, and one key takes 0.5 to 0.8 µs.
 func corpusLayoutKey(kind corpusKind) string {
 	k := newCacheKey("seek-corpus-layout-v1").add("kind", string(kind)).add(corpusFormatParts()...)
 	if kind == corpusKindGit {

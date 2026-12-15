@@ -95,15 +95,20 @@ func withIndexWindow(ctx context.Context, nodes int) context.Context {
 
 // indexWindow is the window of a build under ctx: the window of its command,
 // or indexWindowBytes outside a command. A large-document window rotates at
-// it, a delta payload must stay below it, and a build slot takes two of it.
-// Every production build runs under runSearchCommand, so only tests that call
-// a build directly use indexWindowBytes.
+// it, a delta payload must stay below it, and a build slot takes two of it
+// (buildSlotWeight). Every production build runs under runSearchCommand, so
+// only tests that call a build directly use indexWindowBytes.
 func indexWindow(ctx context.Context) int64 {
 	if window, ok := ctx.Value(indexWindowKey{}).(int64); ok {
 		return window
 	}
 	return indexWindowBytes
 }
+
+// buildSlotWeight is the weight that a build under ctx takes from the build
+// slot (buildSlot). It is the two windows of its command: one for the lexical
+// and one for the semantic consumer.
+func buildSlotWeight(ctx context.Context) int64 { return 2 * indexWindow(ctx) }
 
 // documentContentLimit is the most content seek gives Zoekt for one document:
 // zoektShardFormatBytes, because one shard cannot hold more. Every reader sends

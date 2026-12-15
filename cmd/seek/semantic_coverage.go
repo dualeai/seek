@@ -14,13 +14,13 @@ import (
 
 // semanticDemand is the vector work that one search needs on one folder node. A
 // folder search embedded every file of the folder before it answered. A search
-// of content:X file:Y in a folder of 247 files (80 MB) embedded all 247 files.
-// No file matched file:Y, and the search ran 8 minutes 48 seconds on a loaded
-// host. Now a folder embeds only the files that the read can select
+// of content:X file:Y in a folder of 247 files (79.7 MiB) embedded all 247
+// files. No file matched file:Y, and the search ran 8 minutes 48 seconds on a
+// loaded host. Now a folder embeds only the files that the read can select
 // (nodeRowSelection), and a later search adds the files that it needs. A folder
 // node has no scope (planGitCorpus sets one for a Git node only), so the
-// query's filters alone bound the rows. The demand lives for one preparation
-// (folderNode.prepare).
+// query's filters alone bound the rows. A demand lives for one preparation
+// (folderNode.prepare) or one cache estimate (partialGenerationMisses).
 type semanticDemand struct {
 	plan     node
 	query    queryPlan
@@ -330,8 +330,8 @@ func (d *semanticDemand) supersetSelection(ctx context.Context, names []string) 
 // that q selects. A file-name atom and a file-name set stay. Every other atom
 // (content:, sym:, lang:, repo:, branch:) reads more than the name. It becomes
 // true where an even count of negations holds it, and false where an odd count
-// does. So each negation that holds it reads as true. lang: reads as true too:
-// a language comes from the content as well as the name.
+// does. So the map can only add files: -content:x selects every name. lang: is
+// in that list because a language comes from the content as well as the name.
 func semanticNameSuperset(q query.Q, positive bool) query.Q {
 	mapChildren := func(children []query.Q) []query.Q {
 		mapped := make([]query.Q, len(children))
@@ -361,8 +361,8 @@ func semanticNameSuperset(q query.Q, positive bool) query.Q {
 //
 // Each document gets the default category. Without a category, Add runs the
 // go-enry regular expressions on each name to find one. On a Kubernetes folder
-// of 31,245 files, a warm filtered search took 1.52 to 1.55 s with that step.
-// Without it, the search took 0.58 to 0.60 s. The category changes only the
+// of 31,245 files, a warm filtered search took 1.523 to 1.549 s with that step.
+// Without it, the search took 0.583 to 0.600 s. The category changes only the
 // rank, and the selection reads only the names of the matches.
 func nameShard(names []string) (zoekt.Searcher, error) {
 	builder, err := index.NewShardBuilder(nil)

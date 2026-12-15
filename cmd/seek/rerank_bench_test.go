@@ -7,13 +7,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 // seekBenchmarkBinaryEnv names the seek executable that BenchmarkCLIProcess
@@ -84,8 +83,14 @@ func BenchmarkCLIProcess(b *testing.B) {
 	if err != nil || len(output) == 0 {
 		b.Fatalf("warm seek %q: output=%q err=%v", lexicalArgs, output, err)
 	}
-	if _, err := os.Stat(filepath.Join(lexicalCache, "reranker")); !os.IsNotExist(err) {
-		b.Fatalf("lexical-only search initialized the re-ranker: %v", err)
+	bundle, err := lateOnRuntimeForPlatform()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, dir := range []string{lateOnModelDir(lexicalCache), lateOnRuntimeDir(lexicalCache, bundle)} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			b.Fatalf("lexical-only search initialized the re-ranker at %s: %v", dir, err)
+		}
 	}
 	output, err = runSeekBenchmarkCommand(
 		b.Context(), binary, semanticCache, fixture, ineligibleArgs, false,
@@ -135,16 +140,24 @@ func BenchmarkCLIProcess(b *testing.B) {
 			// what "first use" measures. Keep reranker/coreml: it holds the
 			// compiled Core ML model and the provider verdict. A new compile in
 			// each iteration would measure the Core ML compiler, not Seek.
-			entries, err := os.ReadDir(filepath.Join(semanticCache, "reranker"))
-			if err != nil && !os.IsNotExist(err) {
+			if _, err := os.Stat(lateOnModelDir(semanticCache)); err != nil {
+				b.Fatalf("no unpacked model to remove: %v", err)
+			}
+			entries, err := os.ReadDir(filepath.Join(semanticCache, rerankerDir))
+			if err != nil {
 				b.Fatal(err)
 			}
 			for _, entry := range entries {
 				if entry.Name() == "coreml" {
 					continue
 				}
-				if err := os.RemoveAll(filepath.Join(semanticCache, "reranker", entry.Name())); err != nil {
+				if err := os.RemoveAll(filepath.Join(semanticCache, rerankerDir, entry.Name())); err != nil {
 					b.Fatal(err)
+				}
+			}
+			for _, dir := range []string{lateOnModelDir(semanticCache), lateOnRuntimeDir(semanticCache, bundle)} {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					b.Fatalf("the first use keeps %s: %v", dir, err)
 				}
 			}
 			b.StartTimer()
@@ -159,7 +172,9 @@ func BenchmarkCLIProcess(b *testing.B) {
 		// No other benchmark measures this cost.
 		for b.Loop() {
 			b.StopTimer()
-			removeProviderVerdicts(b, semanticCache)
+			if removed := removeProviderVerdicts(b, semanticCache); removed == 0 && lateOnProviderHasAccelerator {
+				b.Fatal("no provider verdict to remove, so the search would run no provider check")
+			}
 			b.StartTimer()
 			mustRunSeekBenchmark(b, binary, semanticCache, fixture, eligibleArgs)
 		}
@@ -249,8 +264,10 @@ func benchmarkLateOnScoring(b *testing.B, documentCount int) {
 }
 
 // BenchmarkSemanticModelPass100k measures the production indexing scheduler
-// with a fixed set of prepared model rows. Setup, model creation, and one warm
-// provider call stay outside the timer. The timed pass includes input packing,
+// with a fixed set of prepared model rows. Each pass gets the live resources of
+// a command and the model's call cost. So the calls wait at the CPU gate, as
+// in a build. Setup, model creation, and one warm provider call stay outside
+// the timer. The timed pass includes input packing,
 // model inference, and the production fine vector calculation.
 func BenchmarkSemanticModelPass100k(b *testing.B) {
 	b.Setenv("SEEK_CACHE_DIR", b.TempDir())
@@ -295,13 +312,9 @@ func BenchmarkSemanticModelPass100k(b *testing.B) {
 		close(batches)
 		encoded := make(chan semanticEncodedBatch)
 		ctx, cancel := context.WithCancel(b.Context())
+		resources := liveSearchResources().withModelCallCost(callCPUs)
 		b.StartTimer()
-		go encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-			now:             time.Now,
-			effectiveCPUs:   func() int { return runtime.GOMAXPROCS(0) },
-			availableMemory: semanticHostAvailableMemory,
-			callCPUs:        callCPUs,
-		})
+		go encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, resources)
 		completed := 0
 		var modelErr error
 		for batch := range encoded {
@@ -378,7 +391,7 @@ func BenchmarkLateOnRuntimeCache(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
-			if err := os.RemoveAll(filepath.Join(cache, "reranker")); err != nil {
+			if err := os.RemoveAll(filepath.Join(cache, rerankerDir)); err != nil {
 				b.Fatal(err)
 			}
 			b.StartTimer()
@@ -532,28 +545,22 @@ func runSeekBenchmarkCommand(
 }
 
 // removeProviderVerdicts deletes every recorded provider verdict under the
-// cache and keeps the compiled models beside them. So the next run repeats
-// the provider check but not the Core ML compile.
-func removeProviderVerdicts(b *testing.B, cacheDir string) {
+// re-ranker folder of the cache and keeps the compiled models beside them. So
+// the next run repeats the provider check but not the Core ML compile. It
+// returns the count of verdicts that it removed. The file name is a literal:
+// only the darwin/arm64 build declares it.
+func removeProviderVerdicts(b *testing.B, cacheDir string) int {
 	b.Helper()
-	root := filepath.Join(cacheDir, "reranker", "coreml")
-	formats, err := os.ReadDir(root)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return
+	removed := 0
+	err := filepath.WalkDir(filepath.Join(cacheDir, rerankerDir), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || entry.Name() != "provider-verdict" {
+			return err
 		}
+		removed++
+		return os.Remove(path)
+	})
+	if err != nil && !os.IsNotExist(err) {
 		b.Fatal(err)
 	}
-	for _, format := range formats {
-		keys, err := os.ReadDir(filepath.Join(root, format.Name()))
-		if err != nil {
-			b.Fatal(err)
-		}
-		for _, key := range keys {
-			verdict := filepath.Join(root, format.Name(), key.Name(), "provider-verdict")
-			if err := os.Remove(verdict); err != nil && !os.IsNotExist(err) {
-				b.Fatal(err)
-			}
-		}
-	}
+	return removed
 }

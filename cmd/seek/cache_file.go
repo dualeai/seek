@@ -25,10 +25,10 @@ func retryEINTR(call func() error) error {
 }
 
 // barrierOrFsync runs the sync call barrier. When the file system does not
-// implement it, it runs the plain fsync(2) call fsync. SMB, NFS, and FUSE
-// return ENOTSUP, ENOTTY, or EINVAL for such a call, and Go's File.Sync falls
-// back the same way. A cache on such a file system then stays usable. Both
-// calls retry EINTR.
+// implement it, it runs the plain fsync(2) call fsync. On SMB, NFS, and FUSE
+// such a call can fail with ENOTSUP, ENOTTY, or EINVAL. Go's File.Sync falls
+// back to fsync(2) on ENOTSUP for the same reason. A cache on such a file
+// system then stays usable. Both calls retry EINTR.
 func barrierOrFsync(barrier, fsync func() error) error {
 	err := retryEINTR(barrier)
 	if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EINVAL) {
@@ -114,9 +114,10 @@ func cacheTempBase(name string) (string, bool) {
 }
 
 // touchCacheMarker sets the modification time of the empty marker at path to
-// now: the eviction reads it as the time of use. It makes the marker when it is
-// missing. An empty file is whole when it exists, so it needs no temporary
-// file.
+// now. It makes the marker when it is missing. The GC reads the time of a
+// corpus's use (corpusUsedPath) and of the last GC (gcStampPath); other
+// readers need only the marker to exist. An empty file is whole when it
+// exists, so it needs no temporary file.
 func touchCacheMarker(path string) error {
 	now := time.Now()
 	err := os.Chtimes(path, now, now)
@@ -151,7 +152,7 @@ func mkdirCache(dir string, perm os.FileMode) error {
 // device, inode, mtime, and ctime sees the same file (the caller keeps the size
 // and compares it too). A write, a truncate, a chmod, a link, or a rename over
 // the path changes one of them. A user process cannot set the ctime back. The
-// semantic manifest stores it as "check": the JSON names stay.
+// semantic manifest stores the stamp of its rows file (RowsCheck).
 type fileStamp struct {
 	Device  uint64 `json:"device"`
 	Inode   uint64 `json:"inode"`

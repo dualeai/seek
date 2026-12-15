@@ -623,7 +623,7 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 				defer runtime.GOMAXPROCS(prev)
 			}
 			logs := captureTestLogs(t, slog.LevelWarn)
-			plans, err := planCorpora(t.Context(), []string{filepath.Join(parent, tc.operand)})
+			plans, err := planCorpora(withCommandWarnings(t.Context()), []string{filepath.Join(parent, tc.operand)})
 			if _, statErr := os.Stat(late); statErr == nil {
 				t.Fatal("the parent's git status ended before the child's git status ran: the child did not join at the parent's git ls-files end")
 			}

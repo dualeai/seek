@@ -51,10 +51,43 @@ func TestWriteCacheFileAtomic(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
 				t.Fatalf("file = %q (err %v), want %q", got, err, tc.want)
 			}
-			if left, _ := filepath.Glob(filepath.Join(dir, "*"+cacheTempInfix+"*")); len(left) != 0 {
-				t.Fatalf("temporary files left: %v", left)
-			}
+			requireOnlyFile(t, dir, stateFile)
 		})
+	}
+}
+
+// requireOnlyFile fails unless dir holds name and nothing else. So it finds a
+// temporary file that a writer left, whatever the shape of its name.
+func requireOnlyFile(t *testing.T, dir, name string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != name {
+		names := make([]string, len(entries))
+		for i, entry := range entries {
+			names[i] = entry.Name()
+		}
+		t.Fatalf("the folder holds %v, want only %s", names, name)
+	}
+}
+
+// TestCacheTempNameNamesItsRecord captures the temporary file that
+// writeCacheFileAtomic writes. The file is in the folder of the record, and
+// the collector reads the name of the record from its name (cacheTempBase). So
+// the GC keeps a young temporary file of a held name and removes an aged one.
+func TestCacheTempNameNamesItsRecord(t *testing.T) {
+	dir := t.TempDir()
+	var tmp string
+	if err := writeCacheFileAtomic(dir, stateFile, 0o600, publishReplace, func(f *os.File) error {
+		tmp = f.Name()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if base, ok := cacheTempBase(filepath.Base(tmp)); filepath.Dir(tmp) != dir || !ok || base != stateFile {
+		t.Fatalf("temporary file %s gives the record %q (ok %t), want %s in %s", tmp, base, ok, stateFile, dir)
 	}
 }
 
@@ -85,9 +118,7 @@ func TestWriteCacheFileConcurrentWriters(t *testing.T) {
 	if err != nil || !values[string(got)] {
 		t.Fatalf("record is not one whole value: %d bytes, err %v", len(got), err)
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, bm25StatsFile+cacheTempInfix+"*")); len(left) != 0 {
-		t.Fatalf("temp files left: %v", left)
-	}
+	requireOnlyFile(t, dir, bm25StatsFile)
 }
 
 // TestWriteCacheFileModeUnderNarrowUmask writes a record under a umask that
@@ -111,8 +142,8 @@ func TestWriteCacheFileModeUnderNarrowUmask(t *testing.T) {
 }
 
 // TestFileStampNameFollowsTheFile checks that the stamp name of a file stays
-// while the file stays, and changes when a write changes its size or its
-// times.
+// while the file stays. It changes after a write that changes the size, with
+// the modification time set one second later.
 func TestFileStampNameFollowsTheFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(path, []byte("one"), 0o600); err != nil {
@@ -144,8 +175,8 @@ func TestFileStampNameFollowsTheFile(t *testing.T) {
 
 // TestBarrierOrFsyncFallsBackAndRetries gives barrierOrFsync a barrier that a
 // signal stops once and that the file system does not implement. Its fsync also
-// stops once for a signal. The sync retries each EINTR and ends with fsync. An
-// other barrier error returns as is, with no fsync.
+// stops once for a signal. The sync retries each EINTR and ends with fsync.
+// Another barrier error (EIO) returns as is, with no fsync.
 func TestBarrierOrFsyncFallsBackAndRetries(t *testing.T) {
 	for _, unsupported := range []error{syscall.ENOTSUP, syscall.ENOTTY, syscall.EINVAL} {
 		barriers, fsyncs := 0, 0

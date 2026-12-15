@@ -44,11 +44,11 @@ var processProviderPin = os.Getenv(envProvider)
 // Without the error, the test would run that provider with no sign of it.
 //
 // The start builds the query encoder and then the index-build encoder, under a
-// context that no test cancels. The model keeps the error of its first encoder
-// build for its life (semanticRowEncoder). So a lazy build in a test whose
-// context ends would break the model for every later test. The query encoder
-// comes first, as in a search command, so the CPU sessions get the thread
-// counts of a search.
+// context that no test cancels. Each build reads the unpacked model in the
+// cache root of the test that starts the model, and a later test has another
+// cache root. The model keeps the error of its first encoder build for its
+// life (semanticRowEncoder). The query encoder comes first, as in a search
+// command, so the CPU sessions get the thread counts of a search.
 //
 // Only a started model stays. A start that fails returns its error, for
 // example in a test whose cache root is not usable. The next call starts

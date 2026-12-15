@@ -1,14 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
-	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/sourcegraph/zoekt/query"
 )
 
 // TestLazyFolderVectorsMatchAFullGeneration searches a folder with filters
@@ -250,11 +252,93 @@ func TestSemanticNameSupersetHoldsTheSelection(t *testing.T) {
 	}
 }
 
+// TestCoversNeedsEachSelectedFile checks covers on sets written by hand. A
+// full generation (nil) covers every selection. No generation (an empty set)
+// covers only an empty selection. A partial generation covers a selection of
+// its own files, and never every file (a nil selection).
+func TestCoversNeedsEachSelectedFile(t *testing.T) {
+	set := func(names ...string) map[string]struct{} {
+		files := map[string]struct{}{}
+		for _, name := range names {
+			files[name] = struct{}{}
+		}
+		return files
+	}
+	for _, test := range []struct {
+		name              string
+		covered, selected map[string]struct{}
+		want              bool
+	}{
+		{name: "full generation, every file", want: true},
+		{name: "full generation, one file", selected: set("a"), want: true},
+		{name: "no generation, every file", covered: set(), want: false},
+		{name: "no generation, no file", covered: set(), selected: set(), want: true},
+		{name: "partial, its own file", covered: set("a", "b"), selected: set("a"), want: true},
+		{name: "partial, another file", covered: set("a"), selected: set("a", "c"), want: false},
+		{name: "partial, every file", covered: set("a"), want: false},
+	} {
+		if got := covers(test.covered, test.selected); got != test.want {
+			t.Errorf("%s: covers=%t, want %t", test.name, got, test.want)
+		}
+	}
+}
+
+// TestSemanticNamesWithoutRows gives names in walk order and rows in the same
+// order, as a folder build makes them. The result is the names that no row
+// holds, in order. A file with more than one row is one name.
+func TestSemanticNamesWithoutRows(t *testing.T) {
+	rows := []semanticUnit{{path: "a"}, {path: "a"}, {path: "c"}}
+	if got := semanticNamesWithoutRows([]string{"a", "b", "c", "d"}, rows); !slices.Equal(got, []string{"b", "d"}) {
+		t.Fatalf("names without rows=%v, want [b d]", got)
+	}
+	if got := semanticNamesWithoutRows([]string{"a"}, nil); !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("names without rows of no row=%v, want [a]", got)
+	}
+	if got := semanticNamesWithoutRows(nil, rows); got != nil {
+		t.Fatalf("names without rows of no name=%v, want nil", got)
+	}
+}
+
+// TestSemanticNameSupersetKeepsOnlyNameAtoms maps filters to filters of names,
+// as supersetSelection does. A file: atom stays. An atom that reads more than
+// the name becomes true under an even count of negations, and false under an
+// odd count. So the map can only add files. The wanted filters are written by
+// hand.
+func TestSemanticNameSupersetKeepsOnlyNameAtoms(t *testing.T) {
+	parse := func(source string) query.Q {
+		t.Helper()
+		parsed, err := query.Parse(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	every := &query.Const{Value: true}
+	for _, test := range []struct {
+		filter string
+		want   query.Q
+	}{
+		{filter: "file:a content:x", want: parse("file:a")},
+		{filter: "-file:a", want: parse("-file:a")},
+		{filter: "-file:a -content:x", want: parse("-file:a")},
+		{filter: "content:x", want: every},
+		{filter: "-content:x", want: every},
+		{filter: "lang:go", want: every},
+		{filter: "file:a or content:x", want: every},
+		{filter: "-(file:a content:x)", want: every},
+	} {
+		got := query.Simplify(semanticNameSuperset(parse(test.filter), true))
+		if got.String() != query.Simplify(test.want).String() {
+			t.Errorf("%s: name filter %s, want %s", test.filter, got, test.want)
+		}
+	}
+}
+
 // TestReadDropsAGenerationThatDoesNotCoverItsSelection binds a partial
-// generation that holds a/a1.go only, then reads the node for file:a/, which
-// selects a/a1.go and a/a2.go. The read must drop the generation: it gives
-// no vector hit and keeps a/a2.go a strict hit with content, not a name-only
-// file.
+// generation that holds a/a1.go only. The folder preparation of a search of
+// a/a1.go gives the node. The test reads that node for file:a/, which selects
+// a/a1.go and a/a2.go. The read must drop the generation: it gives no vector
+// hit and keeps a/a2.go a strict hit with content, not a name-only file.
 func TestReadDropsAGenerationThatDoesNotCoverItsSelection(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -268,17 +352,20 @@ func TestReadDropsAGenerationThatDoesNotCoverItsSelection(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	plan := plans[0]
-	built := readStateFile(plan.cacheDir)
-	node := openedNode{
-		plan:       plan,
-		indexState: corpusSearchable,
-		version: func() (string, string, bool) {
-			return built, plan.folderSemanticSource(built), built != ""
-		},
-		repair: &nodeRepair{},
-	}
+	// The preparation of the search that built the generation gives the
+	// node. Its check finds a/a1.go covered and leaves a warm read, which the
+	// test closes, so the read of file:a/ opens its own.
 	execution := testSemanticSearchExecution(t, modelFactory(&hybridTestScorer{mode: payloadAccept}))
+	execution.operands = newDisplayOperands([]string{folder})
+	if execution.query, err = planQuery("zqalpha zqbeta file:a/a1", semanticSearch); err != nil {
+		t.Fatal(err)
+	}
+	node, err := (&folderNode{}).prepare(t.Context(), plans[0], execution)
+	if err != nil || node.indexState != corpusSearchable || node.warm == nil {
+		t.Fatalf("prepare: state=%v warm=%t err=%v, want a covered node", node.indexState, node.warm != nil, err)
+	}
+	node.warm.close()
+	node.warm, node.repair = nil, &nodeRepair{}
 	qp, err := planQuery("zqalpha zqbeta file:a/", semanticSearch)
 	if err != nil {
 		t.Fatal(err)
@@ -307,8 +394,12 @@ func TestReadDropsAGenerationThatDoesNotCoverItsSelection(t *testing.T) {
 // TestFolderSearchWaitsForAPeerThatBuildsItsVectors holds the build lock of a
 // folder, as a peer process that builds its vectors does. The text index of the
 // folder holds the walk state, and its vectors miss. A filtered search waits
-// for that build with a shared hold, then builds the vectors of its files. When
-// the user ends the wait, the folder serves its text index (corpusStale).
+// for that build with a shared hold. When the peer publishes no vectors, the
+// search builds the vectors of its files. In the peer-result case, the peer is
+// a real search that builds the vectors of the same files. Then the search
+// embeds nothing and takes no exclusive wait. Its check after the wait serves
+// the read. When the user ends the wait, the folder preparation serves the
+// text index (corpusStale).
 func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 	requireTools(t)
 	// setup writes the folder, builds its text index, and returns the folder
@@ -351,26 +442,79 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 
 	t.Run("peer result", func(t *testing.T) {
 		folder, plan := setup(t)
-		cacheRoot := os.Getenv(envCacheDir)
-		// A peer with a cache of its own builds the vectors of the search.
-		// At the wait the test publishes its corpus files into this cache,
-		// as the peer's build would, and releases the build lock.
-		t.Setenv(envCacheDir, t.TempDir())
-		if _, _, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:b/", folder); err != nil {
-			t.Fatal(err)
+		// The peer is a real search of the same cache. Its model holds its
+		// first embed call, so the peer holds the build lock while the
+		// vectors miss. Its model rejects every row, so it prints nothing
+		// into the output of the waiting search.
+		embedding, proceed := make(chan struct{}), make(chan struct{})
+		peer := observeModel(&hybridTestScorer{mode: payloadReject})
+		var started sync.Once
+		peer.embed = func(ctx context.Context, _ []semanticUnit) error {
+			started.Do(func() { close(embedding) })
+			select {
+			case <-proceed:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		peerPlans, err := planCorpora(t.Context(), []string{folder})
-		if err != nil || len(peerPlans) != 1 {
-			t.Fatalf("peer plans=%d err=%v", len(peerPlans), err)
+		resume := sync.OnceFunc(func() { close(proceed) })
+		var peerErr error
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			peerErr = seekRoot(t.Context(), t, peer.factory(), "zqalpha zqbeta file:b/", folder)
+		}()
+		t.Cleanup(func() { resume(); <-peerDone })
+		select {
+		case <-embedding:
+		case <-peerDone:
+			t.Fatalf("the peer ended before its first embed call: %v", peerErr)
 		}
-		t.Setenv(envCacheDir, cacheRoot)
-		release := holdLock(t, buildLock, plan.cacheDir, lockExclusive)
-		logs, waiting := signalLockWait(t, slog.LevelDebug, buildLock, plan.cacheDir, lockShared)
-		acted := onLockWait(t, waiting, func() error { return copyCorpusFiles(peerPlans[0].cacheDir, plan.cacheDir) }, release)
+		// The act runs in the goroutine of the waiting search, at its wait
+		// line. So that search stays in its wait until the peer returns, and
+		// each record in the window of the act is the peer's. Then the act
+		// holds the build lock shared, as a second waiter that checks the
+		// peer's result does. A search that does not serve the peer's result
+		// waits for the build lock exclusive. The signal at that wait line
+		// ends the shared hold, and the record count shows the wait.
+		var shared *lockHold
+		var sharedErr error
+		releaseShared := sync.OnceFunc(func() {
+			if shared != nil {
+				shared.release()
+			}
+		})
+		window := [2]int{-1, -1}
+		handler := &testLogHandler{
+			recorder: &testLogRecorder{}, minLevel: slog.LevelDebug,
+			signal: buildLock.waitEX, signalLock: buildLock.path(plan.cacheDir), signaled: make(chan struct{}, 1),
+		}
+		handler.action, handler.act = buildLock.waitSH, sync.OnceFunc(func() {
+			window[0] = len(handler.recorder.Records())
+			resume()
+			<-peerDone
+			window[1] = len(handler.recorder.Records())
+			var ok bool
+			if shared, ok, sharedErr = buildLock.try(plan.cacheDir, lockShared); sharedErr == nil && !ok {
+				sharedErr = errors.New("the build lock is held after the peer returned")
+			}
+		})
+		logs := installTestLogHandler(t, handler)
+		t.Cleanup(releaseShared)
+		onLockWait(t, handler.signaled, func() error { return nil }, releaseShared)
 		output, model, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:b/", folder)
-		lockWaitActed(t, acted)
+		if window[1] < 0 || sharedErr != nil {
+			t.Fatalf("the search did not wait for the build of the peer, or the shared hold failed: %v", sharedErr)
+		}
+		if !errors.Is(peerErr, errNoMatch) {
+			t.Fatalf("peer: %v", peerErr)
+		}
 		if err != nil {
 			t.Fatalf("search: %v\n%s", err, output)
+		}
+		if embedded := slices.Compact(slices.Sorted(slices.Values(peer.unitPaths()))); !slices.Equal(embedded, []string{"b/b1.go", "b/b2.go"}) {
+			t.Fatalf("the peer embedded %v, want the two b/ files", embedded)
 		}
 		want := []string{filepath.Join(folder, "b", "b1.go"), filepath.Join(folder, "b", "b2.go")}
 		if got := headerPaths(output); !slices.Equal(got, want) {
@@ -382,9 +526,16 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		// The check before the wait loads the shards and misses. The check
 		// after it loads them again and hits, and its read serves the search:
 		// no third load.
-		counts := map[string]int{}
-		for _, record := range logs.Records() {
+		counts, peerCounts := map[string]int{}, map[string]int{}
+		for index, record := range logs.Records() {
+			if index >= window[0] && index < window[1] {
+				peerCounts[record.Message]++
+				continue
+			}
 			counts[record.Message]++
+		}
+		if peerCounts["Built semantic index"] != 1 {
+			t.Fatalf("peer records=%v, want one build", peerCounts)
 		}
 		if counts[buildLock.waitSH] != 1 || counts[buildLock.waitEX] != 0 ||
 			counts["Built semantic index"] != 0 || counts["Loaded the node's shards"] != 2 {
@@ -393,7 +544,7 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 	})
 
 	t.Run("interrupt", func(t *testing.T) {
-		_, plan := setup(t)
+		folder, plan := setup(t)
 		holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 		_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plan.cacheDir, lockShared)
 		waits := newLockWaits(t.Context())
@@ -408,12 +559,11 @@ func TestFolderSearchWaitsForAPeerThatBuildsItsVectors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		execution.query = qp
-		state, err := ensureFolderCorpusFreshWithExecution(withLockWaits(t.Context(), waits), plan, execution,
-			&semanticDemand{plan: plan, query: execution.query})
+		execution.query, execution.operands = qp, newDisplayOperands([]string{folder})
+		opened, err := (&folderNode{}).prepare(withLockWaits(t.Context(), waits), plan, execution)
 		lockWaitActed(t, acted)
-		if err != nil || state != corpusStale {
-			t.Fatalf("state=%v err=%v, want the text index (corpusStale)", state, err)
+		if err != nil || opened.indexState != corpusStale {
+			t.Fatalf("state=%v err=%v, want the text index (corpusStale)", opened.indexState, err)
 		}
 	})
 }
@@ -458,28 +608,4 @@ func TestEndOfTheLazyWaitPrintsTheTextMatch(t *testing.T) {
 			t.Fatalf("warning after the user ended the wait: %q", record.Message)
 		}
 	}
-}
-
-// copyCorpusFiles copies every file of the corpus folder from into the corpus
-// folder to, at the same relative path, as a peer's publish leaves them. Lock
-// files stay as they are.
-func copyCorpusFiles(from, to string) error {
-	return filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || isLockFile(inCorpus, entry.Name()) {
-			return err
-		}
-		rel, err := filepath.Rel(from, path)
-		if err != nil {
-			return err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(to, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o644)
-	})
 }

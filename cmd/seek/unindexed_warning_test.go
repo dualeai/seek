@@ -64,7 +64,7 @@ func TestZoektNotIndexedMarker(t *testing.T) {
 	}
 }
 
-// runCapturingWarnings runs one search and returns the "file" attribute of
+// runCapturingWarnings runs one search and returns the "path" attribute of
 // every unindexed-file warning.
 func runCapturingWarnings(t *testing.T, dir, term string, operands []string) []string {
 	t.Helper()
@@ -73,7 +73,7 @@ func runCapturingWarnings(t *testing.T, dir, term string, operands []string) []s
 }
 
 // searchCapturingWarnings runs one search and returns its stdout and the
-// "file" attribute of every unindexed-file warning.
+// "path" attribute of every unindexed-file warning.
 func searchCapturingWarnings(t *testing.T, dir, term string, operands []string) (string, []string) {
 	t.Helper()
 	recorder := captureTestLogs(t, slog.LevelWarn)

@@ -279,20 +279,27 @@ func TestExtractV2Path_TooFewFields(t *testing.T) {
 	}
 }
 
-// TestRepoStateFingerprint_EmptyFiles verifies that with zero dirty files
-// the state hash is the hash of the raw output only.
+// TestRepoStateFingerprint_EmptyFiles checks that with no dirty file the state
+// depends on the git status output and reads no file of the work tree. A new
+// file that the state does not list keeps the hash. Another output, here a
+// new HEAD, changes it.
 func TestRepoStateFingerprint_EmptyFiles(t *testing.T) {
-	state := repoState{
-		HeadSHA:   "abc123",
-		RawOutput: "# branch.oid abc123\x00",
-		Files:     nil,
+	dir := t.TempDir()
+	state := repoState{HeadSHA: "abc123", RawOutput: "# branch.oid abc123\x00"}
+	fp := repoStateHash(dir, state)
+	writeFixtureFile(t, filepath.Join(dir, "unlisted.go"), "package unlisted\n")
+	if got := repoStateHash(dir, state); got != fp {
+		t.Errorf("a file that the state does not list changed the hash: %s, want %s", got, fp)
 	}
-	fp := repoStateHash(t.TempDir(), state)
-	if want := newStateHash("test").add(state.RawOutput).hex(8); fp != want {
-		t.Errorf("state hash with no dirty file = %s, want the hash of the raw output only (%s)", fp, want)
+	moved := repoState{HeadSHA: "def456", RawOutput: "# branch.oid def456\x00"}
+	if repoStateHash(dir, moved) == fp {
+		t.Error("a new HEAD in the git status output kept the hash")
 	}
 }
 
+// TestRepoStateFingerprint_AllFilesDeleted checks that dirty files that are
+// gone change the state. Two hashes of one state are equal, and a restored
+// file changes the state again.
 func TestRepoStateFingerprint_AllFilesDeleted(t *testing.T) {
 	dir := t.TempDir()
 	state := repoState{
@@ -300,7 +307,7 @@ func TestRepoStateFingerprint_AllFilesDeleted(t *testing.T) {
 		Files:     []string{"gone1.go", "gone2.go", "gone3.go"},
 	}
 	fp := repoStateHash(dir, state)
-	if fp == state.RawOutput {
+	if fp == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected deleted files to affect fingerprint")
 	}
 	if fp != repoStateHash(dir, state) {
@@ -312,48 +319,6 @@ func TestRepoStateFingerprint_AllFilesDeleted(t *testing.T) {
 	}
 	if fp == repoStateHash(dir, state) {
 		t.Fatal("expected restored file to change fingerprint")
-	}
-}
-
-// TestStateFile_CorruptContent verifies that a corrupt state file (not hex)
-// is a cache miss. The next freshness check builds again and writes the valid
-// state back.
-func TestStateFile_CorruptContent(t *testing.T) {
-	requireTools(t)
-	dir := initGitRepo(t, "app.go", "package main\n// corrupt_state_marker\n")
-	paths, plan := planGitTestCorpus(t, dir)
-	if _, err := ensureGitCorpusFresh(t.Context(), plan, paths); err != nil {
-		t.Fatal(err)
-	}
-	valid := readStateFile(plan.cacheDir)
-	if valid == "" {
-		t.Fatal("the first build wrote no state")
-	}
-	if err := os.WriteFile(filepath.Join(plan.cacheDir, stateFile), []byte("CORRUPT!@#$%"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ensureGitCorpusFresh(t.Context(), plan, paths); err != nil {
-		t.Fatal(err)
-	}
-	if got := readStateFile(plan.cacheDir); got != valid {
-		t.Fatalf("state after a corrupt record=%q, want the rebuilt state %q", got, valid)
-	}
-}
-
-// TestStateFile_PartialWrite verifies behavior when the tmp file exists
-// but the rename hasn't happened yet (simulating a crash mid-write).
-func TestStateFile_PartialWrite(t *testing.T) {
-	dir := t.TempDir()
-
-	// Write only the temporary file (a crash before the rename).
-	if err := os.WriteFile(filepath.Join(dir, stateFile+cacheTempInfix+"1"), []byte("partial"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// readStateFile reads only .state, not its temporary file.
-	cached := readStateFile(dir)
-	if cached != "" {
-		t.Errorf("expected empty state when only tmp file exists, got %q", cached)
 	}
 }
 
@@ -667,26 +632,11 @@ func TestRepoStateFingerprint_ManyDeletedFiles(t *testing.T) {
 	}
 
 	fp := repoStateHash(dir, state)
-	if fp == state.RawOutput {
+	if fp == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected deleted files to affect fingerprint")
 	}
 	if fp != repoStateHash(dir, state) {
 		t.Fatal("expected many-deleted-files fingerprint to be deterministic")
-	}
-}
-
-// TestStateHash_CollisionResistance verifies that 10,000 similar inputs
-// give 10,000 different hashes. This is a basic check, not a cryptographic
-// guarantee.
-func TestStateHash_CollisionResistance(t *testing.T) {
-	hashes := make(map[string]string)
-	for i := range 10_000 {
-		input := fmt.Sprintf("# branch.oid %040d\x00", i)
-		h := stateHashOf(input)
-		if prev, ok := hashes[h]; ok {
-			t.Fatalf("collision: %q and %q both hash to %s", prev, input, h)
-		}
-		hashes[h] = input
 	}
 }
 

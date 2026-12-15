@@ -11,11 +11,11 @@ import (
 )
 
 // keyHash hashes a tag and a list of fields into a cache key or a state hash. A
-// string or byte field goes in after its length as 8 little-endian bytes. A
-// number goes in as 8 little-endian bytes, and a raw field as it is. So two
-// different field lists of one call site never give the same input, whatever
-// bytes a field holds. The tag is the first field: it names the kind of key and
-// its version. Change the tag when the field list of a kind changes.
+// string field goes in after its length as 8 little-endian bytes. A number goes
+// in as 8 little-endian bytes. So two different field lists of one call site
+// never give the same input, whatever bytes a field holds. The tag is the first
+// field: it names the kind of key and its version. Change the tag when the
+// field list of a kind changes.
 //
 // A cache key (a file or folder name, the row-key prefix) uses SHA-256: a
 // collision would serve the data of another key. A state hash uses xxHash64: it
@@ -28,7 +28,7 @@ import (
 // A state hash holds its xxHash64 digest as a value, with no interface, so
 // each write is a direct call. newStateHash inlines, so a state hash that its
 // caller does not keep stays on the stack. BenchmarkComputeStateHash_Small gave
-// 42.4 ns and 1 allocation (the hex string), against 65.0 ns and 4 with a
+// 42.41 ns and 1 allocation (the hex string), against 64.95 ns and 4 with a
 // hash.Hash digest.
 type keyHash struct {
 	// sha is the SHA-256 digest of a cache key, nil for a state hash.
@@ -70,19 +70,6 @@ func (k *keyHash) add(fields ...string) *keyHash {
 			_, _ = io.WriteString(k.sha.h, field)
 		} else {
 			_, _ = k.xx.WriteString(field)
-		}
-	}
-	return k
-}
-
-// addBytes adds each field after its length.
-func (k *keyHash) addBytes(fields ...[]byte) *keyHash {
-	for _, field := range fields {
-		k.addWord(uint64(len(field)))
-		if k.sha != nil {
-			_, _ = k.sha.h.Write(field)
-		} else {
-			_, _ = k.xx.Write(field)
 		}
 	}
 	return k

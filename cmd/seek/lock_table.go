@@ -8,15 +8,16 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-// Every lock of seek is one row in this file, declared with declareLock. A row
-// names the lock file (or the in-process gate), its folder, and its rank in the
-// lock order. It also names the debug line of a wait in each mode. For a lock
-// file that GC can move, it also names the error of a lost file. lock.go opens,
+// Every lock of seek is one row, declared with declareLock. A row names the
+// lock file (or the in-process gate), its folder, and its rank in the lock
+// order. It also names the debug line of a wait in each mode. For a lock file
+// that GC can move, it also names the error of a lost file. lock.go opens,
 // takes, waits for, and releases a lock from its row, so a call names only the
 // row, the folder, and the mode. The comment of each row gives its job, its
 // holders, the check after a wait, and the writer that keeps two holders safe.
-// A row that only one build target reads lives in the file of that target. Lint
-// reports a row variable that no code of a target reads.
+// The rows live in this file. A row that only one build target reads lives in
+// the file of that target (compileLock). Lint reports a row variable that no
+// code of a target reads.
 
 // lockRank is the place of a lock in the lock order. A goroutine waits for a
 // lock only when every lock that it holds has a lower rank. So each edge "holds
@@ -33,9 +34,9 @@ import (
 // flock keeps no queue: a publish waits while reads overlap. During that wait
 // the publisher's own search waits too. A peer serves the current shards while
 // another process holds the build lock (lockBuild). The exception is a folder
-// search whose text index holds the walk state and whose vectors miss. Two
-// processes never build one index at the same time. So that search waits for
-// the peer's build and checks its result under a shared build hold. A folder
+// search whose text index holds the walk state and whose vectors miss. The
+// build lock lets one process at a time build an index. So that search waits
+// for the peer's build and checks its result under a shared build hold. A folder
 // preparation can take the read lock to check its vectors
 // (semanticDemand.ready). It takes it with no lock held, under that shared
 // hold, or under the build lock. On a hit it hands the read lock to the node
@@ -46,7 +47,8 @@ type lockRank uint8
 
 const (
 	// rankTryOnly: a lock that only a try takes (gcLock). It has no place in
-	// the order.
+	// the order. It is also the rank of a context that holds no lock
+	// (heldRank).
 	rankTryOnly lockRank = iota
 	// rankWalk: the walk lock of a cold Git index copy, taken with no other
 	// lock held. Its holder waits only for the corpus lock (shared), for a
@@ -73,8 +75,8 @@ const (
 	// this rank.
 	rankCompile
 	// rankLease: the Linux file lease of another program on a work-tree file.
-	// Seek holds nothing while it waits, and that program never waits for a
-	// seek lock, so a wait for it can come under any lock.
+	// That program never waits for a seek lock. So a wait for it closes no
+	// cycle, and it can come under any lock.
 	rankLease
 )
 
@@ -151,7 +153,7 @@ type retryWait struct {
 	first, max time.Duration
 }
 
-// lockDecl is a row of this file.
+// lockDecl is a lock row (declareLock).
 type lockDecl interface {
 	// holdsFile reports whether name, in a folder of kind folder, is the lock
 	// file of the row.
@@ -188,14 +190,15 @@ func (k *keyedLock) key(name string) *fileLock {
 // flag.String adds a flag, so no second list can miss one.
 var lockDecls []lockDecl
 
+// declareLock adds the row l to lockDecls and returns it.
 func declareLock[T lockDecl](l T) T {
 	lockDecls = append(lockDecls, l)
 	return l
 }
 
 // isLockFile reports whether name, in a folder of kind folder, is the file of
-// a lock row. The GC never removes one: with a new file at the path, a second
-// holder would lock another inode.
+// a lock row. A sweep of a lock folder (sweepCacheDir) never removes one: with
+// a new file at the path, a second holder would lock another inode.
 func isLockFile(folder lockFolder, name string) bool {
 	for _, l := range lockDecls {
 		if l.holdsFile(folder, name) {
@@ -260,9 +263,9 @@ var (
 		waitEX: "Waiting for another build of the node", poll: buildLockPollMax,
 	})
 
-	// buildSlot keeps the deadlock proof of the read budget: the running
-	// builds of this process take at most buildWindowBytes of it (caps.go).
-	// A build takes its slot after its build lock (lockBuild).
+	// buildSlot keeps the deadlock proof of the read budget (caps.go): the
+	// running builds of this process take at most buildWindowBytes of it. A
+	// build takes its slot after its build lock (lockBuild).
 	buildSlot = declareLock(&gateLock{
 		name: "build slot", rank: rankSlot, line: "Waiting for a build slot of this process",
 		sem: semaphore.NewWeighted(buildWindowBytes), size: buildWindowBytes,

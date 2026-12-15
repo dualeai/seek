@@ -18,12 +18,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Every lock of seek, and every wait for another process or for a gate in the
-// lock order, goes through this module. The module is lock.go, lock_table.go,
-// lock_corpus.go, lock_wait_darwin.go, lock_wait_linux.go, and lock_netfs_*.go.
-// A row in lock_table.go declares a lock. The calls in this file take it, wait
-// for it, and release it. No other file calls flock, opens a lock file, or
-// waits for another process.
+// Every lock of seek, and every wait for a hold of another process or for a
+// gate in the lock order, goes through this module. The module is lock.go,
+// lock_table.go, lock_corpus.go, lock_wait_darwin.go, lock_wait_linux.go, and
+// lock_netfs_*.go. Each lock is a row that declareLock adds (lock_table.go).
+// The calls in this file take it, wait for it, and release it. No other file
+// calls flock, opens a lock file, or waits for a hold of another process.
 //
 // The primitive is flock(2) on a regular file in the cache. The kernel releases
 // a flock when the last descriptor of its open file closes, also when the
@@ -38,25 +38,27 @@ import (
 // folder of its own and publishes it with one rename or link. A lock that keeps
 // the output correct (corpusLock) fails closed. A flock error that is not
 // "held" stops the step. Each acquire checks that the lock file still has its
-// path (lockHold.checkPath). No corpus folder is shared by two kernels: the
-// corpus ID holds the device and inode of the root.
+// path (lockHold.checkPath). The corpus ID holds the device and inode of the
+// root. So two kernels share a corpus folder only when both give the root the
+// same device and inode.
 //
 // Every wait follows one rule (beginWait). It starts only after a try finds the
 // lock held, counts itself, and then writes its line. It ends when it gets the
 // lock, or at the first interrupt that comes while it runs. It also ends when
 // the command ends, or when its caller's context ends. It has no time limit:
-// only the user can tell a slow holder from a hung one. The kernel wakes it at
-// the release (kernelLockWait); on a network file system, where no local event
-// comes, it polls (pollUntil).
+// only the user can tell a slow holder from a hung one. The kernel wakes a
+// lock file wait at the release (kernelLockWait). On a network file system,
+// where no local event comes, it polls (pollUntil), as a lease wait always
+// does.
 //
 // A caller never holds an unlocked lock file: one call opens and locks, and
 // after any error this module closes the file. A hold releases once.
 //
-// Some mechanisms look like locks but are not rows of lock_table.go. The
-// in-process budgets and pools (readSemaphore, dynamicCPUGate,
-// lateOnTokenizers) share memory and CPU among the goroutines of one process.
-// No holder waits for a lock or for another process while it holds one, so they
-// add no edge to the lock order. Marker files beside their data (.used,
+// Some mechanisms look like locks but are not lock rows. The in-process
+// budgets and pools (readSemaphore, dynamicCPUGate, lateOnTokenizers) share
+// memory and CPU among the goroutines of one process. No holder waits for a
+// lock or for a hold of another process while it holds one. So they add no
+// edge to the lock order. Marker files beside their data (.used,
 // .swapping, the manifests) are data that a lock guards. Git's own lock files
 // (index.lock) belong to Git: seek never takes them.
 
@@ -73,15 +75,17 @@ const (
 // command prints after every node returns, so one wait would hide the results
 // of every other node. So the first interrupt ends the waits that run at that
 // time (watchInterrupts). The search skips each such node with one warning, as
-// it skips a failed node, and the others print. A wait that starts later, such
-// as the publish of a build that was running, waits as usual. ended records
-// that a wait ended this way (noMatchOrInterrupted). The end of the command
-// ends every wait, also a wait whose context has no cancel
+// it skips a failed node, and the others print. A node that can answer
+// without its wait still answers. For example, a folder search serves its text
+// index, and a Git status reads the user's index (gitRepoState). A wait that
+// starts later, such as the publish of a build that was running, waits as
+// usual. ended records that a wait ended this way (noMatchOrInterrupted). The
+// end of the command ends every wait, also a wait whose context has no cancel
 // (context.WithoutCancel).
 type lockWaits struct {
 	mu      sync.Mutex
-	command context.Context         // SIGTERM and a later interrupt cancel it
-	end     context.Context         // a child of command; the first interrupt cancels it
+	command context.Context         // SIGTERM, and an interrupt that ends no wait, cancel it
+	end     context.Context         // a child of command; the first interrupt during a wait cancels it
 	cancel  context.CancelCauseFunc // cancels end
 	running int
 	ended   atomic.Bool
@@ -251,7 +255,7 @@ func (h *lockHold) move() *lockHold {
 // longer names the locked file. Then GC moved its folder to the trash, or a
 // person removed it. Another stat error returns with the path.
 //
-// The check takes 2.1 µs of the 47.6 µs of an uncontended node read, and one
+// The check takes 2.1 µs of the 47.56 µs of an uncontended node read, and one
 // of its 10 allocations (BenchmarkLargeRepo_Phases). unix.Stat makes that
 // allocation: a C string of the path. A move shows only in a stat of the path:
 // the path is gone, or it names a file other than the held one.
@@ -513,9 +517,10 @@ func flockTry(f *os.File, mode lockMode) (bool, error) {
 	return false, err
 }
 
-// lockHeld reports a flock error that means another holder, or a signal: the
-// only errors that a wait retries. Any other error (ENOLCK on a mount with no
-// lock support, EIO) returns with the lock path.
+// lockHeld reports an error that means another holder, or a signal: the only
+// errors that a wait retries. It reads the error of a flock, and of an open
+// that a lease stops (leaseBreak). Any other error (ENOLCK on a mount with no
+// lock support, EIO) returns with the path.
 func lockHeld(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR)
 }

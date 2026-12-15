@@ -424,8 +424,8 @@ func discardBuildDir(buildDir string) {
 // writes. This multi-file swap is not one filesystem transaction. A failed
 // step moves the live family back. .swapping records an interrupted swap, or a
 // failed move back, for repair on the next build. If GC removed the corpus
-// during the build, it returns errCorpusEvicted, and the caller discards the
-// build.
+// during the build, it returns an error that wraps errCorpusEvicted, and the
+// caller discards the build.
 func (store corpusStore) publishGeneration(ctx context.Context, buildDir string, writeState func() error) error {
 	// GC can evict the corpus (rename it to trash) while the build runs outside
 	// the publish lock, also while the build holds its build lock. The lock
@@ -450,7 +450,8 @@ func (store corpusStore) publishGeneration(ctx context.Context, buildDir string,
 // the publish lock, confirm that the corpus directory exists, and discard
 // buildDir, which then holds the old files. .swapping marks the swap from its
 // first move: a crash, or a failed move back, leaves it, and the next build
-// repairs the family.
+// repairs the family. A debug line marks the end of the moves, before the
+// marker goes. So --verbose shows the time of each swap.
 func (store corpusStore) publishShardFamilyLocked(buildDir string, fam shardFamily) ([]string, error) {
 	// Enumerate both sides before touching anything: a read failure must abort
 	// the swap, never move the live family and rename a partial set in.
@@ -472,6 +473,7 @@ func (store corpusStore) publishShardFamilyLocked(buildDir string, fam shardFami
 		}
 		return nil, err
 	}
+	slog.Debug("Swapped the shard family", "path", store.indexDir, "family", fam.label())
 	removeCacheFile(store.cacheDir, swappingMarkerFile)
 	return published, nil
 }
@@ -578,10 +580,10 @@ const liveAsidePrefix = "live-"
 // which forces a full rebuild. It holds the corpus lock exclusive while it
 // reads the marker again and removes the family. A live swap holds that lock
 // from the marker write to its removal (publishShardFamilyLocked). So the
-// repair never removes the files of a live swap, also when a second process
-// holds the build lock (a lock that does not exclude). So a second build lock
-// holder costs a second build only. With no marker it reads one missing file
-// and takes no lock.
+// repair never removes the files of a live swap. This is also true when the
+// build lock fails to exclude a second process. A second holder of the build
+// lock then costs a second build only. With no marker it reads one missing
+// file and takes no lock.
 func (store corpusStore) recoverIncompleteSwap(ctx context.Context) error {
 	if readCacheFile(store.cacheDir, swappingMarkerFile) == "" {
 		return nil

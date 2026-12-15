@@ -231,15 +231,14 @@ func TestEncodeSemanticBatchesAdmitsReadyWorkAfterOneCallCompletes(t *testing.T)
 			return make([]semanticUnitEmbedding, len(units)), nil
 		}}
 		clock := time.Unix(1, 0)
-		resources := searchResources{
-			now: func() time.Time {
+		resources := newSearchResources(
+			func() time.Time {
 				clock = clock.Add(time.Second)
 				return clock
 			},
-			effectiveCPUs:   func() int { return 2 },
-			availableMemory: func() int64 { return 1 << 30 },
-			callCPUs:        1,
-		}
+			func() int { return 2 },
+			func() int64 { return 1 << 30 },
+		).withModelCallCost(1)
 		encoded := make(chan semanticEncodedBatch, 4)
 		done := make(chan struct{})
 		go func() {
@@ -359,16 +358,11 @@ func TestEncodeSemanticBatchesTracksLiveCPULimit(t *testing.T) {
 		encoded := make(chan semanticEncodedBatch, batchCount)
 		done := make(chan struct{})
 		go func() {
-			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-				now: func() time.Time {
-					return time.Unix(clock.Add(1), 0)
-				},
-				effectiveCPUs: func() int { return int(effectiveCPUs.Load()) },
-				availableMemory: func() int64 {
-					return 1 << 30
-				},
-				callCPUs: 1,
-			})
+			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, newSearchResources(
+				func() time.Time { return time.Unix(clock.Add(1), 0) },
+				func() int { return int(effectiveCPUs.Load()) },
+				func() int64 { return 1 << 30 },
+			).withModelCallCost(1))
 			close(done)
 		}()
 
@@ -456,14 +450,11 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 		encoded := make(chan semanticEncodedBatch, batchCount)
 		done := make(chan struct{})
 		go func() {
-			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-				now: func() time.Time {
-					return time.Unix(clock.Add(1), 0)
-				},
-				effectiveCPUs:   func() int { return 4 },
-				availableMemory: available.Load,
-				callCPUs:        1,
-			})
+			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, newSearchResources(
+				func() time.Time { return time.Unix(clock.Add(1), 0) },
+				func() int { return 4 },
+				available.Load,
+			).withModelCallCost(1))
 			close(done)
 		}()
 
@@ -484,8 +475,9 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 
 // TestEncodeSemanticBatchesCancellationReleasesAllWeights fails every model
 // call of 4 batches that share one read-weight owner. The scheduler reports
-// the failure and cancels, and the deferred check finds all the read weight
-// released.
+// the failure and cancels. At the end the CPU gate holds no lease, so a later
+// model call of the command does not wait. The deferred check finds all the
+// read weight released.
 func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 	checkWeight := withReadSemLock(t)
 	defer checkWeight()
@@ -519,12 +511,8 @@ func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 		return nil, wantErr
 	}}
 	encoded := make(chan semanticEncodedBatch, batchCount)
-	encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-		now:             time.Now,
-		effectiveCPUs:   func() int { return 2 },
-		availableMemory: func() int64 { return 1 << 30 },
-		callCPUs:        1,
-	})
+	resources := newSearchResources(time.Now, func() int { return 2 }, func() int64 { return 1 << 30 }).withModelCallCost(1)
+	encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, resources)
 
 	var sawFailure bool
 	for batch := range encoded {
@@ -532,6 +520,12 @@ func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 	}
 	if !sawFailure {
 		t.Fatal("model failure was not reported")
+	}
+	resources.cpu.mu.Lock()
+	used := resources.cpu.used
+	resources.cpu.mu.Unlock()
+	if used != 0 {
+		t.Fatalf("the CPU gate holds %d after the failed calls, want 0", used)
 	}
 }
 
@@ -791,20 +785,33 @@ func TestSemanticConcurrencyControllerIgnoresSourceLimitedWindow(t *testing.T) {
 	}
 }
 
+// measureControllerWidth runs one whole measurement window at the width of
+// controller, as encodeSemanticBatches does. The calls have rows rows each and
+// end one second after start. Then it calls evaluate and returns the width
+// that evaluate sets.
+func measureControllerWidth(t *testing.T, controller *semanticConcurrencyController, start time.Time, rows, cpuLimit int, available int64) int {
+	t.Helper()
+	width := controller.activeLimit(cpuLimit)
+	controller.noteActive(width, start)
+	for calls := 1; !controller.noteCompletion(rows); calls++ {
+		if calls > 2*width {
+			t.Fatalf("the window at width %d did not end", width)
+		}
+	}
+	controller.evaluate(start.Add(time.Second), cpuLimit, available)
+	return controller.activeLimit(cpuLimit)
+}
+
 // TestSemanticConcurrencyControllerDoesNotLearnMemoryFromSourceGap measures a
 // memory drop over a window with a source gap. The controller learns no call
 // cost from that drop, so the width grows.
 func TestSemanticConcurrencyControllerDoesNotLearnMemoryFromSourceGap(t *testing.T) {
 	started := time.Unix(1, 0)
-	controller := &semanticConcurrencyController{
-		limit:             2,
-		previousLimit:     1,
-		bestLimit:         1,
-		performanceCPUs:   8,
-		growthCost:        7,
-		windowAvailable:   1_000,
-		growthSampleValid: true,
-		warmupDone:        true,
+	// The warm-up call takes 7 bytes of the free memory: a cost of 7 for each
+	// added call. Then the width is 2.
+	controller := newSemanticConcurrencyController(started, 1_007)
+	if got := measureControllerWidth(t, controller, started, 128, 8, 1_000); got != 2 {
+		t.Fatalf("warm-up width=%d, want 2", got)
 	}
 	controller.noteActive(2, started)
 	controller.noteStarved()
@@ -826,17 +833,13 @@ func TestSemanticConcurrencyControllerDoesNotLearnMemoryFromSourceGap(t *testing
 // and measures the widths again.
 func TestSemanticConcurrencyControllerReopensCeilingAfterSourceEpoch(t *testing.T) {
 	started := time.Unix(1, 0)
-	controller := &semanticConcurrencyController{
-		limit:              8,
-		previousLimit:      8,
-		bestLimit:          8,
-		performanceCeiling: 8,
-		performanceCPUs:    16,
-		bestRate:           1_024,
-		growthCost:         1,
-		windowAvailable:    1_000,
-		growthSampleValid:  true,
-		warmupDone:         true,
+	// On 16 CPUs, widths 2, 4 and 8 give 128, 256 and 1,024 rows/s. Width 16
+	// gives 512 rows/s, so the controller goes back to 8, which caps the width.
+	controller := newSemanticConcurrencyController(started, 1_001)
+	for step, probe := range []struct{ rows, want int }{{128, 2}, {32, 4}, {32, 8}, {64, 16}, {16, 8}} {
+		if got := measureControllerWidth(t, controller, started, probe.rows, 16, 1_000); got != probe.want {
+			t.Fatalf("probe %d: width=%d, want %d", step, got, probe.want)
+		}
 	}
 	controller.noteStarved()
 
@@ -962,18 +965,13 @@ func TestSemanticConcurrencyControllerUsesMeasuredMemoryAndLiveCPU(t *testing.T)
 // best rate, and measures the widths again.
 func TestSemanticConcurrencyControllerRecalibratesAfterCPULimitChange(t *testing.T) {
 	started := time.Unix(1, 0)
-	controller := &semanticConcurrencyController{
-		limit:              2,
-		previousLimit:      2,
-		bestLimit:          2,
-		performanceCeiling: 2,
-		performanceCPUs:    8,
-		bestRate:           512,
-		growthCost:         1,
-		windowStarted:      started,
-		windowAvailable:    1_000,
-		growthSampleValid:  true,
-		warmupDone:         true,
+	// On 8 CPUs, width 2 gives 512 rows/s and width 4 gives 256, so the
+	// controller goes back to 2, which caps the width.
+	controller := newSemanticConcurrencyController(started, 1_001)
+	for step, probe := range []struct{ rows, want int }{{128, 2}, {128, 4}, {32, 2}} {
+		if got := measureControllerWidth(t, controller, started, probe.rows, 8, 1_000); got != probe.want {
+			t.Fatalf("probe %d: width=%d, want %d", step, got, probe.want)
+		}
 	}
 	controller.noteActive(2, started)
 	if got := controller.activeLimit(16); got != 2 {

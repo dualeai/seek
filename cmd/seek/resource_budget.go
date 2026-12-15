@@ -24,11 +24,14 @@ type searchResources struct {
 }
 
 func liveSearchResources() searchResources {
-	resources := searchResources{
-		now:             time.Now,
-		effectiveCPUs:   func() int { return runtime.GOMAXPROCS(0) },
-		availableMemory: semanticHostAvailableMemory,
-	}
+	return newSearchResources(time.Now, func() int { return runtime.GOMAXPROCS(0) }, semanticHostAvailableMemory)
+}
+
+// newSearchResources gives the resources of one command from its clock and
+// probes. It is the one place that makes the CPU gate. The gate reads its limit
+// from effectiveCPUs while work is queued.
+func newSearchResources(now func() time.Time, effectiveCPUs func() int, availableMemory func() int64) searchResources {
+	resources := searchResources{now: now, effectiveCPUs: effectiveCPUs, availableMemory: availableMemory}
 	resources.cpu = newDynamicCPUGate(resources.cpuLimit)
 	return resources
 }

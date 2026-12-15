@@ -126,13 +126,15 @@ var gitVersions commandMemo[[]byte]
 
 // commandMemo keeps one value per key for the command (one command is one
 // process). Concurrent first calls of a key share one run (singleflight). A
-// failed run is not kept. A caller whose context is alive runs again when the
-// shared run ended by another caller's cancel.
+// failed run is not kept. When another caller's cancel ends the shared run, a
+// caller whose context is alive runs load again.
 type commandMemo[V any] struct {
 	done   sync.Map
 	flight singleflight.Group
 }
 
+// get returns the value of key, and runs load when the memo holds none. load
+// gets the context of the caller that starts the run.
 func (m *commandMemo[V]) get(ctx context.Context, key string, load func(context.Context) (V, error)) (V, error) {
 	for {
 		if v, ok := m.done.Load(key); ok {

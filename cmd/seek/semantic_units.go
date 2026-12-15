@@ -218,8 +218,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 	// records, so this rename can fail with no loss. An eviction that removes
 	// it makes the rename fail too. That plan would also remove the renamed
 	// segment, which is as new and at least as large. It does not use
-	// writeCacheFileAtomic: that temporary name has no .seg end, and the
-	// store has no lock.
+	// writeCacheFileAtomic: that temporary name does not end in .seg, so the
+	// budget would not count a crash leftover.
 	name := fmt.Sprintf("%020d-%d%s", time.Now().UnixNano(), os.Getpid(), semanticUnitsSegmentExt)
 	temp := filepath.Join(dir, "."+name)
 	file, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)

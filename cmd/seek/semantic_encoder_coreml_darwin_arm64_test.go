@@ -4,7 +4,6 @@ package main
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -109,28 +108,16 @@ func TestLateOnRejectedVerdictSelectsCPUProvider(t *testing.T) {
 	}
 }
 
-func TestFolderBuildFaultRecordsProviderRejection(t *testing.T) {
+// TestSecondProviderFaultRejectsTheProvider writes the record of one fault,
+// as a first fault leaves it (TestRunSearchCommandEmbeddingFaultRecordsOnce).
+// A second fault inside the window demotes the provider for good.
+func TestSecondProviderFaultRejectsTheProvider(t *testing.T) {
 	verdict := pinAcceleratedProviderForTest(t)
-	// A model that fails the way a wrong provider does: output with no usable
-	// direction, reported through normalizeSemanticVector.
-	var degenerate semanticVector
-	faultErr := normalizeSemanticVector(&degenerate)
-	if !errors.Is(faultErr, errDegenerateSemanticVector) {
-		t.Fatalf("normalize error = %v, want a degenerate-output error", faultErr)
+	if err := os.WriteFile(verdict, fmt.Appendf(nil, "recheck 1 %d\n", time.Now().Unix()), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	buildFolderWithFailingModel(t, fmt.Errorf("semantic unit 0: %w", faultErr))
-
+	rejectLateOnAcceleratedProvider("a second fault")
 	stored, err := os.ReadFile(verdict)
-	if err != nil {
-		t.Fatalf("the build did not record a provider rejection: %v", err)
-	}
-	if fields := strings.Fields(string(stored)); len(fields) != 3 ||
-		fields[0] != "recheck" || fields[1] != "1" {
-		t.Fatalf("first fault verdict = %q, want one stamped fault", string(stored))
-	}
-	// A second fault, with the recheck already on disk, demotes for good.
-	rejectLateOnAcceleratedProvider(faultErr.Error())
-	stored, err = os.ReadFile(verdict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,11 +126,21 @@ func TestFolderBuildFaultRecordsProviderRejection(t *testing.T) {
 	}
 }
 
+// TestFolderBuildOtherFaultKeepsProvider runs a folder search whose model
+// fails with an error that says nothing about the provider. The search prints
+// its text match and records no fault. A demotion there would make one full
+// disk cost every later search.
 func TestFolderBuildOtherFaultKeepsProvider(t *testing.T) {
-	// A build can fail for reasons that say nothing about the provider. Those
-	// must not demote it, or one full disk would cost every later search.
+	requireTools(t)
+	setTestUserCache(t)
 	verdict := pinAcceleratedProviderForTest(t)
-	buildFolderWithFailingModel(t, errors.New("no space left on device"))
+	folder := t.TempDir()
+	writeFileAt(t, folder, "app.go", "package sample\n// semantic folder text\n")
+	scorer := &hybridTestScorer{embedErr: errors.New("no space left on device")}
+	output, err := seekWith(t, modelFactory(scorer), "semantic folder text", folder)
+	if err != nil || !strings.Contains(output, "app.go") {
+		t.Fatalf("output=%q err=%v, want the text match", output, err)
+	}
 	if _, err := os.Stat(verdict); !os.IsNotExist(err) {
 		t.Fatalf("an unrelated build failure demoted the provider: %v", err)
 	}
@@ -178,8 +175,9 @@ func TestRunCoreMLCacheDirectoryIsStableAcrossCacheRoots(t *testing.T) {
 // lock file, and a young compile folder, also with --all. It removes an aged
 // compile folder, an unknown name, and the folder of another key and of
 // another format. After the provider check rejected the provider, the GC
-// removes the compile. It keeps the verdict and the lock file, so the host
-// does not probe again.
+// removes the compile and an aged compile folder. It keeps the verdict and the
+// lock file, so the host does not probe again. It also keeps a young compile
+// folder: a run that pins the provider compiles there.
 func TestGCCoreMLKeyFolderRules(t *testing.T) {
 	root := cacheRootForTest(t)
 	key, err := lateOnRunCoreMLCacheDirectory()
@@ -233,11 +231,24 @@ func TestGCCoreMLKeyFolderRules(t *testing.T) {
 	if err := os.WriteFile(verdict, []byte("rejected\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	agedAfterRejection := filepath.Join(key, lateOnCoreMLCompiledDir+cacheTempInfix+"3", "x")
+	if err := os.MkdirAll(filepath.Dir(agedAfterRejection), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agedAfterRejection, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Dir(agedAfterRejection), old, old); err != nil {
+		t.Fatal(err)
+	}
 	runGC(t.Context(), gcOptions{skipThrottle: true})
 	if exists(filepath.Dir(filepath.Dir(compiled))) {
 		t.Fatal("the GC kept the compiled model after a rejected verdict")
 	}
-	for _, path := range []string{verdict, lock, key} {
+	if exists(agedAfterRejection) {
+		t.Fatal("the GC kept an aged compile folder after a rejected verdict")
+	}
+	for _, path := range []string{verdict, lock, key, young} {
 		if !exists(path) {
 			t.Fatalf("the GC removed %s after a rejected verdict", path)
 		}
@@ -393,8 +404,9 @@ func TestRejectionDuringTheCompileWaitTakesTheCPU(t *testing.T) {
 
 // TestPinnedProviderCompilesUnderTheLockAfterARejection pins the accelerated
 // provider on a host whose verdict file reads "rejected". The pin ignores the
-// verdict, so the encoder compiles in its own folder under compileLock and
-// publishes it once. No session builds on key/compiled before the publish.
+// verdict, so the encoder still compiles. beginLateOnCompile writes its compile
+// line only under compileLock, for a folder of its own. The test requires one
+// compile line and one publish line.
 func TestPinnedProviderCompilesUnderTheLockAfterARejection(t *testing.T) {
 	t.Setenv(envProvider, lateOnAcceleratedProviderName)
 	t.Setenv(envCacheDir, t.TempDir())
@@ -519,42 +531,31 @@ func TestRecordFaultOnlyActsOnProviderFaults(t *testing.T) {
 
 // pinAcceleratedProviderForTest sets the state that a real selection leaves:
 // the accelerated provider in use, and its verdict at a path in a temporary
-// folder. It returns that path. When the test ends, it puts back the values
-// that were set before. An atomic.Value cannot hold nil again, so a value that
-// was not set becomes an empty string. rejectLateOnAcceleratedProvider then
-// finds no provider in use and no verdict path, as before the call.
+// folder. It returns that path. TestProviderProbeStoresTheRuleVerdict and
+// TestRecheckVerdictMakesTheNextProcessMeasureAgain check that the selection
+// stores this state.
 func pinAcceleratedProviderForTest(t *testing.T) string {
 	t.Helper()
 	verdict := filepath.Join(t.TempDir(), lateOnProviderVerdictFile)
+	restoreProviderStateAfter(t)
+	lateOnSelectedProvider.Store(lateOnAcceleratedProviderName)
+	lateOnVerdictLocation.Store(verdict)
+	return verdict
+}
+
+// restoreProviderStateAfter puts back the provider in use and the verdict
+// path when the test ends. An atomic.Value cannot hold nil again, so a value
+// that was not set becomes an empty string. Then
+// rejectLateOnAcceleratedProvider finds no provider in use and no verdict
+// path, as before the test.
+func restoreProviderStateAfter(t *testing.T) {
+	t.Helper()
 	previousProvider := lateOnSelectedProvider.Load()
 	previousLocation := lateOnVerdictLocation.Load()
 	t.Cleanup(func() {
 		lateOnSelectedProvider.Store(cmp.Or[any](previousProvider, ""))
 		lateOnVerdictLocation.Store(cmp.Or[any](previousLocation, ""))
 	})
-	lateOnSelectedProvider.Store(lateOnAcceleratedProviderName)
-	lateOnVerdictLocation.Store(verdict)
-	return verdict
-}
-
-// buildFolderWithFailingModel runs a real folder index build whose model
-// returns failure, and requires the build to keep lexical search rather than
-// fail.
-func buildFolderWithFailingModel(t *testing.T, embedErr error) {
-	t.Helper()
-	requireTools(t)
-	folder := t.TempDir()
-	writeFileAt(t, folder, "app.go", "package sample\n// semantic folder text\n")
-	plan := planFolderTestCorpus(t, folder)
-	execution := testSemanticSearchExecution(t, modelFactory(semanticBuildTestEmbedder{embed: func(
-		context.Context,
-		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
-		return nil, embedErr
-	}}))
-	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution, &semanticDemand{plan: plan}); err != nil {
-		t.Fatalf("the build must keep lexical search, not fail: %v", err)
-	}
 }
 
 func TestReadLateOnProviderRecordRejectsMalformedRecords(t *testing.T) {
@@ -652,12 +653,15 @@ func TestLateOnProbeVerdict(t *testing.T) {
 // keeps Core ML if and only if the probe agreed. The test gets the probe
 // result from the selected provider. It requires the record that
 // lateOnProbeVerdict must give for that result: the kept fault on the first
-// kind of host, a rejection on the second.
+// kind of host, a rejection on the second. When the selection keeps Core ML,
+// a second fault after it must demote Core ML in the same record. So the
+// selection stored the provider and the path that the fault recording uses.
 // On macOS 26 and later, the test also requires Core ML.
 func TestProviderProbeStoresTheRuleVerdict(t *testing.T) {
 	// The probe runs only with the automatic choice, so no pin may come from
 	// the environment.
 	t.Setenv(envProvider, "")
+	restoreProviderStateAfter(t)
 	rawModel, path := newModelWithVerdictPath(t)
 	prior := lateOnProviderRecord{faults: 1, at: time.Now().Unix()}
 	written := fmt.Sprintf("recheck 1 %d\n", prior.at)
@@ -703,6 +707,12 @@ func TestProviderProbeStoresTheRuleVerdict(t *testing.T) {
 	if got != want {
 		t.Fatalf("stored record = %q, want %q", got, want)
 	}
+	if provider == lateOnAcceleratedProviderName {
+		rejectLateOnAcceleratedProvider("a fault after the selection")
+		if stored, err := os.ReadFile(path); err != nil || strings.TrimSpace(string(stored)) != "rejected" {
+			t.Fatalf("record after a second fault = %q (%v), want \"rejected\"", stored, err)
+		}
+	}
 	// ONNX Runtime issue 32569 is a macOS 15 fault. On macOS 26 and later,
 	// Core ML gives correct output. A probe that rejects it there is a defect:
 	// every search would then use the CPU provider.
@@ -741,7 +751,12 @@ func TestRejectDoesNotDowngradeASettledRejection(t *testing.T) {
 	}
 }
 
+// TestRecheckVerdictMakesTheNextProcessMeasureAgain reads each stored record
+// through the cached-verdict path of the selection. A trusted or rejected
+// record settles the provider; any other record means measure again. The read
+// must also store the verdict path, which the fault recording later uses.
 func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
+	restoreProviderStateAfter(t)
 	_, path := newModelWithVerdictPath(t)
 	// The stored records are literals: they pin the on-disk verdict format
 	// that a later process of this binary reads.
@@ -760,8 +775,12 @@ func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
 		if err := os.WriteFile(path, []byte(test.stored+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		lateOnVerdictLocation.Store("")
 		if got := cachedLateOnProviderVerdict(); got != test.want {
 			t.Fatalf("stored %q gave %q, want %q", test.stored, got, test.want)
+		}
+		if got := lateOnVerdictLocation.Load(); got != path {
+			t.Fatalf("the read stored the verdict path %v, want %s", got, path)
 		}
 	}
 }

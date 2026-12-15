@@ -9,8 +9,8 @@ import (
 )
 
 // gitStream is one Git child whose output Seek reads as a stream. It owns the
-// child, its pipes, and its bounded stderr. op starts every error message
-// ("git ls-tree").
+// child, its pipes, and its bounded stderr. op names the stream in every error
+// message ("git ls-tree").
 type gitStream struct {
 	ctx    context.Context
 	op     string

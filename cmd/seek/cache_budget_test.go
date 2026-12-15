@@ -796,9 +796,11 @@ func TestDirtyFileReadAgainAfterChmod(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
-	// The fingerprint of d.txt must change with its mode alone, for any user.
+	// The state hash of the node (gitCorpusStateHash) must change with the
+	// mode of d.txt alone, for any user.
+	paths := gitPaths{RepoDir: repo, CommonDir: filepath.Join(repo, ".git")}
 	dirty := repoState{Files: []string{"d.txt"}}
-	unreadable := repoStateHash(repo, dirty)
+	unreadable := gitCorpusStateHash(paths, dirty)
 	unreadableHeaders := 0
 	if file, err := os.Open(path); err == nil {
 		_ = file.Close()
@@ -811,7 +813,7 @@ func TestDirtyFileReadAgainAfterChmod(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if repoStateHash(repo, dirty) == unreadable {
+	if gitCorpusStateHash(paths, dirty) == unreadable {
 		t.Fatal("the chmod did not change the fingerprint of d.txt, so a search would not read it again")
 	}
 	if _, headers := searchHeaders(t, "zqdirtychmod", repo); len(headers) != 1 {
@@ -1265,21 +1267,19 @@ func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
-	var others int64
-	for _, candidate := range plans[0].folder.value.selected {
-		if !strings.HasPrefix(candidate.name, "f0") {
-			others += candidate.size
-		}
-	}
-	if got, want := bytes-publishedCorpusBytes(plans[0].cacheDir), semanticBytes(others); got != want {
+	// strict.go (29 bytes) and f10.go to f39.go (2,843 bytes each) hold
+	// 85,319 bytes. At 10.5 vector bytes per content byte, their vectors are
+	// 895,849 bytes.
+	const want = 895_849
+	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the vectors of every other file)", got, want)
 	}
 }
 
 // TestCacheBudgetCountsNoFileThatAPartialFolderHolds runs one filtered search,
-// then the same search again. Its partial generation holds every file that the
-// query selects, so the estimate adds nothing, and a budget below the vectors
-// of every file lets the search print its results.
+// then estimates and runs the same search again. Its partial generation holds
+// every file that the query selects. So the estimate adds nothing, and the
+// search passes a budget below the vectors of every file.
 func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -1302,9 +1302,10 @@ func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	if err != nil || rebuild || bytes != published {
 		t.Fatalf("estimate: bytes=%d rebuild=%t err=%v, want the published %d and no rebuild", bytes, rebuild, err, published)
 	}
-	// budgetFolder holds 109,749 bytes of content: a budget below their
-	// vectors stopped this search before.
-	t.Setenv(envCacheBudget, strconv.FormatInt(published+semanticBytes(109_749)/2, 10))
+	// budgetFolder holds 109,749 bytes of content. At 10.5 vector bytes per
+	// content byte, their vectors are 1,152,364 bytes. The budget adds half of
+	// that, so an estimate that counted every file would stop this search.
+	t.Setenv(envCacheBudget, strconv.FormatInt(published+576_182, 10))
 	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatalf("second search under the budget: %v", err)
 	}
@@ -1416,8 +1417,8 @@ func TestChangedFolderCandidatesSkipsRemovedFiles(t *testing.T) {
 // TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes adds a symbolic link in
 // a commit. The index reads a link blob (its target), so the estimate of the
 // commit range counts its 37 bytes, with and without the probe. The estimate
-// of the whole commit counts the link and the file the same way, from the
-// sizes of git ls-tree -l and from the probe reads.
+// of the whole commit counts the link and the file the same way. Without the
+// probe it reads the sizes of git ls-tree -l, and with it the blobs.
 func TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes(t *testing.T) {
 	requireGit(t)
 	const content = "package main\n"

@@ -77,11 +77,12 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		return fmt.Errorf("enumerate corpora: %w", err)
 	}
 
-	// Live eviction: runGC takes the lock, empties the trash, and renames and
-	// removes each corpus. `--force` and `--all` both skip the throttle gate:
-	// `--all` is an explicit request, and .last-gc does not apply. writer is
-	// not nil, so runGC streams the table of the corpora to stdout. It has the
-	// form of `--dry-run`, and the ACTION column shows the real outcome.
+	// Live eviction: runGC takes the lock, empties the trash, removes the
+	// unused paths, and evicts the planned corpora. `--force` and `--all` both
+	// skip the throttle gate: `--all` is an explicit request, and .last-gc does
+	// not apply. writer is not nil, so runGC streams the table of the corpora
+	// to stdout. It has the form of `--dry-run`, and the ACTION column shows
+	// the real outcome.
 	runGC(ctx, gcOptions{
 		evictAll:     opts.all,
 		skipThrottle: opts.force || opts.all,

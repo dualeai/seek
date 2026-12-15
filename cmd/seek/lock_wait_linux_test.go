@@ -18,10 +18,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestFirstInterruptEndsALeaseWait opens a work-tree file on which another
-// process holds a write lease and ignores the break signal, as a slow Samba
-// or NFS server does. The open waits for the lease with no time limit, and
-// the first interrupt ends the wait with errLockWaitEnded.
+// TestFirstInterruptEndsALeaseWait opens a work-tree file while another
+// process holds a write lease on it. That process ignores the break signal,
+// as a slow Samba or NFS server does. The open waits with no time limit of
+// its own, and the first interrupt ends the wait with errLockWaitEnded.
 func TestFirstInterruptEndsALeaseWait(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "leased.txt")
 	writeFixtureFile(t, path, "leased\n")

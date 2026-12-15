@@ -27,6 +27,8 @@ type repoState struct {
 	Children []string
 }
 
+// gitPaths locates a Git node: its work tree root, its common Git directory,
+// and its index.
 type gitPaths struct {
 	RepoDir   string
 	CommonDir string

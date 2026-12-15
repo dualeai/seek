@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"testing"
-
-	"github.com/sourcegraph/zoekt/query"
 )
 
 // testLexicalSearchExecution is the execution of a --lexical-only search: no
@@ -30,7 +28,9 @@ func testSemanticSearchExecution(tb testing.TB, factory semanticModelFactory) se
 }
 
 // ensureFolderCorpusFresh brings the folder node at plan up to date with a
-// lexical execution, as a --lexical-only search does before its read.
+// lexical execution. It calls the build entry, not the preparation of a search
+// (folderNode.prepare). So a failed build returns its error, also when shards
+// exist, and a build test sees each failure. A search serves those shards.
 func ensureFolderCorpusFresh(ctx context.Context, plan node) (corpusIndexState, error) {
 	return ensureFolderCorpusFreshWithExecution(ctx, plan, testLexicalSearchExecution(), &semanticDemand{plan: plan})
 }
@@ -49,15 +49,16 @@ func runIndexingWithCache(
 	return err
 }
 
-// prepareAndSearchCorpus makes the node at plan current and runs userQ on it
-// with a lexical execution (strictNode).
+// prepareAndSearchCorpus makes the node at plan current and runs qp on it
+// with a lexical execution (strictNode). planQuery gives qp, as for a
+// --lexical-only search.
 func prepareAndSearchCorpus(
 	ctx context.Context,
 	plan node,
-	userQ query.Q,
+	qp queryPlan,
 	config searchConfig,
 ) ([]corpusSearchResult, dirtyFileSet, error) {
-	return strictNode(ctx, plan, queryPlan{strict: userQ}, config, testLexicalSearchExecution())
+	return strictNode(ctx, plan, qp, config, testLexicalSearchExecution())
 }
 
 // ensureGitCorpusFresh runs the node refresh of a search (gitNode.prepare) on

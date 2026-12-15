@@ -59,24 +59,17 @@ const semanticNormalizedSquaredNormTolerance = 1e-3
 // holds it (lateOnCoreMLKey).
 //
 // It is a constant because the binary embeds both assets. Before, each process
-// that read vectors hashed the 31 MB compressed model to compute it. The cache
-// budget check did this too, before any build or search: 10 to 16 ms of CPU on
-// a quiet host. TestRerankAcceptanceCalibrationContract computes it from the
-// embedded bytes. So a new model, tokenizer, or semanticModelAlgorithmRevision
-// fails that test, which prints the new value.
+// that read vectors hashed the compressed model and tokenizer (31.7 MB) to
+// compute it. The cache budget check did this too, before any build or search:
+// 9 to 15 ms of CPU at a SHA-256 rate of 2.2 to 3.4 GB/s.
+// TestRerankAcceptanceCalibrationContract computes it from the embedded bytes.
+// So a new model, tokenizer, or semanticModelAlgorithmRevision fails that test,
+// which prints the new value.
 const semanticModelCompatibility = semanticModelAlgorithmRevision + "-" + semanticModelCompatibilityDigest
 
 // semanticModelCompatibilityDigest is the digest part of
 // semanticModelCompatibility.
 const semanticModelCompatibilityDigest = "76339ee2c2f5a452923bf85c0a72d6bb"
-
-// semanticModelCompatibilityFor names the model and tokenizer bytes. Only tests
-// call it, to check semanticModelCompatibility. Its framing must stay: the
-// value is a field of the row-key prefix (semanticRowKeyPrefix), and a new
-// value embeds every stored row again.
-func semanticModelCompatibilityFor(model, tokenizer []byte) string {
-	return semanticModelAlgorithmRevision + "-" + newCacheKey(semanticModelAlgorithmRevision).addBytes(model, tokenizer).hex(16)
-}
 
 // semanticRepresentationCompatibility names the stored representation in the
 // generation key. The "r0" after the fine count is the number of refinement
@@ -168,6 +161,11 @@ var semanticInferenceRuntime = sync.OnceValue(func() string {
 	return bundle.Version
 })
 
+// semanticGenerationKey names the generation folder of source
+// (semanticGenerationDir). It holds each input that decides the stored rows
+// and vectors: source, model, extractor, representation, codec, inference
+// runtime, and format. A change of any of them gives a new folder, so no
+// search reads vectors that another input made.
 func semanticGenerationKey(source string) string {
 	return newCacheKey("seek-semantic-generation-v3").add(
 		source,
@@ -519,9 +517,9 @@ func refreshSemanticRowsCheck(dir string, check fileStamp) {
 }
 
 // rewriteSemanticManifest reads the manifest of dir and lets update change it.
-// When update returns true, it writes the new manifest in place
-// (writeCacheFileAtomic). So a reader sees the old manifest or the new one. A
-// failure keeps the old manifest.
+// When update returns true, it replaces the manifest file through a temporary
+// file (writeCacheFileAtomic). So a reader sees the old manifest or the new
+// one. A failure keeps the old manifest.
 func rewriteSemanticManifest(dir string, update func(*semanticManifest) bool) {
 	manifest, err := readSemanticManifestUnchecked(dir)
 	if err != nil || !update(&manifest) {

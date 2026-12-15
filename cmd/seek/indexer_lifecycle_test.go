@@ -441,7 +441,10 @@ func TestReader_BackPressureQueuesAcquires(t *testing.T) {
 //
 // It also sets the build slots to budget and the index window
 // (indexWindowBytes) to half of budget. So the large-document windows, the
-// delta payload limits, and the build slots fit the small budget.
+// delta payload limits, and the build slots fit the small budget. This is not
+// the rule of the process budget, which keeps two maximum-weight documents
+// free: a test budget is smaller than one such document.
+// TestProcessBuildBudgetKeepsTheProof checks the process values.
 func swapReadSemaphoreForTest(budget int64) func() {
 	mustHoldTestReadSemMu()
 	old := readSemaphore

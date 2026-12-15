@@ -86,12 +86,12 @@ func (workspace *semanticCentroidWorkspace) loadTokens(
 // centroid with every token in one call. So the selection makes one dots call
 // on the packed tokens for each centroid but the last, which no later pick
 // reads. A scalar Go loop took 6.8 to 9.0 % of the busy build CPU samples.
-// BenchmarkLateOnSemanticUnitEmbedding gave 20.6 µs per row of 128 tokens,
-// against 65.2 µs for the loop and 87.7 µs for one Gram call. At 32 tokens it
-// gave 5.7 µs, against 16.7 µs and 8.3 µs. The loop added in float32 (an error
-// of up to about 3e-6 for one 48-component dot product). NumKong adds the
-// float32 products in float64. Each kernel family agrees with a float64 sum to
-// 1e-12 of the sum of the absolute products
+// BenchmarkLateOnSemanticUnitEmbedding gave 20.63 µs per row of 128 tokens,
+// against 65.23 µs for the loop and 87.74 µs for one Gram call. At 32 tokens
+// it gave 5.75 µs, against 16.67 µs and 8.26 µs. The loop added in float32
+// (an error of up to about 3e-6 for one 48-component dot product). NumKong
+// adds the float32 products in float64. Each kernel family agrees with a
+// float64 sum to 1e-12 of the sum of the absolute products
 // (TestSemanticNumKongDotsF32MatchesFloat64Oracle). So two hosts can choose
 // another token only at a near tie, and two accepted model providers already
 // differ by much more (lateOnProbeAgreementLimit). The generation key holds

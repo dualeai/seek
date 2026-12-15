@@ -502,18 +502,13 @@ func removeDamagedFamilyManifest(ctx context.Context, plan node, err error) {
 	}
 }
 
-// nodePreparations counts prepareNode calls; tests read it to see one
-// preparation per node per command.
-var nodePreparations atomic.Int64
-
 // prepareNode makes the index of one node current through its kind
-// (nodeKind.prepare) and counts the preparation.
+// (nodeKind.prepare).
 func prepareNode(
 	ctx context.Context,
 	plan node,
 	execution searchExecution,
 ) (openedNode, error) {
-	nodePreparations.Add(1)
 	if plan.behavior == nil {
 		return openedNode{}, fmt.Errorf("%w: the %s node %s has no kind behavior", errInvariant, plan.kind, plan.root)
 	}
@@ -611,8 +606,8 @@ func commandStop(ctx context.Context, err error) error {
 }
 
 // servesStale reports whether a node whose update failed with err serves its
-// published shards. When shards exist, it writes the stale-index warning once.
-// With no shard, the error fails the node.
+// published shards. When shards exist, it writes the stale-index warning of
+// err (reportStaleIndexWarning). With no shard, the error fails the node.
 func (store corpusStore) servesStale(err error) bool {
 	if !shardsExist(store.indexDir) {
 		return false
@@ -755,11 +750,14 @@ func withCommandWarnings(ctx context.Context) context.Context {
 }
 
 // warnOnce reports whether this command has not yet warned for kind and
-// root, and records it. With no registry (a direct call in a test) it reports
-// true.
+// root, and records it. Every command sets the registry (searchGraph). A
+// context with no registry is a Seek defect, and its warnings can repeat. So
+// warnOnce then writes a warning with errInvariant and reports true: the
+// warning of the caller still shows.
 func warnOnce(ctx context.Context, kind, root string) bool {
 	warnings, ok := ctx.Value(commandWarningsKey{}).(*commandWarnings)
 	if !ok {
+		slog.Warn("A warning has no command registry, so it can repeat", "kind", kind, "root", root, "error", errInvariant)
 		return true
 	}
 	key := canonicalCorpusPath(root)

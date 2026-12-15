@@ -325,8 +325,9 @@ func ensureFolderCorpusFreshWithExecution(ctx context.Context, plan node, execut
 			// build when the text family is not current (vectorFiles).
 			files, partial := demand.vectorFiles(ctx, stateHash, !build.lexical, keep, selected)
 			if files == nil {
-				// No file is due: a generation of the state, if any, holds the
-				// selection, and the activation binds it.
+				// No file is due (vectorFiles). A generation of the state, if
+				// any, holds the selection, or the selection failed and the
+				// read meets that error. The activation binds that generation.
 				semanticCovered = present
 				return
 			}
@@ -955,6 +956,7 @@ func appendFolderCandidateHash(h *keyHash, c folderCandidate) {
 	h.add("file", c.name).addUint(uint64(c.mode), uint64(c.size), uint64(c.mtime), uint64(c.ctime), c.dev, c.ino, dataless)
 }
 
+// finishFolderStateHash gives the state hash of h: 16 hex digits.
 func finishFolderStateHash(h *keyHash) string { return h.hex(8) }
 
 // streamFolderFilesWithMarkers returns a channel that yields file contents for

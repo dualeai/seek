@@ -114,16 +114,20 @@ func lateOnCoreMLCompiledPath(keyDir string) string {
 // (lateOnCoreMLCompiledDir). ONNX Runtime names the files of the compile, so
 // the GC keeps it whole. A young compiled.tmp-* folder stays by the temp rule.
 // When the provider check rejected the provider on this host, no search reads
-// the compile (newLateOnRowEncoder takes the CPU provider). Then only the
-// verdict stays, and the host does not probe again. A run that pins the
-// provider (SEEK_PROVIDER) compiles again.
+// the compile (newLateOnRowEncoder takes the CPU provider). Then the GC removes
+// the published compile and keeps the verdict and the lock file. The verdict
+// stops a new probe on this host. A run that pins the provider (SEEK_PROVIDER)
+// compiles again. The temp rule keeps its young compiled.tmp-* folder, so the
+// GC of a peer does not remove it during the compile.
 func coreMLCacheNode(cacheRoot string) (string, *cacheNode) {
 	key := lateOnCoreMLKey()
-	names := map[string]*cacheNode{lateOnProviderVerdictFile: nil}
-	if readLateOnProviderRecord(filepath.Join(lateOnCoreMLKeyDir(cacheRoot, key), lateOnProviderVerdictFile)).verdict != lateOnVerdictRejected {
-		names[lateOnCoreMLCompiledDir] = nil
+	node := &cacheNode{folder: inCoreMLKey, names: map[string]*cacheNode{lateOnProviderVerdictFile: nil}}
+	if readLateOnProviderRecord(filepath.Join(lateOnCoreMLKeyDir(cacheRoot, key), lateOnProviderVerdictFile)).verdict == lateOnVerdictRejected {
+		node.temps = []string{lateOnCoreMLCompiledDir}
+	} else {
+		node.names[lateOnCoreMLCompiledDir] = nil
 	}
-	return lateOnCoreMLDir, cacheFolder(lateOnCoreMLFormatDir, cacheFolder(key, &cacheNode{folder: inCoreMLKey, names: names}))
+	return lateOnCoreMLDir, cacheFolder(lateOnCoreMLFormatDir, cacheFolder(key, node))
 }
 
 // lateOnCoreMLCompiledDir is the published Core ML compile in the key folder
@@ -463,10 +467,10 @@ const lateOnProviderVerdictFile = "provider-verdict"
 
 // lateOnVerdictLocation holds the path of the verdict for the provider in use.
 // rejectLateOnAcceleratedProvider runs long after selection, after a vector
-// build, scan, or ranking fault (semanticModelFuture.recordFault). This path
-// saves it from computing again a path that selection knew. Selection stores
-// it. An empty value means that selection read no
-// verdict in this process (a pinned provider), so there is nothing to reject.
+// build, scan, or ranking fault (semanticModelFuture.recordFault). Selection
+// stores the path, so rejectLateOnAcceleratedProvider does not compute it
+// again. An empty value means that selection read no verdict in this process
+// (a pinned provider), so there is nothing to reject.
 var lateOnVerdictLocation atomic.Value
 
 // rejectLateOnAcceleratedProvider records that the accelerated provider

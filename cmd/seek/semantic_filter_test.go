@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/sourcegraph/zoekt/index"
@@ -98,6 +101,33 @@ func TestSemanticSelectedRowsHonorsCancellation(t *testing.T) {
 	_, _, err := semanticSelectedRows(ctx, generation, selectedFilesKeep("main.go"))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error=%v, want cancellation", err)
+	}
+}
+
+// TestSemanticScanKeepsEveryRowOfEqualVectors gives 2,048 rows one stored
+// vector. The scan scores each row on its own, so it must give every row, in
+// row order, from the "exact" backend. A graph in front of the scan can leave
+// rows with one shared vector unreachable. The USearch graph that Seek had
+// before gave 144 of 300 such files. On 4 CPUs the scan splits the rows over
+// 4 workers, so the test also covers the merge of their hits.
+func TestSemanticScanKeepsEveryRowOfEqualVectors(t *testing.T) {
+	const rowCount = 2_048
+	stored := testSemanticStoredFineVectors(semanticVector{0: 1})
+	generation := &semanticGeneration{vectors: slices.Repeat([]semanticFineF16Vectors{stored}, rowCount)}
+	for _, procs := range []int{1, 4} {
+		t.Run(fmt.Sprintf("GOMAXPROCS=%d", procs), func(t *testing.T) {
+			previous := runtime.GOMAXPROCS(procs)
+			t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+			hits, backend, rows, err := searchSemanticRows(t.Context(), generation, testSemanticQuery(semanticVector{0: 1}), nil, noSemanticFloor)
+			if err != nil || backend != "exact" || rows != rowCount || len(hits) != rowCount {
+				t.Fatalf("hits=%d backend=%q rows=%d err=%v, want %d hits from the exact scan", len(hits), backend, rows, err, rowCount)
+			}
+			for index, hit := range hits {
+				if hit.row != uint64(index) {
+					t.Fatalf("hit %d is row %d, want the rows in row order", index, hit.row)
+				}
+			}
+		})
 	}
 }
 

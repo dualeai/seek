@@ -114,17 +114,17 @@ func TestCorpusLockReadsHoldAtOnce(t *testing.T) {
 }
 
 // TestCorpusLockReadWaitsForPublishUntilCancel holds the corpus lock as a
-// wedged publish would: the read waits until its context ends, with no
-// unlocked read of the remaining shards. Once the publish ends, the same wait
-// gets the lock, however long the publish took. The test runs in a synctest
-// bubble, so each hold lasts lockWaitProof of fake time: a wait deadline
-// fails the test. The wait polls (forcePollWait), because fake time does not
-// pass during a kernel wait.
+// wedged publish would: a node read (openNodeRead) waits until its context
+// ends, with no unlocked read of the remaining shards. Once the publish ends,
+// the same wait gets the lock, however long the publish took. The test runs
+// in a synctest bubble, so each hold lasts lockWaitProof of fake time: a wait
+// deadline fails the test. The wait polls (forcePollWait), because fake time
+// does not pass during a kernel wait.
 func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 	forcePollWait(t)
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		indexDir := filepath.Join(dir, "index")
+		indexDir := corpusIndexDirOf(dir)
 		if err := os.MkdirAll(indexDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +134,7 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 		release := holdLock(t, corpusLock, dir, lockExclusive)
 		_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, dir, lockShared)
 		type result struct {
-			hold *lockHold
+			read *nodeRead
 			err  error
 		}
 		read := make(chan result, 1)
@@ -143,8 +143,8 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 		holdAgainst := func(ctx context.Context) {
 			t.Helper()
 			go func() {
-				hold, _, err := corpusLock.wait(ctx, dir, lockShared)
-				read <- result{hold: hold, err: err}
+				opened, _, err := openNodeRead(ctx, node{cacheDir: dir, indexDir: indexDir}, nil)
+				read <- result{read: opened, err: err}
 			}()
 			<-waiting
 			time.Sleep(lockWaitProof)
@@ -167,14 +167,15 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 		if got.err != nil {
 			t.Fatalf("read after the publish: %v", got.err)
 		}
-		got.hold.release()
+		got.read.close()
 	})
 }
 
 // lockWaitProof is how long a lock test holds a lock that another wait needs,
 // in the fake time of a synctest bubble. So a lock wait with a deadline of 10
 // minutes or less fails the test. A longer hold costs real time. The wait tries
-// the real lock every 2 to 10 ms of fake time, and an hour took 10 s.
+// the real lock every 2 to 15 ms of fake time: the poll maximum (2 or 10 ms)
+// and its jitter. So an hour of fake time makes 240,000 to 1,800,000 real tries.
 const lockWaitProof = 10 * time.Minute
 
 // TestLockBuildWaitsForAnotherBuildUntilCancel holds the build lock of a node
@@ -284,6 +285,20 @@ func TestLockWaitSignalNamesTheLock(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestLockWaitLineMatchesOneMode writes the shared wait line of buildLock as a
+// CLI process writes it with --verbose (newCLILogger). The exclusive wait line
+// of buildLock starts that line, but only the shared matcher accepts it. So a
+// process test that acts at an exclusive wait never acts at a shared one.
+func TestLockWaitLineMatchesOneMode(t *testing.T) {
+	lock := buildLock.path(t.TempDir())
+	var stderr bytes.Buffer
+	newCLILogger(&stderr, true).Debug(buildLock.waitLine(lockShared), "lock", lock)
+	line := stderr.String()
+	if lockWaitLine(buildLock.waitLine(lockExclusive), lock)(line) || !lockWaitLine(buildLock.waitLine(lockShared), lock)(line) {
+		t.Fatalf("the stderr line %q matches the wrong mode", line)
+	}
 }
 
 // TestLockWaitBelowAHeldRankFails proves that a wait at or below the rank of

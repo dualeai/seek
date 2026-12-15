@@ -26,8 +26,9 @@ import (
 // covers the whole corpora tree, with the unit store. After a search, each
 // corpus that it published records its size in a ledger file. Before any
 // build, a search checks that its new generations fit. After the search, it
-// evicts the unit-store segments and then the least recently used corpora that
-// it did not use, until the cache fits again.
+// evicts until the cache fits again: the corpora of another layout, then the
+// unit-store segments, then the least recently used corpora that it did not
+// use (planCorpusEviction).
 const (
 	// corpusSizeFile is the ledger entry of one corpus: its bytes on disk.
 	corpusSizeFile = ".size"
@@ -640,10 +641,10 @@ func dirtyContentBytes(ctx context.Context, repoDir string, files []string, prob
 }
 
 // committedContentBytes sums the blobs of head that the index reads
-// (nativeGitBlobMode) and that fit a document. One git ls-tree with sizes
-// lists them, with the parser of the full build (readNativeGitTree). With
-// probe, the build's batch reads them, and a binary blob counts 0
-// (committedBlobBytes).
+// (nativeGitBlobMode) and that fit a document. One git ls-tree lists them,
+// with the parser of the full build (readNativeGitTree). Without probe it
+// lists their sizes too (ls-tree -l). With probe, the build's batch reads
+// them, and a binary blob counts 0 (committedBlobBytes).
 func committedContentBytes(ctx context.Context, paths gitPaths, head string, probe bool) (int64, error) {
 	if normalizeCommittedTreeish(head) == gitNoHead {
 		return 0, nil
@@ -757,12 +758,12 @@ func committedBlobBytes(batch *nativeGitBatch, entries []gitTreeEntry, probe boo
 }
 
 // enforceCacheBudget runs after a search. It records the ledger size of each
-// corpus that the search used and whose ledger is stale. Then it evicts the
-// oldest unit-store segments and the least recently used corpora that the
-// search did not use, until the cache fits (planCorpusEviction). It has no
-// time limit: the budget is the only disk limit. It does nothing when the
-// search published nothing, or when the cache is on a network or FUSE file
-// system (as gc).
+// corpus that the search used and whose ledger is stale. Then it evicts until
+// the cache fits (planCorpusEviction): the corpora of another layout, the
+// oldest unit-store segments, then the least recently used corpora that the
+// search did not use. It has no time limit: the budget is the only disk
+// limit. It does nothing when the search published nothing, or when the cache
+// is on a network or FUSE file system (as gc).
 func enforceCacheBudget(plans []node) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil || cacheOnNetworkFS() {

@@ -614,21 +614,35 @@ func TestE2EFilterTypeFilePrintsNamesOnly(t *testing.T) {
 }
 
 // TestE2EFilterUpstreamPanicForms runs descriptions with type:filematch,
-// type:repo, their t: spellings, and a negated -case: in the real process.
-// Zoekt's per-shard searcher panics on these atoms (an upstream bug). Seek
-// recovers the panic at the shard and skips the node with one warning that
-// names the panic. With no other node, the search prints nothing and ends
-// with exit code 1. The type: rows keep strict ranking, so the search writes
-// no vectors.
+// type:repo, their t: spellings, and a negated -case:. Zoekt's per-shard
+// searcher panics on these atoms (an upstream bug). Seek recovers the panic at
+// the shard and skips the node with one warning that names the panic. With no
+// other node, the search prints nothing and finds no match. The type: rows
+// keep strict ranking, so the search writes no vectors. One row runs in the
+// real process, which ends with exit code 1 and writes the warning to stderr.
+// The other rows run in this process with the test model, so no row starts
+// the bundled model.
 func TestE2EFilterUpstreamPanicForms(t *testing.T) {
 	requireTools(t)
 	folder := t.TempDir()
 	writeFileAt(t, folder, "a.go", "package sample\n// zqmark\n")
+	t.Run("process", func(t *testing.T) {
+		cache := t.TempDir()
+		result := runCLIProcessWithCache(t, cache, folder, []string{"zqalpha zqbeta type:filematch", folder}, nil)
+		if result.code != 1 || result.stdout != "" ||
+			strings.Count(result.stderr, "Skipped a search node") != 1 ||
+			!strings.Contains(result.stderr, "shard search panicked") {
+			t.Fatalf("code=%d stdout=%q, want one skipped-node warning for the shard panic:\n%s",
+				result.code, result.stdout, result.stderr)
+		}
+		if dirs := e2eFilterSemanticDirs(t, cache); len(dirs) != 0 {
+			t.Fatalf("the search wrote vector generations: %v", dirs)
+		}
+	})
 	for _, test := range []struct {
 		query  string
 		strict bool
 	}{
-		{"zqalpha zqbeta type:filematch", true},
 		{"zqalpha zqbeta t:filematch", true},
 		{"zqalpha zqbeta type:repo", true},
 		{"zqalpha zqbeta t:repo", true},
@@ -636,20 +650,26 @@ func TestE2EFilterUpstreamPanicForms(t *testing.T) {
 		{"-case:yes zqalpha zqbeta", false},
 	} {
 		t.Run(test.query, func(t *testing.T) {
-			cache := t.TempDir()
-			result := runCLIProcessWithCache(t, cache, folder, []string{test.query, folder}, nil)
-			if result.code != 1 || result.stdout != "" ||
-				strings.Count(result.stderr, "Skipped a search node") != 1 ||
-				!strings.Contains(result.stderr, "shard search panicked") {
-				t.Fatalf("code=%d stdout=%q, want one skipped-node warning for the shard panic:\n%s",
-					result.code, result.stdout, result.stderr)
+			home := setTestUserCache(t)
+			logs := captureTestLogs(t, slog.LevelWarn)
+			run := e2eFilterSearch(t, test.query, folder)
+			skipped := 0
+			for _, record := range logs.Records() {
+				if record.Message == "Skipped a search node; its results are missing" &&
+					strings.Contains(fmt.Sprint(testLogAttrs(record)["cause"]), "shard search panicked") {
+					skipped++
+				}
+			}
+			if !errors.Is(run.err, errNoMatch) || run.output != "" || skipped != 1 {
+				t.Fatalf("err=%v, %d warnings for the shard panic; want no match and one warning:\n%s",
+					run.err, skipped, run.output)
 			}
 			if !test.strict {
 				return
 			}
 			// The model route builds the vectors of a node before it reads the
 			// node, so a panic on that route leaves a vector generation.
-			if dirs := e2eFilterSemanticDirs(t, cache); len(dirs) != 0 {
+			if dirs := e2eFilterSemanticDirs(t, home); len(dirs) != 0 {
 				t.Fatalf("the search wrote vector generations: %v", dirs)
 			}
 		})

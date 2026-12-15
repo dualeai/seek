@@ -110,8 +110,8 @@ func TestSemanticModelFutureReusesOneQueryForRetrievalAndRerank(t *testing.T) {
 // waitingQueryScorer is hybridTestScorer with a query preparation that waits
 // for release and then returns err. A test with it proves that the
 // model future waits for a started query before it closes the model. It also
-// proves that the future keeps the query result for later callers. It cannot
-// prove that a real model call stops when its context ends.
+// proves that a caller after Close gets the closed error. It cannot prove that
+// a real model call stops when its context ends.
 type waitingQueryScorer struct {
 	hybridTestScorer
 	release <-chan struct{}
@@ -186,6 +186,9 @@ func TestSemanticModelFutureCloseWaitsForStartedQuery(t *testing.T) {
 	}
 }
 
+// TestSemanticModelFutureCloseAfterFactoryFailure starts the query of a future
+// whose model factory fails. The query gets the factory error. Then Close
+// returns no error, because the future holds no model to close.
 func TestSemanticModelFutureCloseAfterFactoryFailure(t *testing.T) {
 	want := errors.New("model setup failed")
 	future := newSemanticModelFuture(t.Context(), func(context.Context) (semanticModel, error) {

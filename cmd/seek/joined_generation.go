@@ -60,6 +60,10 @@ func runJoinedIndexBuilds(lexical, semantic func()) {
 	builds.Wait()
 }
 
+// readJoinedGeneration reads the joined descriptor in cacheDir. It fails on a
+// file that is not regular or is larger than joinedGenerationMaxBytes. It also
+// fails on JSON that is not strict (decodeStrictJSON), on another format, and
+// on a missing field.
 func readJoinedGeneration(cacheDir string) (joinedGenerationDescriptor, error) {
 	path := filepath.Join(cacheDir, joinedGenerationFile)
 	file, err := openRegularCacheFile(path)

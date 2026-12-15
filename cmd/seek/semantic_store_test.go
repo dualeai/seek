@@ -394,7 +394,7 @@ func TestReadVerifiedSemanticRowsReadsInputOnce(t *testing.T) {
 func TestReadSemanticRowsRejectsWrongRowIndex(t *testing.T) {
 	rows := []semanticUnit{
 		{row: 0, path: "main.go", start: 0, end: 1, kind: semanticUnitSymbol, parserResult: semanticParserCTags},
-		{row: 1, path: "main.go", start: 1, end: 2, kind: semanticUnitSymbol, parserResult: semanticParserCTags},
+		{row: 1, path: "main.go", start: 10, end: 20, kind: semanticUnitSymbol, parserResult: semanticParserCTags},
 	}
 	path := filepath.Join(t.TempDir(), semanticRowsFile)
 	if _, err := writeSemanticRows(path, rows); err != nil {
@@ -407,7 +407,12 @@ func TestReadSemanticRowsRejectsWrongRowIndex(t *testing.T) {
 	if _, err := readSemanticRowsFrom(bytes.NewReader(encoded), 2, false); err != nil {
 		t.Fatalf("valid rows: %v", err)
 	}
+	// Row 1 starts at byte 10, so the check below tells its index field
+	// from its start field.
 	second := semanticRowsHeaderBytes + semanticRowFixedBytes + len(rows[0].path)
+	if index := binary.LittleEndian.Uint64(encoded[second:]); index != 1 {
+		t.Fatalf("the offset of row 1 holds %d, not its index 1", index)
+	}
 	binary.LittleEndian.PutUint64(encoded[second:], 7)
 	if _, err := readSemanticRowsFrom(bytes.NewReader(encoded), 2, false); err == nil {
 		t.Fatal("rows.bin with index 7 at position 1 was accepted")
@@ -662,11 +667,17 @@ func testLargeSemanticManifest(t *testing.T, rows uint64) semanticManifest {
 	return manifest
 }
 
+// TestValidateSemanticManifestChecksMinimumRowsLength makes a valid manifest
+// of 1,765,377 rows invalid with a 16-byte row file. The check of the lengths
+// must reject it, so a read does not allocate the rows of a short file.
 func TestValidateSemanticManifestChecksMinimumRowsLength(t *testing.T) {
 	manifest := testLargeSemanticManifest(t, 1_765_377)
+	if err := validateSemanticManifest(manifest, "head"); err != nil {
+		t.Fatalf("the manifest before the change: %v", err)
+	}
 	manifest.RowsFile.Bytes = 16
-	if err := validateSemanticManifest(manifest, "head"); err == nil {
-		t.Fatal("short row file must fail before row allocation")
+	if err := validateSemanticManifest(manifest, "head"); err == nil || !strings.Contains(err.Error(), "invalid lengths") {
+		t.Fatalf("short row file: %v, want the length error before row allocation", err)
 	}
 }
 

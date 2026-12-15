@@ -17,7 +17,7 @@ import (
 // gitIndexCopyPrefix starts the name of each private index copy in a corpus
 // folder (indexCopyName). The walk lock of a copy (walkLock) and the temporary
 // file of a seed start with it too. So do the lock files that Git makes for a
-// copy (<copy>.lock, <copy>-pid.lock). Then pruneIndexCopies can find every
+// copy (<copy>.lock, <copy>~pid.lock). Then pruneIndexCopies can find every
 // file that a copy can leave. No other file of a corpus folder starts with it.
 const gitIndexCopyPrefix = "git-index-"
 
@@ -156,7 +156,7 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 		// Git saves the copy only when the status changes it. A seed that
 		// it left as it was stays warm through the marker, so the next
 		// captures take no walk lock.
-		_ = touchCacheMarker(filepath.Join(cacheDir, name+gitIndexWalkedSuffix))
+		_ = touchCacheMarker(filepath.Join(cacheDir, indexCopyWalkedName(name)))
 	}
 	// A removal that takes no lock, such as one by hand, can remove the
 	// folder or the copy while Git runs. Git then reads an empty index. A new
@@ -231,7 +231,7 @@ func indexCopyCold(cacheDir, indexFile string) (os.FileInfo, bool, error) {
 	if !saved.ModTime().Before(index.ModTime()) {
 		return index, false, nil
 	}
-	_, walked := lstatRegular(copyPath + gitIndexWalkedSuffix)
+	_, walked := lstatRegular(indexCopyWalkedName(copyPath))
 	return index, !walked, nil
 }
 
@@ -242,6 +242,11 @@ func indexCopyCold(cacheDir, indexFile string) (os.FileInfo, bool, error) {
 func indexCopyName(info os.FileInfo) string {
 	return gitIndexCopyPrefix + fileStampName(info)
 }
+
+// indexCopyWalkedName names the walked marker of the copy name. A path of a
+// copy gives the path of its marker. The capture, the cold check, and the
+// prune use it, so they agree on one name.
+func indexCopyWalkedName(name string) string { return name + gitIndexWalkedSuffix }
 
 // seedIndexCopy copies the index at indexFile into cacheDir and returns the
 // name of the copy. It reads one open file (openWorkTreeFile refuses a symlink
@@ -286,8 +291,8 @@ func seedIndexCopy(ctx context.Context, cacheDir, indexFile string, mode publish
 // pruneIndexCopies removes every other file of the copy prefix in cacheDir.
 // These are the copies, walk locks, and walked markers of older stamps. They
 // are also the temporary files and lock files that a killed seed or Git left.
-// It keeps the copy and the walk lock of the current stamp of indexFile:
-// another process can use them now. It also keeps a young temporary file of
+// It keeps the copy, the walk lock, and the walked marker of the current stamp
+// of indexFile: another process can use them now. It also keeps a young temporary file of
 // that copy (sweepCacheDir). The temp rule of the sweep also removes an aged
 // temporary file of another name: it is a leftover (cacheTempMaxAge). It takes
 // the corpus lock exclusive with no wait, so no Git reads a copy while it
@@ -305,7 +310,7 @@ func pruneIndexCopies(ctx context.Context, cacheDir, indexFile string) {
 		keep = indexCopyName(info)
 	}
 	sweepCacheDir(ctx, cacheDir, &cacheNode{
-		names: map[string]*cacheNode{keep: nil, keep + gitIndexWalkSuffix: nil, keep + gitIndexWalkedSuffix: nil},
+		names: map[string]*cacheNode{keep: nil, walkLock.key(keep).name: nil, indexCopyWalkedName(keep): nil},
 		allow: func(_, name string) bool { return !strings.HasPrefix(name, gitIndexCopyPrefix) },
 	}, time.Now(), func(path string) { _ = os.Remove(path) })
 }

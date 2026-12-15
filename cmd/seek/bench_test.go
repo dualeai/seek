@@ -36,17 +36,28 @@ func benchmarkRefreshGit(ctx context.Context, paths gitPaths, plan node) error {
 // --- Microbenchmarks of search-time functions ---
 // These cover functions that run on each search.
 
+// BenchmarkComputeStateHash_Small times the state hash of a Git node
+// (gitCorpusStateHash) for a clean repository: two path identities and the
+// git status. The name stays for the CodSpeed history.
 func BenchmarkComputeStateHash_Small(b *testing.B) {
+	dir := b.TempDir()
+	paths := gitPaths{RepoDir: dir, CommonDir: dir}
 	// A clean repository: the two header records only, about 70 bytes.
 	input := "# branch.oid abc123def456789012345678901234567890\x00# branch.head main\x00"
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		newStateHash("seek-git-state-v4").add(input).hex(8)
+		gitCorpusStateHash(paths, repoState{RawOutput: input})
 	}
 }
 
+// BenchmarkComputeStateHash_Dirty times gitCorpusStateHash over the git status
+// of 50 dirty files. The state names no file, so the hash stats no file: the
+// BenchmarkRepoStateFingerprint_* benchmarks time those stats. The name stays
+// for the CodSpeed history.
 func BenchmarkComputeStateHash_Dirty(b *testing.B) {
+	dir := b.TempDir()
+	paths := gitPaths{RepoDir: dir, CommonDir: dir}
 	// A repository with 50 dirty files and their stat fields: about 5 KB.
 	var sb strings.Builder
 	sb.WriteString("# branch.oid abc123def456789012345678901234567890\x00# branch.head main\x00")
@@ -62,7 +73,7 @@ func BenchmarkComputeStateHash_Dirty(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		newStateHash("seek-git-state-v4").add(input).hex(8)
+		gitCorpusStateHash(paths, repoState{RawOutput: input})
 	}
 }
 
@@ -1058,17 +1069,17 @@ func BenchmarkMultiCorpus_WarmSearchAndFormat(b *testing.B) {
 			b.Fatal("multi corpus fixture should not be empty")
 		}
 	}
-	userQ, err := parseSearchQuery("multi_corpus_marker")
+	qp, err := planQuery("multi_corpus_marker", lexicalOnlySearch)
 	if err != nil {
 		b.Fatalf("parse query: %v", err)
 	}
 
 	for b.Loop() {
-		resultsA, _, err := prepareAndSearchCorpus(ctx, planA, userQ, defaultSearchConfig())
+		resultsA, _, err := prepareAndSearchCorpus(ctx, planA, qp, defaultSearchConfig())
 		if err != nil {
 			b.Fatalf("search corpus A: %v", err)
 		}
-		resultsB, _, err := prepareAndSearchCorpus(ctx, planB, userQ, defaultSearchConfig())
+		resultsB, _, err := prepareAndSearchCorpus(ctx, planB, qp, defaultSearchConfig())
 		if err != nil {
 			b.Fatalf("search corpus B: %v", err)
 		}
@@ -2300,8 +2311,9 @@ func BenchmarkGC_DryRun_Render_N20(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	// A dry run records no size (runGCCommandCmd).
-	evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForBudget})
+	// A dry run plans in the mode of the GC and records no size
+	// (runGCCommandCmd).
+	evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: gcEvictionMode(false)})
 	if err != nil {
 		b.Fatal(err)
 	}

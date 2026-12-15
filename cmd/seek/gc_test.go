@@ -33,22 +33,60 @@ const seededCorpusBytes = 1 << 20
 
 // seedCorpus creates corpora/<hash>/ with an empty index directory, a .used
 // marker whose modification time is usedAt, and a ledger entry of
-// seededCorpusBytes. It returns the corpus directory.
+// seededCorpusBytes. It returns the corpus directory. It uses the path
+// functions and the writers of the cache, so the fixture follows the layout
+// that the GC reads.
 func seedCorpus(tb testing.TB, cacheRoot, hash string, usedAt time.Time) string {
 	tb.Helper()
-	dir := filepath.Join(cacheRoot, corporaDir, hash)
-	if err := os.MkdirAll(filepath.Join(dir, "index"), 0o755); err != nil {
+	dir := corpusCacheDir(cacheRoot, corpusID(hash))
+	if err := os.MkdirAll(corpusIndexDirOf(dir), 0o755); err != nil {
 		tb.Fatalf("mkdir corpus: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, corpusSizeFile), []byte(strconv.Itoa(seededCorpusBytes)), 0o644); err != nil {
+	if err := writeCacheFile(dir, corpusSizeFile, strconv.Itoa(seededCorpusBytes)); err != nil {
 		tb.Fatalf("write size: %v", err)
 	}
-	usedPath := filepath.Join(dir, usedFile)
-	if err := os.WriteFile(usedPath, nil, 0o644); err != nil {
+	usedPath := corpusUsedPath(dir)
+	if err := touchCacheMarker(usedPath); err != nil {
 		tb.Fatalf("write used: %v", err)
 	}
 	if err := os.Chtimes(usedPath, usedAt, usedAt); err != nil {
 		tb.Fatalf("chtimes used: %v", err)
+	}
+	return dir
+}
+
+// leftoverTemp makes the temporary file that writeCacheFileAtomic leaves for
+// dir/name when its writer stops before the publish. The file gets the
+// modification time at. The writer names the file, so the fixture follows the
+// name shape that the collector reads. It returns the path.
+func leftoverTemp(t *testing.T, dir, name string, at time.Time) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("stop before the publish")
+	var path string
+	if err := writeCacheFileAtomic(dir, name, 0o600, publishReplace, func(f *os.File) error {
+		path = f.Name()
+		return stop
+	}); !errors.Is(err, stop) {
+		t.Fatalf("write the temporary file of %s: %v", name, err)
+	}
+	// The failed write removed its file. A killed writer leaves it.
+	writeFixtureFile(t, path, "x")
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// buildDirIn makes a build folder in indexDir with newBuildDir, the one maker
+// of build folders, and returns its path.
+func buildDirIn(t *testing.T, indexDir string) string {
+	t.Helper()
+	dir, err := newBuildDir(indexDir)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return dir
 }
@@ -776,7 +814,7 @@ func TestRace_TouchUsedConcurrent(t *testing.T) {
 // the zero value for a corpus whose index directory holds no shard.
 func TestGC_DisplayName_EmptyCorpus(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "index"), 0o755); err != nil {
+	if err := os.MkdirAll(corpusIndexDirOf(dir), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	info := readCorpusDisplayInfo(dir)
@@ -1417,7 +1455,7 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		write(now, "search-assets-upgrade", "x"),
 		segment,
 		write(now, runtimeDir, bundle.FileName),
-		write(now, runtimeDir, bundle.FileName+cacheTempInfix+"1"),
+		leftoverTemp(t, lateOnRuntimeDir(root, bundle), bundle.FileName, now),
 		write(now, numkongDir, semanticNumKongRuntimeFileName),
 		write(now, rel(lateOnModelDir(root)), lateOnModelFileName),
 	}
@@ -1428,7 +1466,7 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		write(now, corporaDir, "junk"),
 		filepath.Dir(write(now, corporaDir, "not-a-hash", "x")),
 		filepath.Dir(write(now, corporaDir, semanticUnitsDir, "00ff", "1-1.seg")),
-		write(aged, runtimeDir, bundle.FileName+cacheTempInfix+"2"),
+		leftoverTemp(t, lateOnRuntimeDir(root, bundle), bundle.FileName, aged),
 		write(now, runtimeDir, "junk"),
 		// A marker of another stamp names a file that is gone.
 		write(now, runtimeDir, bundle.FileName+"."+strings.Repeat("0", 32)+".ok"),
@@ -1445,7 +1483,7 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	// Corpus 1, used now: the records of this binary stay, the records of
 	// another format and the leftovers go. Its ledger counts a few bytes.
 	corpus1 := fakeCorpusHash(1)
-	seedCorpus(t, root, corpus1, now)
+	corpus1Dir := seedCorpus(t, root, corpus1, now)
 	for _, name := range []string{stateFile, joinedGenerationFile, semanticLineageFile, bm25StatsFile, swappingMarkerFile} {
 		kept = append(kept, write(now, corporaDir, corpus1, name))
 	}
@@ -1456,8 +1494,8 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		stateFile, headFile, emptyFile, committedGitStateFile, lexicalMissingBlobsFile,
 		semanticLineageFile, joinedGenerationFile, swappingMarkerFile,
 	} {
-		kept = append(kept, write(now, corporaDir, corpus1, name+cacheTempInfix+"young"))
-		gone = append(gone, write(aged, corporaDir, corpus1, name+cacheTempInfix+"aged"))
+		kept = append(kept, leftoverTemp(t, corpus1Dir, name, now))
+		gone = append(gone, leftoverTemp(t, corpus1Dir, name, aged))
 	}
 	// A private Git index copy of any stamp, its walk lock, and a young
 	// temporary file of the copy stay. The lock file of a killed Git and an
@@ -1466,23 +1504,23 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	kept = append(kept,
 		write(now, corporaDir, corpus1, stamp),
 		write(now, corporaDir, corpus1, stamp+".walk"),
-		write(now, corporaDir, corpus1, stamp+cacheTempInfix+"1"),
+		leftoverTemp(t, corpus1Dir, stamp, now),
 	)
 	gone = append(gone,
 		write(now, corporaDir, corpus1, stamp+".lock"),
-		write(aged, corporaDir, corpus1, stamp+cacheTempInfix+"2"),
+		leftoverTemp(t, corpus1Dir, stamp, aged),
 	)
 	kept = append(kept,
 		write(now, corporaDir, corpus1, corpusIndexDir, "x_v16.00000"+shardSuffix),
 		write(now, corporaDir, corpus1, corpusIndexDir, "x_v16.00000"+metaSuffix),
 		write(now, corporaDir, corpus1, corpusIndexDir, familyManifestFile),
-		write(now, corporaDir, corpus1, corpusIndexDir, buildDirPrefix+"4-5-6", "x"),
+		write(now, rel(buildDirIn(t, corpusIndexDirOf(corpus1Dir))), "x"),
 	)
 	gone = append(gone,
 		write(now, corporaDir, corpus1, ".bm25-v2"),
 		write(now, corporaDir, corpus1, ".joined-v1"),
-		write(aged, corporaDir, corpus1, folderManifestFileName+cacheTempInfix+"2"),
-		ageDir(filepath.Dir(write(aged, corporaDir, corpus1, corpusIndexDir, buildDirPrefix+"1-2-3", "x"))),
+		leftoverTemp(t, corpus1Dir, folderManifestFileName, aged),
+		ageDir(filepath.Dir(write(aged, rel(buildDirIn(t, corpusIndexDirOf(corpus1Dir))), "x"))),
 		write(now, corporaDir, corpus1, corpusIndexDir, semanticGenerationPrefix+"0000", "x"),
 		write(now, corporaDir, corpus1, corpusIndexDir, "junk"),
 	)
@@ -1555,18 +1593,10 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 // of a held name goes, a young one stays, and one of an unknown name stays.
 func TestGCRemovesAnAgedTempOfAHeldRootName(t *testing.T) {
 	root := cacheRootForTest(t)
-	aged := filepath.Join(root, gcStampFile+cacheTempInfix+"aged")
-	young := filepath.Join(root, gcStampFile+cacheTempInfix+"young")
-	foreign := filepath.Join(root, "foreign"+cacheTempInfix+"aged")
-	for _, path := range []string{aged, young, foreign} {
-		writeFixtureFile(t, path, "x")
-	}
 	old := time.Now().Add(-2 * cacheTempMaxAge)
-	for _, path := range []string{aged, foreign} {
-		if err := os.Chtimes(path, old, old); err != nil {
-			t.Fatal(err)
-		}
-	}
+	aged := leftoverTemp(t, root, gcStampFile, old)
+	young := leftoverTemp(t, root, gcStampFile, time.Now())
+	foreign := leftoverTemp(t, root, "foreign", old)
 	runGC(t.Context(), gcOptions{skipThrottle: true})
 	if _, err := os.Stat(aged); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("aged temporary file of .last-gc: %v, want it removed", err)
@@ -1604,12 +1634,12 @@ func TestGCRemovesAnUnusedFolderWhole(t *testing.T) {
 }
 
 // TestGCKeepsEveryFileOfThisVersion runs the writers of this binary. These are
-// the runtime and model installs with their markers. A folder search builds
-// text and vectors, then a text-only search runs after a change. The text-only
-// build removes the descriptor and keeps the generation, which a later vector
-// build can bind. A Git node adds an uncommitted family, an overlay generation,
-// and a unit-store segment. The GC must keep every file that the writers made:
-// it uses the keys of the writers.
+// the installs of ONNX Runtime, the model, and NumKong, with their markers. A
+// folder search builds text and vectors, then a text-only search runs after a
+// change. The text-only build removes the descriptor and keeps the generation,
+// which a later vector build can bind. A Git node adds an uncommitted family,
+// an overlay generation, and a unit-store segment. The GC must keep every file
+// that the writers made: it uses the keys of the writers.
 func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 	requireTools(t)
 	resetNFSCheck(t)

@@ -130,9 +130,9 @@ func semanticSelectedRows(ctx context.Context, generation *semanticGeneration, k
 // in front of this scan. On a Kubernetes checkout (1,347,164 rows),
 // descriptions of 1 to 51 words walked 373 of the 379 graph shards to all of
 // their rows. The 6 other shards gave all of their rows too, so the graph
-// pruned no row. Its build took 37 to 40 % of the busy build CPU samples. The
-// graph and its coarse vectors took 35 % of the vector disk. backend names the
-// route for the debug record: "exact" scans every row, "filtered-exact" the
+// pruned no row. Its build took 37.4 to 39.9 % of the busy build CPU samples.
+// The graph and its coarse vectors took 35 % of the vector disk. backend names
+// the route for the debug record: "exact" scans every row, "filtered-exact" the
 // selected rows in row order. rows counts the scanned rows. A selection with no
 // row runs nothing and gives no backend.
 func searchSemanticRows(ctx context.Context, generation *semanticGeneration, query *semanticQueryEmbedding, keep func(path string) bool, floor float32) (hits []semanticHit, backend string, rows int, err error) {

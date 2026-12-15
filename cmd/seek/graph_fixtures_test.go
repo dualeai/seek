@@ -396,7 +396,8 @@ func addTestSubmodule(t testing.TB, parent, source, rel string) {
 }
 
 // installGitShim puts a git script first on PATH until the test ends. The
-// script runs gitShimSubcommand, defines gitShimHold, then runs body.
+// script runs gitShimSubcommand, defines seek_test_hold (gitShimHold), then
+// runs body.
 // SEEK_TEST_REAL_GIT names the real Git, so body can pass a call on to it.
 func installGitShim(t *testing.T, body string) {
 	t.Helper()

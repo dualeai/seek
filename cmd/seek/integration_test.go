@@ -211,15 +211,16 @@ func runSeekInRepo(t *testing.T, repoDir, pattern string) ([]string, error) {
 }
 
 // runSeekInPlannedGitCorpus refreshes and searches plan for pattern with no
-// CLI, and returns the file names of the results. Tests and benchmarks use it
-// to search a node that they planned before. A test of what a user sees uses
+// CLI, and returns the file names of the results. It plans the query as a
+// --lexical-only search does (planQuery). Tests and benchmarks use it to
+// search a node that they planned before. A test of what a user sees uses
 // runSeekInRepo or seek, which also run the CLI planning and the output format.
 func runSeekInPlannedGitCorpus(ctx context.Context, pattern string, plan node) ([]string, error) {
-	query, err := parseSearchQuery(pattern)
+	qp, err := planQuery(pattern, lexicalOnlySearch)
 	if err != nil {
 		return nil, err
 	}
-	results, _, err := prepareAndSearchCorpus(ctx, plan, query, defaultSearchConfig())
+	results, _, err := prepareAndSearchCorpus(ctx, plan, qp, defaultSearchConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -692,9 +693,10 @@ func TestRun_UnbornRepositoryClearsWarmCommittedIndex(t *testing.T) {
 
 // TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts writes state
 // and HEAD files that match an unborn branch, beside committed shard files that
-// remain from the last commit. In the meta_only case, only .meta files remain.
-// The search must find the new file, not the old commit, and remove the
-// committed files.
+// remain from the last commit. The state comes from the capture route of the
+// search, so it matches the next capture. In the meta_only case, only .meta
+// files remain. The search must find the new file, not the old commit, and
+// remove the committed files.
 func TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -729,7 +731,12 @@ func TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts(t *testing.T
 			); err != nil {
 				t.Fatal(err)
 			}
-			state := mustGitRepoStateIn(t, t.Context(), dir)
+			// The capture of the search: the warm search made .lock, so the
+			// git status runs on the private index copy (gitRepoState).
+			state, err := gitRepoState(t.Context(), paths)
+			if err != nil {
+				t.Fatalf("capture: %v", err)
+			}
 			if state.HeadSHA != gitNoHead {
 				t.Fatalf("HEAD=%q, want no-head", state.HeadSHA)
 			}

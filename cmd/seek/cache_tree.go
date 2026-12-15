@@ -5,23 +5,29 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 // This file is the one list of the cache. It holds the folder names and path
-// builders of every path that this binary writes under the cache root
-// (seekUserCacheRoot). It also holds the allow-list that the GC reads
-// (seekCacheTree, corpusCacheNode). A new cache path is one builder here, which
-// its writer calls, and one entry in the tree. So the GC and the writer use one
-// name, and the GC never removes a live path of this binary. Each cache object
-// follows these rules:
+// builders of the paths that this binary writes under the cache root
+// (seekUserCacheRoot). Only the Core ML compile, which one target builds, keeps
+// its names and its node in its own file (coreMLCacheNode). This file also
+// holds the allow-list that the GC reads (seekCacheTree, corpusCacheNode). A
+// new cache path is one builder here, which its writer calls, and one entry in
+// the tree. So the GC and the writer use one name, and the GC never removes a
+// live path of this binary. Each cache object follows these rules:
 //   - its name is a constant or a key from newCacheKey;
 //   - a file is written by writeCacheFileAtomic; a folder is built aside (a
-//     build folder, a staging folder) and published by one rename;
+//     build folder, a staging folder) and published by one rename. An empty
+//     marker (touchCacheMarker), a lock file, and a unit-store segment do not
+//     use writeCacheFileAtomic, and their comments give the reason;
 //   - a reader trusts it only after its own check (a format version, a
 //     fileStamp, a digest), and a failed check rebuilds it;
-//   - corpus content changes only under the corpus locks (lock_table.go);
+//   - the index and the state files of a corpus change only under the corpus
+//     locks (lock_table.go). Its .used marker and its .size ledger entry take
+//     no lock;
 //   - the GC keeps each name of the tree, each lock file (isLockFile), and a
 //     temporary file of a held name while it is younger than cacheTempMaxAge.
 //     It removes an aged one also from the root. It does not go into a folder
@@ -31,7 +37,7 @@ import (
 // Folders of the cache root and of a corpus.
 const (
 	corporaDir          = "corpora"  // the corpora, the trash, the unit store
-	rerankerDir         = "reranker" // ONNX Runtime and the compiled Core ML model
+	rerankerDir         = "reranker" // ONNX Runtime, the model, and the compiled Core ML model
 	semanticRuntimesDir = "semantic" // the vector-engine libraries
 	semanticNumKongDir  = "numkong"
 	gcTrashDir          = ".trash"     // in corporaDir
@@ -141,11 +147,15 @@ type cacheNode struct {
 	// has it, because other programs also write there. Frameworks name their
 	// cache folder after the process, and SEEK_CACHE_DIR can name any folder.
 	keepUnknown bool
+	// temps are names that this binary writes in the folder but that the GC
+	// removes. The temp rule still keeps a young temporary file of each, so a
+	// write that runs now can end.
+	temps []string
 }
 
 // holds reports a name that this binary writes in dir.
 func (n *cacheNode) holds(dir, name string) bool {
-	if _, ok := n.names[name]; ok {
+	if _, ok := n.names[name]; ok || slices.Contains(n.temps, name) {
 		return true
 	}
 	return n.allow != nil && n.allow(dir, name)
@@ -175,8 +185,10 @@ func assetCacheNode(dir, fileName string) *cacheNode {
 }
 
 // sweepCacheDir calls remove for each name in dir that node does not hold, and
-// sweeps each held folder of names the same way. A temporary file of a held
-// name (cacheTempBase) stays while it is younger than cacheTempMaxAge. It never
+// sweeps each held folder of names the same way. A lock file (isLockFile)
+// stays, and so does every name of a node with keepUnknown, other than an aged
+// temporary file of a held name. A temporary file of a held name
+// (cacheTempBase) stays while it is younger than cacheTempMaxAge. It never
 // goes into a symbolic link: DirEntry.IsDir is false for a link. So a held link
 // stays as it is, and remove gets a link that is not held, never its target. It
 // stops when ctx ends.
@@ -216,8 +228,8 @@ func sweepCacheDir(ctx context.Context, dir string, node *cacheNode, now time.Ti
 // binary writes there, with the keys of this binary. A key that cannot be
 // computed keeps its whole folder. The corpus folders are left to runGC, which
 // sweeps a corpus of this layout (sweepCorpus) and evicts one of another
-// layout (evictForGC). It builds keys and paths only: it reads the
-// provider verdict and makes no folder, so a dry run can call it.
+// layout (evictForGC). It writes nothing: it builds keys and paths, stats the
+// installed assets, and reads the provider verdict. So a dry run can call it.
 func seekCacheTree(cacheRoot string) *cacheNode {
 	reranker := &cacheNode{names: map[string]*cacheNode{
 		rerankerModelDir: cacheFolder(semanticModelCompatibilityDigest, assetCacheNode(lateOnModelDir(cacheRoot), lateOnModelFileName)),
@@ -273,8 +285,9 @@ var corpusCacheNode = &cacheNode{folder: inCorpus, allow: func(_, name string) b
 // text-only rebuild removes the descriptor and keeps the generation. Every
 // input of the key is also a check of the manifest. So a name that is not the
 // key is a generation that no build of this binary can use. A build folder goes
-// only after an hour, also under the build lock. A second lock domain on the
-// same folder (a container share) can hold a live build.
+// only after an hour, also under the build lock. Another kernel that gives the
+// root the same device and inode uses the same folder, and its build holds no
+// lock of this kernel.
 func indexNameAllowed(dir, name string) bool {
 	switch {
 	case strings.HasSuffix(name, shardSuffix), strings.HasSuffix(name, metaSuffix):

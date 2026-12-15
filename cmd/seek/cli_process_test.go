@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -456,11 +457,14 @@ func runCLIProcessOnLine(t *testing.T, cacheDir, dir string, args []string, matc
 }
 
 // lockWaitLine matches the stderr line of a lock wait of a CLI process. The
-// line holds reason (the wait line of a lock row, fileLock.waitLine) and the
-// path of the lock, so a wait on another lock does not match.
+// line holds reason as its whole message, and the path of the lock. So a wait
+// on another lock, or in another mode of the same lock, does not match. The
+// shared wait line of buildLock starts with its exclusive one. reason is the
+// wait line of a lock row (fileLock.waitLine).
 func lockWaitLine(reason, lock string) func(line string) bool {
+	msg := "msg=" + strconv.Quote(reason)
 	return func(line string) bool {
-		return strings.Contains(line, reason) && strings.Contains(line, lock)
+		return strings.Contains(line, msg) && strings.Contains(line, lock)
 	}
 }
 

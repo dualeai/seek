@@ -220,10 +220,11 @@ func (e searchExecution) buildsOverlay(dirty bool) bool {
 }
 
 // semanticDegraded handles the error of a vector step that keeps the node's
-// text results. It returns false for a cancel (the caller returns ctx.Err()).
-// Else it writes one debug line (message, root, provider, error) and records a
-// provider fault once per command (recordFault). A step of no one node (the
-// model stages) passes an empty root, and the line has no root.
+// text results. It returns false when ctx has ended, and the caller then
+// returns an error. Else it writes one debug line (message, root, provider,
+// error) and passes err to recordFault, which records the first provider fault
+// of the command. A step of no one node (the model stages) passes an empty
+// root, and the line has no root.
 func (e searchExecution) semanticDegraded(ctx context.Context, root, message string, err error) bool {
 	if ctx.Err() != nil {
 		return false

@@ -39,11 +39,19 @@ import (
 // that it does not name. Processes install with no lock: each writes the same
 // bytes, and the last rename wins. The folder and the file get mode 0700.
 //
-// The GC of another seek version removes the folders of this version at once,
-// in place. A folder make, a temporary file, or a rename then fails with
-// ENOENT. After such a failure the install makes the folder and writes the
-// file once more.
+// The GC of another seek version removes the folders of this version at once:
+// they are not in its allow-list, and an install takes no lock. A folder make,
+// a temporary file, or a rename then fails with ENOENT. After such a failure
+// the install makes the folder and writes the file once more.
 func installPrivateAsset(directory, fileName string, compressed []byte) (string, error) {
+	return installPrivateAssetWith(directory, fileName, compressed, writePrivateAsset)
+}
+
+// installPrivateAssetWith is installPrivateAsset with write as the step that
+// decodes the frame into the temporary file. A test gives a write that removes
+// the install folder, as the GC of another seek version does. No file-system
+// event marks that time, so only this step can make the fault.
+func installPrivateAssetWith(directory, fileName string, compressed []byte, write func(f *os.File, compressed []byte, size int64) error) (string, error) {
 	var frame zstd.Header
 	if err := frame.Decode(compressed); err != nil {
 		return "", fmt.Errorf("read the embedded frame of %s: %w", fileName, err)
@@ -61,7 +69,7 @@ func installPrivateAsset(directory, fileName string, compressed []byte) (string,
 			return err
 		}
 		return writeCacheFileAtomic(directory, fileName, 0o700, publishReplace, func(f *os.File) error {
-			return writePrivateAsset(f, compressed, size)
+			return write(f, compressed, size)
 		})
 	}
 	err := install()
@@ -82,10 +90,8 @@ func installPrivateAsset(directory, fileName string, compressed []byte) (string,
 }
 
 // writePrivateAsset decodes the zstd frame compressed into f, checks that it
-// gave size bytes, and syncs f with a barrier (installPrivateAsset). Tests
-// replace it to remove the install folder during the write, as the GC of
-// another seek version does. No file-system event marks that time.
-var writePrivateAsset = func(f *os.File, compressed []byte, size int64) error {
+// gave size bytes, and syncs f with a barrier (installPrivateAsset).
+func writePrivateAsset(f *os.File, compressed []byte, size int64) error {
 	decoder, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		return err

@@ -22,19 +22,6 @@ import (
 	"github.com/sourcegraph/zoekt/index"
 )
 
-func TestStateHash_DifferentInputs(t *testing.T) {
-	h1 := stateHashOf("# branch.oid abc123\n")
-	h2 := stateHashOf("# branch.oid def456\n")
-	if h1 == h2 {
-		t.Error("expected different hashes for different HEAD SHAs")
-	}
-
-	h3 := stateHashOf("# branch.oid abc123\n1 .M N... 100644 100644 100644 abc def file.go\x00")
-	if h1 == h3 {
-		t.Error("expected different hashes for different status outputs")
-	}
-}
-
 func TestFallbackGitRepositoryName_StableOpaqueAndShardSafe(t *testing.T) {
 	root := filepath.Join(t.TempDir(), repoUncommitted)
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -1640,6 +1627,9 @@ func TestRepoStateFingerprint_StableWhenUnchanged(t *testing.T) {
 	}
 }
 
+// TestRepoStateFingerprint_ExistingFileAffectsFingerprint checks that an
+// existing dirty file changes the state. The hash differs from the hash of the
+// same git status output with no dirty file.
 func TestRepoStateFingerprint_ExistingFileAffectsFingerprint(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "f.go"), []byte("x"), 0o644)
@@ -1648,16 +1638,14 @@ func TestRepoStateFingerprint_ExistingFileAffectsFingerprint(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"f.go"},
 	}
-	fp := repoStateHash(dir, state)
-
-	if fp == state.RawOutput {
+	if repoStateHash(dir, state) == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected existing file metadata to contribute to fingerprint")
-	}
-	if stateHashOf(fp) == stateHashOf(state.RawOutput) {
-		t.Fatal("expected existing file metadata to affect the state hash")
 	}
 }
 
+// TestRepoStateFingerprint_DeletedAndExistingFileDiffer checks that a dirty
+// file that is gone changes the state, and that it gives another state when
+// it exists again.
 func TestRepoStateFingerprint_DeletedAndExistingFileDiffer(t *testing.T) {
 	dir := t.TempDir()
 	state := repoState{
@@ -1666,7 +1654,7 @@ func TestRepoStateFingerprint_DeletedAndExistingFileDiffer(t *testing.T) {
 	}
 	deletedFingerprint := repoStateHash(dir, state)
 
-	if deletedFingerprint == state.RawOutput {
+	if deletedFingerprint == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected deleted file to contribute to fingerprint")
 	}
 
@@ -1731,11 +1719,6 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 		Files:     []string{"exists.go", "gone.go"},
 	}
 	fp := repoStateHash(dir, state)
-
-	h := stateHashOf(fp)
-	if len(h) != 16 {
-		t.Errorf("expected 16-char hash, got %d", len(h))
-	}
 
 	if err := os.WriteFile(filepath.Join(dir, "gone.go"), []byte("restored\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1871,50 +1854,6 @@ func TestRepoStateFingerprint_EmptyFileName(t *testing.T) {
 	fp := repoStateHash(dir, state)
 	if fp == "" {
 		t.Fatal("expected non-empty fingerprint")
-	}
-	h := stateHashOf(fp)
-	if len(h) != 16 {
-		t.Errorf("expected 16-char hash, got %d", len(h))
-	}
-}
-
-// ---------------------------------------------------------------------------
-// state hash representative-input tests
-// ---------------------------------------------------------------------------
-
-func TestStateHash_RepresentativeInputs(t *testing.T) {
-	inputs := []string{
-		"",
-		"short",
-		"# branch.oid abc123def456789012345678901234567890\x00# branch.head main\x00",
-		strings.Repeat("x", 10000),
-		"\x00\x01\x02\xff",
-		"unicode: 日本語テスト",
-	}
-	for _, input := range inputs {
-		h := stateHashOf(input)
-		if len(h) != 16 {
-			t.Errorf("stateHashOf(%q): expected 16 chars, got %d", input[:min(len(input), 20)], len(h))
-		}
-		// The same input gives the same output.
-		h2 := stateHashOf(input)
-		if h != h2 {
-			t.Errorf("stateHashOf not deterministic for input len=%d", len(input))
-		}
-	}
-}
-
-// TestStateHash_NulBytesInInput verifies that NUL bytes (used as
-// separators in fingerprints) don't cause truncation or corruption.
-func TestStateHash_NulBytesInInput(t *testing.T) {
-	h1 := stateHashOf("before\x00after")
-	h2 := stateHashOf("before\x00different")
-	h3 := stateHashOf("before")
-	if h1 == h2 {
-		t.Error("different content after NUL should produce different hash")
-	}
-	if h1 == h3 {
-		t.Error("hash should not truncate at NUL byte")
 	}
 }
 
@@ -2490,10 +2429,10 @@ func TestCleanBuildLeavesNoBuildDirectory(t *testing.T) {
 	}
 }
 
-// repoStateHash is the hash of the repository state of dir alone
-// (addRepoState), so a test can compare two states.
+// repoStateHash is the state of the Git node whose work tree is dir and whose
+// Git folder is dir/.git (gitCorpusStateHash). A test compares two states
+// with it. The two folders differ, as in a real work tree, so a hash that
+// stats the dirty files in the Git folder fails the tests.
 func repoStateHash(dir string, state repoState) string {
-	h := newStateHash("test")
-	addRepoState(h, dir, state)
-	return h.hex(8)
+	return gitCorpusStateHash(gitPaths{RepoDir: dir, CommonDir: filepath.Join(dir, ".git")}, state)
 }

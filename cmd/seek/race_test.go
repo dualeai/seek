@@ -66,10 +66,9 @@ func TestFix_NoShardGapDuringReindexing(t *testing.T) {
 }
 
 // TestFix_SharedLockBlocksSearchDuringIndexing holds the corpus lock
-// exclusive while a read takes it shared: the read waits until the exclusive
-// lock is free. The shared corpus lock is the lock of every node read
-// (openNodeRead), so a search waits for a publish to end before it reads
-// shards.
+// exclusive while a node read opens (openNodeRead): the read waits until the
+// exclusive lock is free. openNodeRead is the entry of every node read, so a
+// search waits for a publish to end before it reads shards.
 func TestFix_SharedLockBlocksSearchDuringIndexing(t *testing.T) {
 	lockDir := t.TempDir()
 
@@ -80,11 +79,13 @@ func TestFix_SharedLockBlocksSearchDuringIndexing(t *testing.T) {
 	var released, acquiredAfterRelease atomic.Bool
 	done := make(chan error, 1)
 
-	// The reader waits for the shared lock until the exclusive lock is free.
+	// The read waits for its shared lock until the exclusive lock is free.
 	go func() {
-		hold, _, err := corpusLock.wait(t.Context(), lockDir, lockShared)
+		read, _, err := openNodeRead(t.Context(), node{cacheDir: lockDir, indexDir: corpusIndexDirOf(lockDir)}, nil)
 		acquiredAfterRelease.Store(released.Load())
-		hold.release()
+		if read != nil {
+			read.close()
+		}
 		done <- err
 	}()
 
@@ -195,11 +196,10 @@ func TestFix_ConcurrentSearchDuringReindex_Stress(t *testing.T) {
 // runs and the new commit is searchable. The other TestFix_* tests only edit
 // the working tree (HEAD stays), so they never test this path.
 //
-// The publish must also hold its lock when it starts the swap. The lock
-// module writes the end line of the wait in the publisher's goroutine after
-// it took the lock, and the probe runs there: a shared lock must fail. The
-// probe runs when the publish takes the lock; the publish keeps the hold to
-// its return, so the swap runs under it.
+// The publish must also hold its lock during the swap. The swap writes a
+// debug line in the publisher's goroutine when its files are in place, and
+// the probe runs there: a shared lock must fail. The build runs one swap, so
+// the line is the swap of this publish.
 func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "stable.go", "package main\n// always_committed_marker\n")
@@ -216,9 +216,9 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	installTestLogHandler(t, &testLogHandler{
 		recorder: &testLogRecorder{}, minLevel: slog.LevelWarn,
 		signal: corpusLock.waitLine(lockExclusive), signalLock: lockPath, signaled: waiting,
-		action: "Waited for the lock", actionLock: lockPath,
+		action: "Swapped the shard family",
 		act: sync.OnceFunc(func() {
-			// The publisher holds the publish lock now, before its swap.
+			// The new files are in place, and the swap has not returned.
 			hold, ok, err := corpusLock.try(plan.cacheDir, lockShared)
 			if ok {
 				hold.release()
@@ -255,7 +255,7 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 		t.Fatalf("build after the read: %v", err)
 	}
 	if probe.err != nil || !probe.held {
-		t.Fatalf("a shared lock when the publish took its lock: held=%v err=%v, want held", probe.held, probe.err)
+		t.Fatalf("a shared lock during the swap: held=%v err=%v, want held", probe.held, probe.err)
 	}
 	if files, err := searchPlannedCorpusForTest(ctx, plan, "new_commit_marker"); err != nil || len(files) == 0 {
 		t.Fatalf("the new commit is not searchable after the publish: files=%d err=%v", len(files), err)
@@ -478,11 +478,10 @@ func TestEvictionDuringBuildPerKind(t *testing.T) {
 				release = holdLock(t, corpusLock, cacheDir, lockShared)
 				waitLock = corpusLock
 			}
-			logs, waiting := signalLockWait(t, slog.LevelWarn, waitLock, cacheDir, waitMode)
+			logs, waiting := signalLockWait(t, slog.LevelDebug, waitLock, cacheDir, waitMode)
 			acted := onLockWait(t, waiting, func() error { return os.Rename(cacheDir, cacheDir+".trash") }, release)
-			before := nodePreparations.Load()
 			out, err := search()
-			preparations := nodePreparations.Load() - before
+			preparations := preparationsLogged(logs)
 			lockWaitActed(t, acted)
 			var skipped, damage int
 			var causes []string

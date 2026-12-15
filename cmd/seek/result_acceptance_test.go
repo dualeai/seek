@@ -56,6 +56,15 @@ func TestRerankAcceptanceCalibrationContract(t *testing.T) {
 	}
 }
 
+// semanticModelCompatibilityFor names the model and tokenizer bytes. The
+// contract test above checks semanticModelCompatibility with it, so the
+// production code needs no hash of the assets. Its framing must stay: the
+// value is a field of the row-key prefix (semanticRowKeyPrefix), and a new
+// value embeds every stored row again.
+func semanticModelCompatibilityFor(model, tokenizer []byte) string {
+	return semanticModelAlgorithmRevision + "-" + newCacheKey(semanticModelAlgorithmRevision).add(string(model), string(tokenizer)).hex(16)
+}
+
 // acceptanceRetryGo is one retry function, the text that follows the package
 // line. acceptanceRealFiles holds it at four paths.
 const acceptanceRetryGo = "\n// retryOp runs op until it succeeds, and doubles the wait after each failed attempt.\nfunc retryOp(ctx context.Context, op func() error) error {\n\twait := 100 * time.Millisecond\n\tfor attempt := 0; attempt < 5; attempt++ {\n\t\tif err := op(); err == nil {\n\t\t\treturn nil\n\t\t}\n\t\ttime.Sleep(wait)\n\t\twait *= 2\n\t}\n\treturn errors.New(\"gave up\")\n}\n"

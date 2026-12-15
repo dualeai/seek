@@ -88,7 +88,7 @@ func TestGC_CorpusDirSize(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, folderManifestFileName), make([]byte, 512), 0o644); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "index", "fake.zoekt.meta"), make([]byte, 128), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(corpusIndexDirOf(dir), "fake.zoekt.meta"), make([]byte, 128), 0o644); err != nil {
 		t.Fatalf("write meta: %v", err)
 	}
 	if got := corpusDirSize(dir); got != 3072+512+128 {
@@ -97,10 +97,7 @@ func TestGC_CorpusDirSize(t *testing.T) {
 
 	// The walk skips a build folder, so the size does not show the extra disk
 	// space of a build. The total stays the same.
-	buildDir := filepath.Join(dir, "index", buildDirPrefix+"tmp")
-	if err := os.MkdirAll(buildDir, 0o755); err != nil {
-		t.Fatalf("mkdir build dir: %v", err)
-	}
+	buildDir := buildDirIn(t, corpusIndexDirOf(dir))
 	if err := os.WriteFile(filepath.Join(buildDir, "shard.zoekt"), make([]byte, 99999), 0o644); err != nil {
 		t.Fatalf("write build shard: %v", err)
 	}

@@ -104,8 +104,9 @@ func shortErr(err error) string {
 //   - skipThrottle skips the .last-gc mtime gate (`seek gc --force` or
 //     `--all`).
 //   - evictAll evicts every corpus that no search holds (`seek gc --all`).
-//     Else GC evicts the least recently used corpora only while the cache is
-//     over its budget. Age alone never evicts a corpus.
+//     Else GC evicts every corpus of another layout, and the least recently
+//     used corpora only while the cache is over its budget
+//     (gcEvictionMode). Age alone never evicts a corpus.
 //   - writer, when not nil, makes runGC stream a table of the corpora to it
 //     (the manual path). Nil is silent (the opportunistic path after a run).
 //   - sortKey orders the streamed table (`seek gc --sort`). runGC reads it
@@ -468,9 +469,9 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 // after the release. So a search that waits for the corpus lock waits only for
 // the renames. A corpus that another process evicted fails the corpus lock, and
 // the sweep returns. On 200 corpora, 10 with a leftover, the first list with no
-// lock cut the sweep time by 37 % (45.9 to 28.8 ms). A clean corpus took 125 µs
-// in place of 221 µs. A corpus with a leftover took 493 µs in place of 366 µs,
-// because it lists twice.
+// lock cut the sweep time by 37 % (45.85 to 28.76 ms). A clean corpus took
+// 125 µs in place of 221 µs. A corpus with a leftover took 493 µs in place of
+// 366 µs, because it lists twice.
 func sweepCorpus(ctx context.Context, e corpusDirEntry, trashDir string, now time.Time) {
 	leftover := false
 	sweepCacheDir(ctx, e.path, corpusCacheNode, now, func(string) { leftover = true })
@@ -671,7 +672,8 @@ func openTrash(cacheRoot string) (string, error) {
 // moveToTrash renames path into the trash under a new name that starts with
 // name, and returns the new path. A rename is atomic: no process sees a half
 // removed entry at path. The trash and every corpus are in the corpora
-// folder, so the rename stays on one volume.
+// folder, so the rename of a corpus or of a corpus entry stays on one volume.
+// The rename of another unused path can fail; runGC then removes it in place.
 func moveToTrash(trashDir, name, path string) (string, error) {
 	target := filepath.Join(trashDir, fmt.Sprintf("%s-%d", name, time.Now().UnixNano()))
 	return target, os.Rename(path, target)

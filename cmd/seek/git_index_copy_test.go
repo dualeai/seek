@@ -12,15 +12,23 @@ import (
 )
 
 // makeCorpusLock makes the corpus folder of the Git node at paths and its
-// .lock, as the first build does. Then the next git status of the node uses a
-// private index copy. It returns the corpus folder.
+// .lock, as the first build does: it makes the index folder, then takes and
+// frees the build lock (lockBuild). Then the next git status of the node uses
+// a private index copy. It returns the corpus folder.
 func makeCorpusLock(t *testing.T, paths gitPaths) string {
 	t.Helper()
 	plan, err := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFixtureFile(t, corpusLock.path(plan.cacheDir), "")
+	if err := os.MkdirAll(plan.indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unlock, _, acquired, err := plan.lockBuild(t.Context(), nil)
+	if err != nil || !acquired {
+		t.Fatalf("build lock: acquired=%t err=%v", acquired, err)
+	}
+	unlock()
 	return plan.cacheDir
 }
 
@@ -79,7 +87,7 @@ func TestGitIndexCopyWarmAfterAWalkThatSavesNothing(t *testing.T) {
 	if !ok {
 		t.Fatal("no index")
 	}
-	marker := filepath.Join(cacheDir, indexCopyName(index)+gitIndexWalkedSuffix)
+	marker := filepath.Join(cacheDir, indexCopyWalkedName(indexCopyName(index)))
 	if _, ok := lstatRegular(marker); !ok {
 		t.Fatal("the capture that walked the seed left no walked marker")
 	}
@@ -182,10 +190,10 @@ func TestGitIndexCopyFollowsIndexAndTree(t *testing.T) {
 	}
 	// The new copy was cold, so its capture took the walk lock. The prune
 	// removed the walk lock of the old stamp.
-	if _, ok := lstatRegular(filepath.Join(cacheDir, first[0]+gitIndexWalkSuffix)); ok {
+	if _, ok := lstatRegular(walkLock.key(first[0]).path(cacheDir)); ok {
 		t.Fatalf("the walk lock of the old copy %s stays", first[0])
 	}
-	if _, ok := lstatRegular(filepath.Join(cacheDir, second[0]+gitIndexWalkSuffix)); !ok {
+	if _, ok := lstatRegular(walkLock.key(second[0]).path(cacheDir)); !ok {
 		t.Fatalf("the walk lock of the new copy %s is missing", second[0])
 	}
 	names := copyPrefixNames(t, cacheDir)
@@ -278,8 +286,9 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 
 // TestGitIndexCopyLinkedWorktree stages a file only in a linked worktree. The
 // worktree keeps its index in its own Git directory. Both ways to find the
-// index name that file. The status on the copy of the worktree shows the
-// staged file, and the status of the main worktree does not.
+// index (detectGitBoundary, resolveGitPaths) give that path. The status on the
+// copy of the worktree index shows the staged file, and the status of the main
+// worktree does not. Each status runs on one private copy.
 func TestGitIndexCopyLinkedWorktree(t *testing.T) {
 	requireGit(t)
 	repo, wt := initGitWorktree(t, "a.txt", "a\n")

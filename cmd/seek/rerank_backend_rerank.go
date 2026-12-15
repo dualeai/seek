@@ -204,8 +204,8 @@ func lateOnRuntimeBundleFromManifest(
 // do not depend on each other, so they overlap: the runtime install, the model
 // install, and the tokenizer build. On a warm start each install is two lstat
 // calls, and the tokenizer build is the long step. On a new cache the two
-// installs decode and write 78 MB at the same time. A runtime error still comes
-// before a model error and a tokenizer error.
+// installs decode and write 59 to 78 MB at the same time, by target. A runtime
+// error still comes before a model error and a tokenizer error.
 func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -552,15 +552,16 @@ func (s *lateOnModel) semanticRowEncoder(ctx context.Context, interactive bool) 
 	build, err := s.build.get(ctx, func(owner context.Context) (*lateOnStaticRowEncoder, error) {
 		return newLateOnCPUBuildEncoder(owner, s.modelPath)
 	})
+	if err == nil {
+		// The wait can return the session also when ctx has ended.
+		return build, nil
+	}
 	if errors.Is(err, errLateOnModelClosed) || ctx.Err() != nil {
 		return nil, err
 	}
-	if err != nil {
-		// The first session still works, with fewer calls at a time.
-		slog.Debug("Index build session unavailable; using the query session", "error", err)
-		return first, nil
-	}
-	return build, nil
+	// The first session still works, with fewer calls at a time.
+	slog.Debug("Index build session unavailable; using the query session", "error", err)
+	return first, nil
 }
 
 // errLateOnModelClosed is the error of every encoder request

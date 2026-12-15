@@ -56,18 +56,16 @@ func TestTempSwap_RecoversFromIncompleteSwap(t *testing.T) {
 // TestTempSwap_SweepsOrphanBuildDir runs the GC sweep of one corpus
 // (sweepCorpus). It removes a build directory older than cacheTempMaxAge and
 // keeps a younger one. While a build holds the build lock, it keeps both.
+// newBuildDir makes both, so the sweep sees the folders that a build makes.
 func TestTempSwap_SweepsOrphanBuildDir(t *testing.T) {
 	cacheDir := t.TempDir()
 	trashDir := t.TempDir()
 	entry := corpusDirEntry{name: "c", path: cacheDir}
-	indexDir := filepath.Join(cacheDir, "index")
+	indexDir := corpusIndexDirOf(cacheDir)
 	now := time.Now()
-	stale := filepath.Join(indexDir, buildDirPrefix+"1-2-3")
-	fresh := filepath.Join(indexDir, buildDirPrefix+"9-9-9")
+	stale := buildDirIn(t, indexDir)
+	fresh := buildDirIn(t, indexDir)
 	for path, age := range map[string]time.Duration{stale: cacheTempMaxAge + time.Minute, fresh: cacheTempMaxAge - time.Minute} {
-		if err := os.MkdirAll(path, 0o755); err != nil {
-			t.Fatal(err)
-		}
 		at := now.Add(-age)
 		if err := os.Chtimes(path, at, at); err != nil {
 			t.Fatal(err)
@@ -350,11 +348,12 @@ func TestPublishStepFailureKeepsTheLiveFamily(t *testing.T) {
 }
 
 // TestRecoverIncompleteSwapCleansTornFamily makes a torn family by hand, as a
-// crash during a publish leaves it, and runs the swap repair. The repair
-// removes the shards and sidecars of the family that .swapping names. It also
-// removes the family manifest and the state files, and keeps the delta base
-// record. A full rebuild cannot show this: the next publish removes every
-// live member of the family anyway.
+// crash during a publish leaves it, and takes the build lock (lockBuild). The
+// lock step makes .lock, then runs the swap repair. The repair removes the
+// shards and sidecars of the family that .swapping names. It also removes the
+// family manifest and the state files, and keeps the delta base record. A full
+// rebuild cannot show this: the next publish removes every live member of the
+// family anyway.
 func TestRecoverIncompleteSwapCleansTornFamily(t *testing.T) {
 	for _, test := range []struct {
 		label           string
@@ -376,13 +375,11 @@ func TestRecoverIncompleteSwapCleansTornFamily(t *testing.T) {
 				writeFixtureFile(t, filepath.Join(cacheDir, name), "x")
 			}
 			writeFixtureFile(t, filepath.Join(cacheDir, swappingMarkerFile), test.label)
-			// The repair locks .lock, which lockBuild makes before it.
-			if err := corpusLock.makeFile(cacheDir); err != nil {
-				t.Fatal(err)
+			unlock, _, acquired, err := corpusStore{cacheDir: cacheDir, indexDir: indexDir}.lockBuild(t.Context(), nil)
+			if err != nil || !acquired {
+				t.Fatalf("take the build lock: acquired=%t err=%v", acquired, err)
 			}
-			if err := (corpusStore{cacheDir: cacheDir, indexDir: indexDir}).recoverIncompleteSwap(t.Context()); err != nil {
-				t.Fatal(err)
-			}
+			unlock()
 			exists := func(path string) bool {
 				_, err := os.Stat(path)
 				return err == nil
@@ -408,11 +405,11 @@ func TestRecoverIncompleteSwapCleansTornFamily(t *testing.T) {
 }
 
 // TestSwapRepairWaitsForALiveSwap holds the corpus lock as a live swap does,
-// with its .swapping marker and a shard of the family. A build takes its
-// build lock, which does not exclude the swap, and waits for the corpus lock
-// before its repair. At the wait the shard still exists; the test ends the
-// swap (it removes the marker) and releases the lock. The build then finds no
-// marker and keeps the shard.
+// with its .swapping marker and a shard of the family. The test does not hold
+// the build lock, as when that lock fails to exclude a peer. So a build takes
+// it and waits for the corpus lock before its repair. At the wait the shard
+// still exists; the test ends the swap (it removes the marker) and releases
+// the lock. The build then finds no marker and keeps the shard.
 func TestSwapRepairWaitsForALiveSwap(t *testing.T) {
 	cacheDir := t.TempDir()
 	indexDir := filepath.Join(cacheDir, "index")

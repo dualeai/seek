@@ -25,7 +25,7 @@ import (
 func seedCorpusWithSize(tb testing.TB, cacheRoot, hash string, usedAt time.Time, indexBytes int) string {
 	tb.Helper()
 	dir := seedCorpus(tb, cacheRoot, hash, usedAt)
-	shard := filepath.Join(dir, "index", "fake.zoekt")
+	shard := filepath.Join(corpusIndexDirOf(dir), "fake.zoekt")
 	if err := os.WriteFile(shard, make([]byte, indexBytes), 0o644); err != nil {
 		tb.Fatalf("write fake shard: %v", err)
 	}
@@ -344,15 +344,11 @@ func TestGC_StreamingDefault_RendersBeforeLaterCorporaProcessed(t *testing.T) {
 	seedCorpus(t, root, first, stale)
 	lastDir := seedCorpus(t, root, last, stale)
 
-	// An orphan tmp manifest in the last corpus (hash order): sweepCorpus
-	// deletes it when runGC processes that corpus.
-	marker := filepath.Join(lastDir, folderManifestFileName+cacheTempInfix+"1")
+	// A file that the allow-list does not hold, in the last corpus (hash
+	// order): sweepCorpus deletes it when runGC processes that corpus.
+	marker := filepath.Join(lastDir, "leftover.junk")
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatalf("write marker: %v", err)
-	}
-	old := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(marker, old, old); err != nil {
-		t.Fatalf("chtimes marker: %v", err)
 	}
 
 	w := &rowProbeWriter{
@@ -602,10 +598,16 @@ func TestPlanEvictsSegmentsOfAnotherStoreFirst(t *testing.T) {
 	write(other, now.Add(-time.Hour))
 	write(filepath.Join(semanticUnitsDirFor(root), "old"+semanticUnitsSegmentExt), now.Add(-72*time.Hour))
 	t.Setenv(envCacheBudget, "4096")
-	evict, _, err := planCorpusEviction(root, nil, evictionPlan{mode: evictForBudget})
-	want := map[corpusID]bool{corpusID(semanticUnitsDir + "/00ff/new" + semanticUnitsSegmentExt): true}
-	if err != nil || !maps.Equal(evict, want) {
-		t.Fatalf("evict=%v err=%v, want only the segment of another store", evict, err)
+	// The plan names each segment that it lists. So the test finds the
+	// segment of another store by its path, not by a copy of the name format.
+	evict, units, err := planCorpusEviction(root, nil, evictionPlan{mode: evictForBudget})
+	if err != nil || len(units) != 2 || len(evict) != 1 {
+		t.Fatalf("evict=%v units=%v err=%v, want one of 2 segments", evict, units, err)
+	}
+	for _, unit := range units {
+		if evict[unit.name] != (unit.path == other) {
+			t.Fatalf("evict=%v, want only the segment of another store (%s)", evict, other)
+		}
 	}
 }
 
@@ -644,9 +646,9 @@ func TestGCCmd_DryRunCountsUnusedPathsAsRemoved(t *testing.T) {
 			junk := filepath.Join(append([]string{root}, parts...)...)
 			writeFixtureFile(t, junk, strings.Repeat("j", 1<<20))
 			// Capacity 100 MiB: the floor keeps 5 MiB free. With 4.5 MiB free
-			// and the junk, the budget is 2 MiB + 4.5 MiB - 5 MiB = 1.5 MiB,
-			// under the 2 MiB of the corpora. With the junk removed it is 2.5
-			// MiB.
+			// and the junk, the budget is 2 MiB + 4.5 MiB - 5 MiB = 1.5 MiB.
+			// That is under the 2 MiB of the corpora. With the junk removed it
+			// is 2.5 MiB.
 			old := cacheVolume
 			cacheVolume = func(string) (int64, int64, error) {
 				free := int64(9) << 19
