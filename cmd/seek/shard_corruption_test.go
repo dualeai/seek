@@ -22,7 +22,7 @@ import (
 
 const (
 	// shardScanEnv holds the scan of TestShardScanHelper: the shard path, the
-	// first offset, and the content query, one per line.
+	// highest offset, and the content query, one per line.
 	shardScanEnv = "SEEK_TEST_SHARD_SCAN"
 	// shardScanHeapCap ends a scan child whose heap passes it. Zoekt's delta
 	// readers append forever on a cut-off varint (index/bits.go
@@ -39,12 +39,12 @@ const (
 )
 
 // TestShardScanHelper is the child process of shardScan. It changes one byte
-// of the shard at a time. It prints the outcome of each Zoekt call of Seek on
-// a shard: the open, the content search, the name listing and the repository
-// list. A heap above shardScanHeapCap ends the child with
-// shardScanHangExit after it prints the offset. The child ends with os.Exit,
-// so it writes only into the directory of the shard copy, which its parent
-// owns and removes.
+// of the shard at a time, from the start offset down to the first byte. It
+// prints the outcome of each Zoekt call of Seek on a shard: the open, the
+// content search, the name listing and the repository list. A heap above
+// shardScanHeapCap ends the child with shardScanHangExit after it prints the
+// offset. The child ends with os.Exit, so it writes only into the directory of
+// the shard copy, which its parent owns and removes.
 func TestShardScanHelper(t *testing.T) {
 	spec := os.Getenv(shardScanEnv)
 	if spec == "" {
@@ -75,7 +75,7 @@ func TestShardScanHelper(t *testing.T) {
 		}
 	}()
 	flipped := filepath.Join(filepath.Dir(parts[0]), "flipped.zoekt")
-	for offset := start; offset < len(original); offset++ {
+	for offset := start; offset >= 0; offset-- {
 		current.Store(int64(offset))
 		data := bytes.Clone(original)
 		data[offset] ^= 0xFF
@@ -131,9 +131,10 @@ func shardScanClass(err error) string {
 }
 
 // shardScan runs TestShardScanHelper on a copy of shard until stop accepts an
-// outcome, and restarts it after the offset of each hang. It returns the
-// number of hangs. A child that stops in any other way, such as a crash,
-// fails the test.
+// outcome, and restarts it below the offset of each hang. The scan starts at
+// the last byte: Zoekt writes its tables after the file contents, and most
+// changes that damage a shard are in the tables. It returns the number of
+// hangs. A child that stops in any other way, such as a crash, fails the test.
 func shardScan(t *testing.T, shard, content string, stop func(offset int, outcome string) bool) int {
 	t.Helper()
 	data, err := os.ReadFile(shard)
@@ -145,7 +146,7 @@ func shardScan(t *testing.T, shard, content string, stop func(offset int, outcom
 		t.Fatal(err)
 	}
 	hangs := 0
-	for start := 0; start < len(data); {
+	for start := len(data) - 1; start >= 0; {
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestShardScanHelper$")
 		cmd.Env = append(cmd.Environ(), shardScanEnv+"="+copyPath+"\n"+strconv.Itoa(start)+"\n"+content)
 		var stderr bytes.Buffer
@@ -157,7 +158,7 @@ func shardScan(t *testing.T, shard, content string, stop func(offset int, outcom
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		next, stopped := len(data), false
+		next, stopped := -1, false
 		lines := bufio.NewScanner(stdout)
 		for lines.Scan() {
 			field, outcome, ok := strings.Cut(lines.Text(), " ")
@@ -167,7 +168,7 @@ func shardScan(t *testing.T, shard, content string, stop func(offset int, outcom
 			}
 			if outcome == "hang" {
 				hangs++
-				next = offset + 1
+				next = offset - 1
 				continue
 			}
 			if stop(offset, outcome) {
@@ -192,10 +193,11 @@ func shardScan(t *testing.T, shard, content string, stop func(offset int, outcom
 // TestCorruptShardIsRepairedNeverCrashes changes one byte of a shard at a
 // time. A child process runs Seek's Zoekt shard calls on each change. A panic
 // that escaped zoektOpen, zoektSearch or zoektList would crash the child and
-// fail the test. Then a CLI child process searches the first change of each
-// case:
-//   - folder shard: a Zoekt corrupt-shard panic, a corrupt-index panic, a Go
-//     runtime error, and a read past the end of the file;
+// fail the test. Then a CLI child process searches the first change that the
+// scan finds for each case:
+//   - folder shard: a Zoekt corrupt-shard panic, and a corrupt-index panic;
+//   - folder shard: a Go runtime error in the open and in the content search,
+//     and a read past the end of the file;
 //   - uncommitted shard: a failed name listing, which the current-copy
 //     listing reads;
 //   - committed shard with a new time: a failed listing or repository list,
@@ -205,7 +207,8 @@ func shardScan(t *testing.T, shard, content string, stop func(offset int, outcom
 // for the repair. The committed case need not repair: when it does not warn
 // once, the test writes the original bytes back. The next search must find
 // every file with no warning. The shard bytes differ from build to build, so
-// the test scans for the offsets.
+// the test scans for the offsets. A scan ends when it has each case, so it does
+// not try the bytes before that offset.
 func TestCorruptShardIsRepairedNeverCrashes(t *testing.T) {
 	requireTools(t)
 	const marker = "zqcorruptmark"
@@ -229,13 +232,16 @@ func TestCorruptShardIsRepairedNeverCrashes(t *testing.T) {
 		shard   func(base string) bool
 		newTime bool
 		repairs bool
-		// want maps each case to the outcome rule of its first offset.
+		// want maps each case to its outcome rule.
 		want map[string]func(outcome string) bool
 	}{
 		{"folder shard", folder, 3, func(string) bool { return true }, false, true, map[string]func(string) bool{
-			"corrupt-shard": func(o string) bool { return strings.Contains(o, "=corrupt-shard") },
-			"corrupt-index": func(o string) bool { return strings.Contains(o, "=corrupt-index") },
-			"runtime-error": func(o string) bool { return strings.Contains(o, "=runtime-error") },
+			"corrupt-shard":      func(o string) bool { return strings.Contains(o, "=corrupt-shard") },
+			"corrupt-index":      func(o string) bool { return strings.Contains(o, "=corrupt-index") },
+			"open runtime-error": func(o string) bool { return strings.Contains(o, "open=runtime-error") },
+			// A failed listing could give the repair alone, so this case needs
+			// an error of the content search only.
+			"search runtime-error": func(o string) bool { return strings.HasPrefix(o, "listing=ok list=ok search=runtime-error") },
 			// The open already counts any error as damage (loadShardPaths), so
 			// this case needs the error from a call after the open.
 			"out-of-bounds": func(o string) bool { return !strings.HasPrefix(o, "open=") && strings.Contains(o, "=out-of-bounds") },
@@ -270,7 +276,7 @@ func TestCorruptShardIsRepairedNeverCrashes(t *testing.T) {
 				}
 				return len(found) == len(test.want)
 			})
-			t.Logf("first offsets %v; %d hangs", found, hangs)
+			t.Logf("offsets %v; %d hangs", found, hangs)
 			for name, offset := range found {
 				shard, original, info := corruptionTarget(t, cache, test.shard)
 				flipped := bytes.Clone(original)

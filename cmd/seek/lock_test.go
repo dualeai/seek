@@ -117,9 +117,11 @@ func TestCorpusLockReadsHoldAtOnce(t *testing.T) {
 // publish that does not end would. A node read (openNodeRead) waits until its
 // context ends, with no unlocked read of the remaining shards. Once the publish
 // ends, the same wait gets the lock, however long the publish took. The test
-// runs in a synctest bubble, so each hold lasts lockWaitProof of fake time: a
-// wait deadline fails the test. The wait polls (forcePollWait), because fake
-// time does not pass during a kernel wait.
+// runs in a synctest bubble. The hold before the publish ends lasts
+// lockWaitProof of fake time: a wait deadline fails the test. The hold before
+// the cancel lasts one second, which is many times the longest poll interval.
+// The wait polls (forcePollWait), because fake time does not pass during a
+// kernel wait.
 func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 	forcePollWait(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -139,15 +141,15 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 		}
 		read := make(chan result, 1)
 		// holdAgainst starts a read with ctx, and holds the publish lock for
-		// lockWaitProof after the read writes the debug line of its wait.
-		holdAgainst := func(ctx context.Context) {
+		// hold after the read writes the debug line of its wait.
+		holdAgainst := func(ctx context.Context, hold time.Duration) {
 			t.Helper()
 			go func() {
 				opened, _, err := openNodeRead(ctx, node{cacheDir: dir, indexDir: indexDir}, nil)
 				read <- result{read: opened, err: err}
 			}()
 			<-waiting
-			time.Sleep(lockWaitProof)
+			time.Sleep(hold)
 			synctest.Wait()
 			select {
 			case got := <-read:
@@ -156,12 +158,12 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 			}
 		}
 		ctx, cancel := context.WithCancel(t.Context())
-		holdAgainst(ctx)
+		holdAgainst(ctx, time.Second)
 		cancel()
 		if got := <-read; !errors.Is(got.err, context.Canceled) {
 			t.Fatalf("read under a wedged publish: %v, want the context's end", got.err)
 		}
-		holdAgainst(t.Context())
+		holdAgainst(t.Context(), lockWaitProof)
 		release()
 		got := <-read
 		if got.err != nil {

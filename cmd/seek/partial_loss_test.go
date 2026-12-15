@@ -57,6 +57,7 @@ type plCorpus struct {
 
 	golden string // pristine copy of cacheDir, for per-row restore
 	head   string // expected fixture HEAD
+	status string // expected repoStatus: the fixture HEAD and a clean worktree
 }
 
 // buildPartialLossCorpus produces a committed family with multiple delta shards
@@ -111,21 +112,33 @@ func buildPartialLossCorpus(t *testing.T) *plCorpus {
 	c.golden = filepath.Join(t.TempDir(), "golden")
 	plCopyTree(t, plan.cacheDir, c.golden)
 	c.head = gitOutputIn(t, repo, "rev-parse", "HEAD")
+	c.status = c.repoStatus(t)
 	return c
 }
 
-// assertRepoUntouched verifies that a shared-fixture row did not change the
-// repository. restorePristine restores only the cache. Rows that change the
-// repository must set ownFixture.
+// repoStatus returns the branch, the HEAD and the changed files of the
+// repository, from one git command.
+func (c *plCorpus) repoStatus(t *testing.T) string {
+	t.Helper()
+	return gitOutputIn(t, c.repoDir, "status", "--porcelain=v2", "--branch")
+}
+
+// assertRepoUntouched verifies that the repository is in the state of the
+// fixture: the same HEAD and a clean worktree. restorePristine restores only
+// the cache. Rows that change the repository must set changesRepo.
 func (c *plCorpus) assertRepoUntouched(t *testing.T) {
 	t.Helper()
-	if got := gitOutputIn(t, c.repoDir, "rev-parse", "HEAD"); got != c.head {
-		t.Fatalf("row moved the shared fixture HEAD (%s -> %s); mark it ownFixture",
-			c.head, got)
+	if got := c.repoStatus(t); got != c.status {
+		t.Fatalf("the row changed the shared repository; mark it changesRepo. Status:\n%s\nwant:\n%s", got, c.status)
 	}
-	if dirty := gitOutputIn(t, c.repoDir, "status", "--porcelain"); dirty != "" {
-		t.Fatalf("row left the shared fixture worktree dirty:\n%s\nmark it ownFixture", dirty)
-	}
+}
+
+// restoreRepo puts the HEAD and the worktree back in the state of the fixture
+// after a row that changed them.
+func (c *plCorpus) restoreRepo(t *testing.T) {
+	t.Helper()
+	gitRunIn(t, c.repoDir, "reset", "--hard", c.head)
+	gitRunIn(t, c.repoDir, "clean", "-fd")
 }
 
 // restorePristine puts the corpus back in its post-build state so each row
@@ -314,10 +327,10 @@ func plRemove(t *testing.T, paths ...string) {
 type plRow struct {
 	// name is the subtest name; keep it -run selectable.
 	name string
-	// ownFixture marks a row that changes the repository (a commit or an
-	// untracked file). restorePristine puts back only the cache. So such a
-	// row gets a private repository and cache, not the shared fixture.
-	ownFixture bool
+	// changesRepo marks a row that changes the repository (a commit or an
+	// untracked file). restorePristine puts back only the cache. So
+	// restoreRepo puts the repository back after such a row.
+	changesRepo bool
 	// damage changes the corpus on disk between two searches, as an outside
 	// process would.
 	damage func(t *testing.T, c *plCorpus)
@@ -470,8 +483,8 @@ func partialLossRows() []plRow {
 		{
 			// Add a commit after a shard gap. The rebuild must not publish the
 			// damaged family or return superseded content.
-			name:       "gap_then_commit_serves_stale_content",
-			ownFixture: true,
+			name:        "gap_then_commit_serves_stale_content",
+			changesRepo: true,
 			damage: func(t *testing.T, c *plCorpus) {
 				plRemove(t, shardCarrying(t, c.plan.indexDir, "PL_SEED"))
 				// A commit that supersedes a live marker. After the rebuild
@@ -490,8 +503,8 @@ func partialLossRows() []plRow {
 		{
 			// An uncommitted shard must not make a missing committed family
 			// look complete.
-			name:       "committed_family_lost_with_dirty_file_present",
-			ownFixture: true,
+			name:        "committed_family_lost_with_dirty_file_present",
+			changesRepo: true,
 			damage: func(t *testing.T, c *plCorpus) {
 				if err := os.WriteFile(filepath.Join(c.repoDir, "dirty.go"),
 					[]byte("package main\n// PL_DIRTY\n"), 0o644); err != nil {
@@ -507,8 +520,8 @@ func partialLossRows() []plRow {
 		},
 		{
 			// A manifest must not keep a missing uncommitted family current.
-			name:       "uncommitted_shard_lost_manifest_kept",
-			ownFixture: true,
+			name:        "uncommitted_shard_lost_manifest_kept",
+			changesRepo: true,
 			damage: func(t *testing.T, c *plCorpus) {
 				if err := os.WriteFile(filepath.Join(c.repoDir, "dirty.go"),
 					[]byte("package main\n// PL_DIRTY\n"), 0o644); err != nil {
@@ -529,8 +542,8 @@ func partialLossRows() []plRow {
 			// A delta family that lost its last shard must not stay current.
 			// The first shard tombstones the edited file, so the rest of the
 			// family hides that file with no warning.
-			name:       "uncommitted_trailing_shard_deleted",
-			ownFixture: true,
+			name:        "uncommitted_trailing_shard_deleted",
+			changesRepo: true,
 			damage: func(t *testing.T, c *plCorpus) {
 				write := func(name, body string) {
 					t.Helper()
@@ -615,25 +628,27 @@ func partialLossRows() []plRow {
 	}
 }
 
-// plPrepareRow restores the shared cache for a cache-only row. It creates a
-// private repository and cache for a row that changes repository data. It also
-// returns a post-run check.
+// plPrepareRow restores the shared cache for a row and gives the row its own
+// marker lists. The returned function runs after the row. It puts back the
+// repository that the row changes (changesRepo), then checks that the
+// repository is in the state of the fixture.
 func plPrepareRow(t *testing.T, shared *plCorpus, row plRow) (*plCorpus, func()) {
 	t.Helper()
-	if row.ownFixture {
-		return buildPartialLossCorpus(t), func() {}
-	}
 	local := *shared
 	local.live = append([]plMarker(nil), shared.live...)
 	local.dead = append([]plMarker(nil), shared.dead...)
 	local.restorePristine(t)
-	return &local, func() { shared.assertRepoUntouched(t) }
+	return &local, func() {
+		if row.changesRepo {
+			shared.restoreRepo(t)
+		}
+		shared.assertRepoUntouched(t)
+	}
 }
 
 // TestPartialLoss_GitCommittedFamily is the matrix: one row per damage mode.
-// A row that changes only the cache starts from the shared fixture, restored
-// to its pristine copy. A row that changes the repository (ownFixture) builds
-// its own fixture.
+// Each row starts from the shared fixture: its pristine cache and its
+// repository.
 func TestPartialLoss_GitCommittedFamily(t *testing.T) {
 	shared := buildPartialLossCorpus(t)
 
@@ -802,10 +817,12 @@ func plSoleCorpusIndexDir(t *testing.T, cacheRoot string) string {
 
 // TestPartialLoss_RouterContractOnRealProcess checks the process-level result
 // after a shard loss. It wants exit 0, the restored match on stdout, no
-// repair notice on stdout, and the same result on the next run.
+// repair notice on stdout, and the same result on the next run. Each search is
+// lexical only: the vectors could print the file while its text is lost.
 //
-// runCLIProcessWithCache starts the test binary as the CLI with an isolated
-// SEEK_CACHE_DIR. This lets the test check the exit code and output streams.
+// Searches in this process build the family. Then runCLIProcessWithCache
+// starts the test binary as the CLI with the same isolated SEEK_CACHE_DIR.
+// This lets the test check the exit code and output streams.
 //
 // The CLI also calls runOpportunisticGC after the search. The isolated cache
 // and .last-gc throttle keep that call inside the test fixture.
@@ -814,14 +831,15 @@ func TestPartialLoss_RouterContractOnRealProcess(t *testing.T) {
 	cacheDir := t.TempDir()
 	repo := initGitRepo(t, "app.go", "package main\n// PL_CLI_BASE\n")
 
-	if r := runCLIProcessWithCache(t, cacheDir, repo, []string{"PL_CLI_BASE"}, nil); r.code != 0 {
-		t.Fatalf("cold run: code=%d stderr=%q", r.code, r.stderr)
+	t.Setenv("SEEK_CACHE_DIR", cacheDir)
+	if _, err := seek(t, "--lexical-only", "PL_CLI_BASE", repo); err != nil {
+		t.Fatalf("cold run: %v", err)
 	}
-	// Two commits, each published by its own CLI run, so the family stacks.
+	// Two commits, each published by its own search, so the family stacks.
 	for i := range 2 {
 		writeTrackedFile(t, repo, fmt.Sprintf("c%d.go", i), "package main\n// PL_CLI_STACK\n")
-		if r := runCLIProcessWithCache(t, cacheDir, repo, []string{"PL_CLI_STACK"}, nil); r.code != 0 {
-			t.Fatalf("stack run %d: code=%d stderr=%q", i, r.code, r.stderr)
+		if _, err := seek(t, "--lexical-only", "PL_CLI_STACK", repo); err != nil {
+			t.Fatalf("stack run %d: %v", i, err)
 		}
 	}
 
@@ -833,7 +851,7 @@ func TestPartialLoss_RouterContractOnRealProcess(t *testing.T) {
 	plRemove(t, shards[1:]...) // keep only the base shard
 
 	for _, run := range []string{"run 1 (must converge)", "run 2 (must stay converged)"} {
-		r := runCLIProcessWithCache(t, cacheDir, repo, []string{"PL_CLI_STACK"}, nil)
+		r := runCLIProcessWithCache(t, cacheDir, repo, []string{"--lexical-only", "PL_CLI_STACK"}, nil)
 		if r.code != 0 {
 			t.Fatalf("%s: content that exists in the worktree returned exit %d "+
 				"with stderr %q — the router reads this as \"this code does not "+

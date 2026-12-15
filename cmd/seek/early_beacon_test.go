@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,13 +11,15 @@ import (
 // TestEnsureFolderCorpusFresh_MultiShardEarlyBeaconSurvives checks a build of
 // several shards whose content is larger than the read budget. The first
 // marker sorts into the first shard, and the last marker sorts into the final
-// shard. Both must remain searchable.
+// shard. Both must remain searchable. The test divides shardMax by 8 and takes
+// a budget and a payload to match, so the build indexes little content.
 func TestEnsureFolderCorpusFresh_MultiShardEarlyBeaconSurvives(t *testing.T) {
 	requireTools(t)
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 4 * 1024 * 1024 // 4 MiB
+	swapForTest(t, &shardMax, shardMax/8)
+	const testBudget int64 = 512 * 1024 // 512 KiB
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
 	defer goroutineLeakGuard(t)()
@@ -29,18 +32,15 @@ func TestEnsureFolderCorpusFresh_MultiShardEarlyBeaconSurvives(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "a_early.txt"), []byte(earlyBeacon+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// The middle payload is 12 MiB in 256 KiB files. That is three times the
-	// test budget and more than the 10 MiB shardMax, so the build makes two or
-	// more shards.
-	const fileSize int64 = 256 * 1024
-	const totalPayload int64 = 12 * 1024 * 1024
+	// The middle payload is 1.5 MiB in 32 KiB files. That is three times the
+	// test budget and more than the 1.25 MiB shardMax, so the build makes two
+	// or more shards.
+	const fileSize int64 = 32 * 1024
+	const totalPayload int64 = 3 * testBudget
 	written := int64(0)
 	for i := 0; written < totalPayload; i++ {
 		name := filepath.Join(root, fmt.Sprintf("m_payload_%05d.txt", i))
-		payload := make([]byte, fileSize)
-		for j := range payload {
-			payload[j] = byte('a' + i%26)
-		}
+		payload := bytes.Repeat([]byte{byte('a' + i%26)}, int(fileSize))
 		if err := os.WriteFile(name, payload, 0o644); err != nil {
 			t.Fatal(err)
 		}
