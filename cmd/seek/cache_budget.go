@@ -189,6 +189,10 @@ func recordCorpusSize(dir string) int64 {
 // and the corpora it reuses do not fit the budget. enforceCacheBudget can
 // evict every other corpus after the search, and a rebuilt corpus's old
 // generation does not count.
+//
+// searchGraph starts the model only after this check returns nil, so the time
+// of the check adds to each search by meaning. Each branch that fits returns
+// at once; work that does not decide the result does not belong here.
 func checkCacheBudget(ctx context.Context, plans []node, vectors bool) error {
 	// The first pass counts every file by its stat size. Only when that does
 	// not fit does the search read file heads to count binary files as 0.

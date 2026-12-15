@@ -196,6 +196,11 @@ type searchedGraph struct {
 // the results. Then it gives the searched graph to show. It closes the model
 // and enforces the cache budget after show returns, so the output does not
 // wait for them. On an error it does not call show.
+//
+// The model starts only after the cache budget check passes. So a search that
+// the budget stops loads no model. No loaded model waits while the check reads
+// the file heads of a large search. An interrupt during the check ends the
+// command at once.
 func searchGraph(
 	ctx context.Context,
 	plan queryPlan,
@@ -231,6 +236,11 @@ func searchGraph(
 		opened:    &openedNodes{},
 		operands:  newDisplayOperands(pathOperands),
 	}
+	// The graph is final: stop before any build, and before the model starts,
+	// when the search does not fit the cache budget.
+	if err := checkCacheBudget(ctx, plans, plan.model != nil); err != nil {
+		return err
+	}
 	if plan.model != nil {
 		// The model stages run: every node builds its vectors before its read,
 		// and the model session starts beside the index preparation.
@@ -239,12 +249,7 @@ func searchGraph(
 		execution.model.startQuery(plan.model.modelQuery)
 		defer func() { _ = execution.model.Close() }()
 	}
-
-	// The graph is final: stop before any build when the search does not fit
-	// the cache budget, and evict unused corpora after it.
-	if err := checkCacheBudget(ctx, plans, execution.model != nil); err != nil {
-		return err
-	}
+	// Evict unused corpora after the search, before the deferred Close.
 	defer enforceCacheBudget(plans)
 
 	var nameOnly *atomic.Int64

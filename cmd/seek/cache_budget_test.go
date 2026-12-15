@@ -220,7 +220,7 @@ func budgetGitKind(t *testing.T, dir, kind string) {
 // the budget just above the node's size. The first search by meaning would
 // add vectors, so it stops before any build, as a cold search does. A dirty
 // Git node adds the vectors of the commit and of the overlay; a node with no
-// commit adds the overlay only.
+// commit adds the overlay only. The stopped search starts no model.
 func TestCacheBudgetCountsVectorBuild(t *testing.T) {
 	requireTools(t)
 	for _, kind := range []string{"folder", "git", "dirty", "no-head"} {
@@ -238,10 +238,13 @@ func TestCacheBudgetCountsVectorBuild(t *testing.T) {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
 			t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+1<<10, 10))
-			_, _, err = stubSearch(t, payloadFar, "alpha beta", root)
+			_, model, err := stubSearch(t, payloadFar, "alpha beta", root)
 			budgetErr, ok := errors.AsType[*cacheBudgetError](err)
 			if !ok {
 				t.Fatalf("err=%v, want a cache budget error", err)
+			}
+			if n := model.starts.Load() + model.prepares.Load() + model.closes.Load(); n != 0 {
+				t.Fatalf("the stopped search made %d model calls, want 0", n)
 			}
 			// Only the vectors are new: the growth is above 0 and below the
 			// planned size.
