@@ -48,7 +48,7 @@ func TestLockBuildServesShardsWhileHeld(t *testing.T) {
 	dir := t.TempDir()
 	indexDir := filepath.Join(dir, "index")
 	store := corpusStore{cacheDir: dir, indexDir: indexDir}
-	unlock, _, acquired, err := store.lockBuild(t.Context())
+	unlock, _, acquired, err := store.lockBuild(t.Context(), nil)
 	if err != nil || !acquired {
 		t.Fatalf("first lockBuild: acquired=%v err=%v", acquired, err)
 	}
@@ -63,7 +63,7 @@ func TestLockBuildServesShardsWhileHeld(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(indexDir, "x_v16.00000.zoekt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	second, _, acquired, err := store.lockBuild(t.Context())
+	second, _, acquired, err := store.lockBuild(t.Context(), nil)
 	if err != nil || acquired {
 		if second != nil {
 			second()
@@ -203,7 +203,7 @@ func TestLockBuildWaitsForAnotherBuildUntilCancel(t *testing.T) {
 		holdAgainst := func(ctx context.Context) {
 			t.Helper()
 			go func() {
-				unlock, _, acquired, err := store.lockBuild(ctx)
+				unlock, _, acquired, err := store.lockBuild(ctx, nil)
 				built <- result{unlock: unlock, acquired: acquired, err: err}
 			}()
 			<-waiting
@@ -310,7 +310,7 @@ func TestLockWaitBelowAHeldRankFails(t *testing.T) {
 	defer read.release()
 	other := corpusStore{cacheDir: otherDir, indexDir: filepath.Join(otherDir, "index")}
 	build := func(ctx context.Context) error {
-		unlock, _, _, err := other.lockBuild(ctx)
+		unlock, _, _, err := other.lockBuild(ctx, nil)
 		if unlock != nil {
 			unlock()
 		}
@@ -440,6 +440,33 @@ func TestFirstInterruptEndsABuildSlotWait(t *testing.T) {
 	<-stopped
 	if !ended || !errors.Is(err, errLockWaitEnded) || !waits.ended.Load() {
 		t.Fatalf("slot wait at an interrupt: ended=%v err=%v marked=%v, want errLockWaitEnded", ended, err, waits.ended.Load())
+	}
+}
+
+// TestSearchBuildsWhileAPeerChecksItsResult holds the build lock shared, as
+// a peer that checks a build result does, and changes a file of a warm
+// folder. The text search finds that no build runs: it waits for the lock and
+// builds, so it prints the new text and not the old shards.
+func TestSearchBuildsWhileAPeerChecksItsResult(t *testing.T) {
+	requireTools(t)
+	setTestUserCache(t)
+	folder := t.TempDir()
+	writeFileAt(t, folder, "a.txt", "zqpeercheck old\n")
+	if out, err := seek(t, "--lexical-only", "zqpeercheck", folder); err != nil || !strings.Contains(out, "zqpeercheck old") {
+		t.Fatalf("warm-up search: %v\n%s", err, out)
+	}
+	plans, err := planCorpora(t.Context(), []string{folder})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	writeFileAt(t, folder, "a.txt", "zqpeercheck new\n")
+	release := holdLock(t, buildLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plans[0].cacheDir, lockExclusive)
+	acted := onLockWait(t, waiting, func() error { return nil }, release)
+	out, err := seek(t, "--lexical-only", "zqpeercheck", folder)
+	lockWaitActed(t, acted)
+	if err != nil || !strings.Contains(out, "zqpeercheck new") || strings.Contains(out, "zqpeercheck old") {
+		t.Fatalf("search while a peer checks: %v\n%s", err, out)
 	}
 }
 
@@ -680,7 +707,7 @@ func TestLockBuildTouchesUsedAtStart(t *testing.T) {
 	if err := os.MkdirAll(indexDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	unlock, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(t.Context())
+	unlock, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(t.Context(), nil)
 	if err != nil || !acquired {
 		t.Fatalf("lockBuild: acquired=%v err=%v", acquired, err)
 	}

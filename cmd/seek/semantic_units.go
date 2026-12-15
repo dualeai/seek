@@ -27,7 +27,7 @@ import (
 const (
 	semanticUnitsMagic       = "SEEKUNIT"
 	semanticUnitsHeaderBytes = len(semanticUnitsMagic) + 8
-	semanticUnitRecordBytes  = 32 + semanticFineVectorBytesPerUnit + semanticCoarseVectorBytesPerUnit
+	semanticUnitRecordBytes  = 32 + semanticFineVectorBytesPerUnit
 	semanticUnitsSegmentExt  = ".seg"
 )
 
@@ -151,9 +151,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 	segments := openSemanticUnits(cacheRoot)
 	defer closeSemanticUnits(segments)
 	type pending struct {
-		key    semanticRowKey
-		fine   []byte
-		coarse []byte
+		key  semanticRowKey
+		fine []byte
 	}
 	var records []pending
 	var opened []*semanticGeneration
@@ -177,9 +176,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 			}
 			held[row.key] = struct{}{}
 			records = append(records, pending{
-				key:    row.key,
-				fine:   unsafe.Slice((*byte)(unsafe.Pointer(&generation.vectors[index])), semanticFineVectorBytesPerUnit),
-				coarse: unsafe.Slice((*byte)(unsafe.Pointer(&generation.coarse[index])), semanticCoarseVectorBytesPerUnit),
+				key:  row.key,
+				fine: unsafe.Slice((*byte)(unsafe.Pointer(&generation.vectors[index])), semanticFineVectorBytesPerUnit),
 			})
 		}
 	}
@@ -201,9 +199,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 			}
 			held[key] = struct{}{}
 			records = append(records, pending{
-				key:    key,
-				fine:   record[32 : 32+semanticFineVectorBytesPerUnit],
-				coarse: record[32+semanticFineVectorBytesPerUnit:],
+				key:  key,
+				fine: record[32 : 32+semanticFineVectorBytesPerUnit],
 			})
 		}
 		merged = append(merged, segment)
@@ -242,9 +239,6 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 		if writeErr == nil {
 			_, writeErr = writer.Write(record.fine)
 		}
-		if writeErr == nil {
-			_, writeErr = writer.Write(record.coarse)
-		}
 	}
 	if writeErr == nil {
 		writeErr = writer.Flush()
@@ -264,14 +258,14 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 }
 
 // openGenerationAt opens the generation in dir for its rows and vectors
-// (openSemanticGenerationRows), whatever its source: it takes the source from
-// the manifest.
+// (openSemanticGeneration), whatever its source: it takes the source from the
+// manifest.
 func openGenerationAt(dir string) (*semanticGeneration, error) {
 	manifest, err := readSemanticManifestUnchecked(dir)
 	if err != nil {
 		return nil, err
 	}
-	return openSemanticGenerationRows(dir, manifest.Source)
+	return openSemanticGeneration(dir, manifest.Source)
 }
 
 func semanticUnitsHold(segments []*semanticUnitSegment, key semanticRowKey) bool {
@@ -286,20 +280,15 @@ func semanticUnitsHold(segments []*semanticUnitSegment, key semanticRowKey) bool
 // semanticRowVectorsValid checks the stored codes of one row before a build
 // copies them: damage in one generation must not spread to the next.
 func semanticRowVectorsValid(generation *semanticGeneration, row uint64) bool {
-	if row >= uint64(len(generation.vectors)) || row >= uint64(len(generation.coarse)) {
+	if row >= uint64(len(generation.vectors)) {
 		return false
 	}
-	return semanticVectorsValid(&generation.vectors[row], &generation.coarse[row])
+	return semanticVectorsValid(&generation.vectors[row])
 }
 
-func semanticVectorsValid(fine *semanticFineF16Vectors, coarse *semanticCoarseSNORM16Vectors) bool {
+func semanticVectorsValid(fine *semanticFineF16Vectors) bool {
 	for centroid := range fine {
 		if validateSemanticF16Vector(&fine[centroid]) != nil {
-			return false
-		}
-	}
-	for centroid := range coarse {
-		if validateSemanticSNORM16Vector(&coarse[centroid]) != nil {
 			return false
 		}
 	}

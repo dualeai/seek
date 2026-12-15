@@ -111,19 +111,3 @@ func installedFileTrusted(path string, size int64) bool {
 	_, err := os.Lstat(filepath.Join(filepath.Dir(path), installedFileMarker(filepath.Base(path), info)))
 	return err == nil
 }
-
-// installSemanticRuntime installs the bundled library of a vector engine in
-// its folder (semanticRuntimeDir, installPrivateAsset) and returns its path.
-// engine names the library in errors (USearch, NumKong). engineDir and key
-// name its folder, as the GC names it (seekCacheTree).
-func installSemanticRuntime(engine, engineDir, key string, compressed []byte, fileName string) (string, error) {
-	cacheRoot, err := seekUserCacheRoot()
-	if err != nil {
-		return "", err
-	}
-	path, err := installPrivateAsset(semanticRuntimeDir(cacheRoot, engineDir, key), fileName, compressed)
-	if err != nil {
-		return "", fmt.Errorf("load %s runtime: %w", engine, err)
-	}
-	return path, nil
-}

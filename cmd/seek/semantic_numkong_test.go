@@ -365,7 +365,10 @@ func TestPrepareSemanticFineQueryKeepsTheQuery(t *testing.T) {
 }
 
 // TestSemanticNumKongDotsF32MatchesFloat64Oracle compares the float32 dot
-// products of every kernel family with float64 dot products.
+// products of every kernel family with float64 dot products. It checks the
+// packed dots of the model MaxSim and the Gram kernel of the centroid selection
+// (selectCentroids). The Gram kernel writes the upper triangle and the
+// diagonal.
 func TestSemanticNumKongDotsF32MatchesFloat64Oracle(t *testing.T) {
 	random := rand.New(rand.NewPCG(25, 26))
 	const vectorCount, tokens = 300, 13
@@ -394,6 +397,26 @@ func TestSemanticNumKongDotsF32MatchesFloat64Oracle(t *testing.T) {
 				if difference := math.Abs(got - oracle); difference > 1e-12*magnitude {
 					t.Fatalf("%s vector %d token %d: dot=%.17g oracle=%.17g",
 						semanticNumKongBackendName(backend), vector, token, got, oracle)
+				}
+			}
+		}
+		gramTokens := make([]semanticVector, tokens)
+		for token := range gramTokens {
+			copy(gramTokens[token][:], query[token*semanticEmbeddingDimensions:])
+		}
+		gram := make([]float64, tokens*tokens)
+		semanticNumKongGramF32(backend, gramTokens, gram)
+		for first := range tokens {
+			for second := first; second < tokens; second++ {
+				var oracle, magnitude float64
+				for dimension := range semanticEmbeddingDimensions {
+					product := float64(gramTokens[first][dimension]) * float64(gramTokens[second][dimension])
+					oracle += product
+					magnitude += math.Abs(product)
+				}
+				if difference := math.Abs(gram[first*tokens+second] - oracle); difference > 1e-12*magnitude {
+					t.Fatalf("%s Gram tokens %d and %d: dot=%.17g oracle=%.17g",
+						semanticNumKongBackendName(backend), first, second, gram[first*tokens+second], oracle)
 				}
 			}
 		}

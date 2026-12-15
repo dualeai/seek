@@ -57,13 +57,13 @@ func (semanticBuildTestEmbedder) SemanticCallCPUs(context.Context) int { return 
 func (semanticBuildTestEmbedder) Close() error                         { return nil }
 
 // collectTestRows runs the collector over model batches and copied rows and
-// returns its output and the coarse blocks that it sent, by sequence.
+// returns its output.
 func collectTestRows(
 	t *testing.T,
 	dir string,
 	batches []semanticEncodedBatch,
 	copies [][]semanticCopiedRow,
-) (semanticBuildOutput, map[int]int, error) {
+) (semanticBuildOutput, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -77,15 +77,10 @@ func collectTestRows(
 		copied <- rows
 	}
 	close(copied)
-	coarseReady := make(chan semanticCoarseBatch, 64)
 	done := make(chan semanticBuildOutput, 1)
-	collectSemanticBatches(encoded, copied, dir, coarseReady, cancel, done)
-	blocks := map[int]int{}
-	for batch := range coarseReady {
-		blocks[batch.sequence] = len(batch.coarse)
-	}
+	collectSemanticBatches(encoded, copied, dir, cancel, done)
 	output := <-done
-	return output, blocks, ctx.Err()
+	return output, ctx.Err()
 }
 
 // testEmbeddedBatch returns a model batch with one unit for each of rows, each
@@ -101,26 +96,19 @@ func testEmbeddedBatch(rows []uint64, vector semanticVector) semanticEncodedBatc
 
 // TestCollectSemanticBatchesWritesRowsAtOffsets mixes model rows, out of
 // order, with rows copied from a live generation. Every row lands at its
-// offset in both vector files. The USearch stream gets the full first 128-row
-// block and the short last block.
+// offset in the vector file.
 func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 	source := &semanticGeneration{
 		vectors: testSemanticFineVectors([]semanticUnitEmbedding{
 			testSemanticUnitEmbedding(semanticVector{2: 1}), testSemanticUnitEmbedding(semanticVector{3: 1}),
 		}),
-		coarse: make([]semanticCoarseSNORM16Vectors, 2),
-	}
-	for row := range source.coarse {
-		for centroid := range source.coarse[row] {
-			source.coarse[row][centroid][2+row] = semanticSNORM16Scale
-		}
 	}
 	first := make([]uint64, 0, 128)
 	for row := range uint64(128) {
 		first = append(first, row)
 	}
 	dir := t.TempDir()
-	output, blocks, ctxErr := collectTestRows(t, dir,
+	output, ctxErr := collectTestRows(t, dir,
 		[]semanticEncodedBatch{
 			testEmbeddedBatch([]uint64{130}, semanticVector{1: 1}),
 			testEmbeddedBatch(first, semanticVector{0: 1}),
@@ -130,12 +118,8 @@ func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 	if output.err != nil || ctxErr != nil {
 		t.Fatalf("collector err=%v ctx=%v", output.err, ctxErr)
 	}
-	if output.rows != 131 || output.vectorsArtifact.Bytes != 131*semanticFineVectorBytesPerUnit ||
-		output.coarseArtifact.Bytes != 131*semanticCoarseVectorBytesPerUnit {
+	if output.rows != 131 || output.vectorsArtifact.Bytes != 131*semanticFineVectorBytesPerUnit {
 		t.Fatalf("output=%+v", output)
-	}
-	if blocks[0] != 128 || blocks[1] != 3 || len(blocks) != 2 {
-		t.Fatalf("coarse blocks=%v, want 128 and 3", blocks)
 	}
 	fine, err := os.ReadFile(filepath.Join(dir, semanticVectorsFile))
 	if err != nil {
@@ -146,13 +130,6 @@ func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 		if code := binary.LittleEndian.Uint16(fine[at:]); code != semanticF16One {
 			t.Errorf("row %d dimension %d holds %d", row, dimension, code)
 		}
-	}
-	coarse, err := os.ReadFile(filepath.Join(dir, semanticCoarseFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if at := 129*semanticCoarseVectorBytesPerUnit + 3*2; int16(binary.LittleEndian.Uint16(coarse[at:])) != semanticSNORM16Scale {
-		t.Error("the copied coarse row is not at its offset")
 	}
 }
 
@@ -172,7 +149,7 @@ func TestCollectSemanticBatchesRejectsInvalidInput(t *testing.T) {
 		"invalid":    {invalid},
 	} {
 		t.Run(name, func(t *testing.T) {
-			output, _, ctxErr := collectTestRows(t, t.TempDir(), batches, nil)
+			output, ctxErr := collectTestRows(t, t.TempDir(), batches, nil)
 			if output.err == nil || !errors.Is(ctxErr, context.Canceled) {
 				t.Fatalf("err=%v ctx=%v, want a failed, canceled build", output.err, ctxErr)
 			}
@@ -181,18 +158,15 @@ func TestCollectSemanticBatchesRejectsInvalidInput(t *testing.T) {
 }
 
 // TestCollectSemanticBatchesAcceptsNoRows collects no row: the build succeeds
-// with two empty vector files and sends no block.
+// with an empty vector file.
 func TestCollectSemanticBatchesAcceptsNoRows(t *testing.T) {
 	dir := t.TempDir()
-	output, blocks, ctxErr := collectTestRows(t, dir, nil, nil)
-	if output.err != nil || ctxErr != nil || output.rows != 0 || len(blocks) != 0 ||
-		output.vectorsArtifact.Bytes != 0 || output.coarseArtifact.Bytes != 0 {
-		t.Fatalf("empty build output=%+v blocks=%v ctx=%v", output, blocks, ctxErr)
+	output, ctxErr := collectTestRows(t, dir, nil, nil)
+	if output.err != nil || ctxErr != nil || output.rows != 0 || output.vectorsArtifact.Bytes != 0 {
+		t.Fatalf("empty build output=%+v ctx=%v", output, ctxErr)
 	}
-	for _, name := range []string{semanticVectorsFile, semanticCoarseFile} {
-		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Size() != 0 {
-			t.Fatalf("%s: %v", name, err)
-		}
+	if info, err := os.Stat(filepath.Join(dir, semanticVectorsFile)); err != nil || info.Size() != 0 {
+		t.Fatalf("%s: %v", semanticVectorsFile, err)
 	}
 }
 
@@ -203,7 +177,7 @@ func TestCollectSemanticBatchesCancelsAfterVectorCreationFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, semanticVectorsFile), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	output, _, ctxErr := collectTestRows(t, dir, nil, nil)
+	output, ctxErr := collectTestRows(t, dir, nil, nil)
 	if !errors.Is(output.err, os.ErrExist) || !errors.Is(ctxErr, context.Canceled) {
 		t.Fatalf("err=%v ctx=%v, want an existing-file error and cancellation", output.err, ctxErr)
 	}
@@ -643,36 +617,6 @@ func TestBuildSemanticGenerationKeepsCollectorErrorAfterInternalCancellation(t *
 	}
 }
 
-// TestBuildSemanticGenerationKeepsGraphErrorAfterInternalCancellation puts a
-// directory where the first graph shard goes, so the shard save fails and
-// cancels the build. The source then reports that cancellation, as the Git
-// source does after an internal cancel. The build returns the save error, not
-// the cancellation.
-func TestBuildSemanticGenerationKeepsGraphErrorAfterInternalCancellation(t *testing.T) {
-	requireTools(t)
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, semanticUSearchShardName(0)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	documents := make(chan fileContent, 1)
-	documents <- fileContent{name: "app.go", content: []byte("package sample\nfunc Alpha() {}\n")}
-	close(documents)
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-		embeddings := make([]semanticUnitEmbedding, len(units))
-		for index := range embeddings {
-			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
-		}
-		return embeddings, nil
-	}}
-	err := buildSemanticGeneration(t.Context(), dir, "source-graph-error", embedder, searchResources{},
-		func(ctx context.Context) (<-chan fileContent, func() error) {
-			return documents, ctx.Err
-		}, &semanticReuseIndex{})
-	if err == nil || errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "USearch") {
-		t.Fatalf("semantic build error=%v, want the graph shard save error", err)
-	}
-}
-
 // semanticStubParser finds no symbol, so each file is one unit.
 type semanticStubParser struct{}
 
@@ -1093,7 +1037,7 @@ func TestBuildSemanticFolderGenerationFailsOnTransientRead(t *testing.T) {
 		return embeddings, nil
 	}}
 	dir := filepath.Join(t.TempDir(), "semantic")
-	err := buildSemanticFolderGeneration(t.Context(), selected, t.TempDir(), "", "", dir, "source", embedder, liveSearchResources())
+	err := buildSemanticFolderGeneration(t.Context(), selected, t.TempDir(), "", "", dir, "source", embedder, liveSearchResources(), false)
 	if !errors.Is(err, syscall.EMFILE) {
 		t.Fatalf("err=%v, want EMFILE", err)
 	}

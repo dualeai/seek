@@ -146,23 +146,36 @@ func TestReadRefusesAFamilyThatAPublishLeftTorn(t *testing.T) {
 }
 
 // TestReadAcrossEvictionRepairsTheNode starts a warm search while an evictor
-// holds .lock exclusive. At the read's wait the test moves the corpus folder
-// away, with no new folder, and releases. The read gets its lock on the moved
-// file and cannot open the path again. It reports index damage, so the same
-// command builds the node again and prints its result: no node is skipped.
-// The git status of a Git node on its private index copy also waits for .lock
-// shared, before the read. So the Git row uses the rule of a network cache.
-// That git status then reads .git/index with no lock, and the first wait is
-// the read's.
+// holds .lock exclusive. At the first wait for .lock the test moves the corpus
+// folder away, with no new folder, and releases. In the read rows the read gets
+// its lock on the moved file and cannot open the path again. It reports index
+// damage, so the same command builds the node again and prints its result: no
+// node is skipped. The git status of a Git node on its private index copy also
+// waits for .lock shared, before the read. So the "git read" row uses the rule
+// of a network cache. That git status then reads .git/index with no lock, and
+// the first wait is the read's. In the "git capture" row the first wait is the
+// capture's. The git status falls back to .git/index, and the build makes the
+// node again with no damage.
 func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
 	requireTools(t)
-	for _, kind := range []string{"git", "folder"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, row := range []struct {
+		name          string
+		git, poll     bool
+		damage        int
+		userIndexRead bool
+	}{
+		{name: "git read", git: true, poll: true, damage: 1, userIndexRead: true},
+		{name: "folder read", damage: 1},
+		{name: "git capture", git: true, userIndexRead: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
 			writeFileAt(t, root, "a.txt", "zqreadevict alpha\n")
-			if kind == "git" {
+			if row.git {
 				gitInitCommitAll(t, root)
+			}
+			if row.poll {
 				forcePollWait(t)
 			}
 			search := func() (string, error) { return seek(t, "--lexical-only", "zqreadevict", root) }
@@ -175,24 +188,28 @@ func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
 			}
 			cacheDir := plans[0].cacheDir
 			release := holdLock(t, corpusLock, cacheDir, lockExclusive)
-			logs, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, cacheDir, lockShared)
+			logs, waiting := signalLockWait(t, slog.LevelDebug, corpusLock, cacheDir, lockShared)
 			acted := onLockWait(t, waiting, func() error { return os.Rename(cacheDir, cacheDir+".evicted") }, release)
 			out, err := search()
 			lockWaitActed(t, acted)
 			var skipped, damage int
+			userIndexRead := false
 			for _, record := range logs.Records() {
 				switch {
 				case strings.Contains(record.Message, "Skipped a search node"):
 					skipped++
 				case strings.Contains(record.Message, "Index damage detected"):
 					damage++
+				case record.Message == "Read the Git status" && fmt.Sprint(testLogAttrs(record)["index"]) == "user index":
+					userIndexRead = true
 				}
 			}
 			if err != nil || !strings.Contains(out, "zqreadevict alpha") {
 				t.Fatalf("search across the eviction: %v\n%s", err, out)
 			}
-			if skipped != 0 || damage != 1 {
-				t.Fatalf("skipped = %d, damage warnings = %d; want 0 and 1", skipped, damage)
+			if skipped != 0 || damage != row.damage || userIndexRead != row.userIndexRead {
+				t.Fatalf("skipped = %d, damage warnings = %d, user index read = %t; want 0, %d, %t",
+					skipped, damage, userIndexRead, row.damage, row.userIndexRead)
 			}
 		})
 	}

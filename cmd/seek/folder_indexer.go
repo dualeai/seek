@@ -96,16 +96,20 @@ func folderFamilyUsable(indexDir string) bool {
 // ensureFolderCorpusFreshWithExecution makes the Zoekt family and, when
 // enabled, its semantic generation describe one captured folder state. The
 // lexical and semantic builds that are due run at the same time. It activates
-// the joined descriptor last, under the publish lock. A semantic failure
-// leaves the Zoekt family searchable. When a peer holds the build lock, it
-// serves the current shards (corpusStale).
-func ensureFolderCorpusFreshWithExecution(
-	ctx context.Context,
-	plan node,
-	execution searchExecution,
-) (corpusIndexState, error) {
+// the joined descriptor last, under the publish lock. A semantic failure leaves
+// the Zoekt family searchable. When a peer holds the build lock, it serves the
+// current shards (corpusStale). But when the text index holds the walk state
+// and only the vectors miss, it waits for the peer's build (lockBuild). A
+// search whose filters select part of the files builds the vectors of those
+// files only (semanticDemand). A later search adds the files that it needs. A
+// warm search whose vectors hold its files hands its read to the node read
+// (demand.warm).
+func ensureFolderCorpusFreshWithExecution(ctx context.Context, plan node, execution searchExecution, demand *semanticDemand) (corpusIndexState, error) {
 	// A folder corpus has no commit, so the head test does not apply.
 	semanticRequired := execution.buildsVectors("")
+	// vectorsReady: the bound vectors hold every row of this search; a hit
+	// can leave the read in demand.warm.
+	vectorsReady := func(state string) bool { return !semanticRequired || demand.ready(ctx, state) }
 	cachedState := readStateFile(plan.cacheDir)
 	// One scan checks both shard presence and manifest agreement. Presence
 	// alone accepts any one surviving shard; the manifest detects missing or
@@ -145,7 +149,7 @@ func ensureFolderCorpusFreshWithExecution(
 			if selectedCount == 0 {
 				return corpusKnownEmpty, nil
 			}
-			if hasShards && (!semanticRequired || plan.joinedGenerationsMatch(stateHash, plan.folderSemanticSource(stateHash), "")) {
+			if hasShards && vectorsReady(stateHash) {
 				return corpusSearchable, nil
 			}
 		}
@@ -155,11 +159,32 @@ func ensureFolderCorpusFreshWithExecution(
 		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, fmt.Errorf("create folder index directory: %w", err))
 	}
 
-	unlock, ctx, acquired, err := plan.lockBuild(ctx)
-	if err != nil {
-		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
+	// The text index holds the walk state, and only the vectors miss this
+	// search. The warm check above did not return, and it reports ready when
+	// the search needs no vectors. A peer that holds the build lock can add
+	// them. So wait for its build and check its result (peerReady), and do not
+	// serve the shards with no vectors.
+	var peerReady func(context.Context) bool
+	peerServed := false
+	if stateReady && !swapPending && cachedState == stateHash && hasShards {
+		peerReady = func(peerCtx context.Context) bool {
+			peerServed = demand.ready(peerCtx, stateHash)
+			return peerServed
+		}
 	}
-	if !acquired {
+	unlock, ctx, acquired, err := plan.lockBuild(ctx, peerReady)
+	switch {
+	case peerReady != nil && errors.Is(err, errLockWaitEnded):
+		// The user ended the wait. The text index holds the walk state:
+		// serve it, as a search that does not wait does.
+		return corpusStale, nil
+	case err != nil:
+		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
+	case peerServed:
+		// The peer's vectors hold this search: a hit can leave its read in
+		// demand.warm.
+		return corpusSearchable, nil
+	case !acquired:
 		// A peer builds and shards exist: serve the last complete index
 		// (corpusStale).
 		return corpusStale, nil
@@ -179,8 +204,7 @@ func ensureFolderCorpusFreshWithExecution(
 			// again when that scan found no complete family. Use the same test
 			// as the warm path: presence alone would accept one surviving shard
 			// of a torn family.
-			if (hasShards || folderFamilyUsable(plan.indexDir)) &&
-				(!semanticRequired || plan.joinedGenerationsMatch(stateHash, plan.folderSemanticSource(stateHash), "")) {
+			if (hasShards || folderFamilyUsable(plan.indexDir)) && vectorsReady(stateHash) {
 				return corpusSearchable, nil
 			}
 		} else if latestState != cachedState {
@@ -200,7 +224,7 @@ func ensureFolderCorpusFreshWithExecution(
 		if selectedCount == 0 {
 			return corpusKnownEmpty, nil
 		}
-		if hasShards && (!semanticRequired || plan.joinedGenerationsMatch(stateHash, plan.folderSemanticSource(stateHash), "")) {
+		if hasShards && vectorsReady(stateHash) {
 			return corpusSearchable, nil
 		}
 	}
@@ -221,8 +245,12 @@ func ensureFolderCorpusFreshWithExecution(
 		intact:       sc.matchesManifest(),
 		vectors:      semanticRequired,
 	}
+	// present: a valid generation of the state exists; keep: the files that it
+	// holds (coveredFiles: nil for every file, empty for none).
+	present, keep := false, map[string]struct{}{}
 	if in.vectors {
-		in.semanticPresent = semanticGenerationPresent(plan.indexDir, plan.folderSemanticSource(stateHash))
+		present, keep = demand.stateCoverage(stateHash)
+		in.semanticPresent = present && keep == nil
 	}
 	build := decideFolderBuild(in)
 	if build.tornWarn {
@@ -261,6 +289,7 @@ func ensureFolderCorpusFreshWithExecution(
 	}
 	indexedAny := !build.lexical && selectedCount > 0
 	semanticBuilt := false
+	semanticCovered := false
 	semanticStaging := semanticStagingDirOf(buildDir)
 	var lexicalErr, semanticErr error
 	if (build.lexical || build.semantic) && selectedCount > 0 {
@@ -292,22 +321,22 @@ func ensureFolderCorpusFreshWithExecution(
 	var semanticBuild func()
 	if build.semantic && selectedCount > 0 {
 		semanticBuild = func() {
+			// The files of a filtered search: found here, beside the text
+			// build when the text family is not current (vectorFiles).
+			files, partial := demand.vectorFiles(ctx, stateHash, !build.lexical, keep, selected)
+			if files == nil {
+				// No file is due: a generation of the state, if any, holds the
+				// selection, and the activation binds it.
+				semanticCovered = present
+				return
+			}
 			// Folders that hold this one, or that it holds, find its
 			// generations by lineage.
 			lineage := plan.semanticFolderLineage()
 			_ = writeCacheFile(plan.cacheDir, semanticLineageFile, lineage)
 			semanticErr = runSemanticBuild(ctx, execution.model, func(embedder semanticModel) error {
-				return buildSemanticFolderGeneration(
-					ctx,
-					selected,
-					plan.indexDir,
-					lineage,
-					plan.modelPathBase(),
-					semanticStaging,
-					semanticSource,
-					embedder,
-					execution.resources,
-				)
+				return buildSemanticFolderGeneration(ctx, files, plan.indexDir, lineage, plan.modelPathBase(),
+					semanticStaging, semanticSource, embedder, execution.resources, partial)
 			})
 			semanticBuilt = semanticErr == nil
 		}
@@ -339,10 +368,11 @@ func ensureFolderCorpusFreshWithExecution(
 		}
 		var activationErr error
 		if semanticBuilt {
-			// Validate the new generation once, then bind it.
-			activationErr = publishSemanticGeneration(plan.indexDir, semanticStaging, semanticSource, false)
+			// Validate the new generation once, then bind it. It replaces a
+			// partial generation of the state, whose files it holds too.
+			activationErr = publishSemanticGeneration(plan.indexDir, semanticStaging, semanticSource, present)
 		}
-		if activationErr == nil && (semanticBuilt || in.semanticPresent) {
+		if activationErr == nil && (semanticBuilt || in.semanticPresent || semanticCovered) {
 			activationErr = plan.bindSemanticGenerations(stateHash, semanticSource, "")
 		}
 		if activationErr != nil {
@@ -1042,14 +1072,18 @@ func readWeightedFolderDocument(ctx context.Context, candidate folderCandidate, 
 }
 
 // streamFolderFilesInOrder is streamFolderFilesWithMarkers that sends the
-// documents in the order of candidates, for the vector build. A build reuses a
-// graph shard only when its rows are the same (semanticUSearchShardID). Reads
-// that end in another order would give other rows to every shard at each
-// build. The reads still run on parallelism workers. The dispatcher takes the
-// weight of each file in order, before its read starts. So the earliest
-// document that is not sent always holds its weight, and its read can always
-// finish. No read waits for the weight of a later document that waits for its
-// send.
+// documents in the order of candidates, for the vector build. Name order keeps
+// the rows of one folder adjacent. So a path or file: filter selects long runs
+// of rows, which the exact scan reads with no gather copy
+// (seek_nk_fine_maxsim_f16). The same files also get the same rows at each
+// build. The scan breaks a score tie by the lower row (compareSemanticHits), so
+// the printed order does not depend on read times. A partial generation
+// (semanticDemand) takes this order too, so its rows keep the order of a full
+// generation, and a tie picks the same row. The reads still run on parallelism
+// workers. The dispatcher takes the weight of each file in order, before its
+// read starts. So the earliest document that is not sent always holds its
+// weight, and its read can always finish. No read waits for the weight of a
+// later document that waits for its send.
 func streamFolderFilesInOrder(
 	ctx context.Context,
 	candidates []folderCandidate,

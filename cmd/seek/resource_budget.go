@@ -8,11 +8,10 @@ import (
 )
 
 // searchResources supplies the effective Go CPU allowance and available-memory
-// probe for one command. Semantic extraction, CPU-provider model calls, and
-// USearch writers use its CPU gate. The gate and the model-call controller
-// (semanticConcurrencyController) read CPU changes while work is queued. Zoekt,
-// USearch, and tokenizer worker pools take a cpuLimit snapshot when each pool
-// starts.
+// probe for one command. Semantic extraction and CPU-provider model calls use
+// its CPU gate. The gate and the model-call controller
+// (semanticConcurrencyController) read CPU changes while work is queued. Zoekt
+// and tokenizer worker pools take a cpuLimit snapshot when each pool starts.
 type searchResources struct {
 	now             func() time.Time
 	effectiveCPUs   func() int
@@ -82,10 +81,10 @@ func (lease cpuLease) release() {
 	}
 }
 
-// dynamicCPUGate tracks declared CPU reservations across semantic extraction,
-// CPU-provider model calls, and USearch writers. It reads the command CPU limit
-// again while work is queued. One admitted task can cross the limit by its own
-// bounded cost so that partial free capacity does not leave the host idle.
+// dynamicCPUGate tracks declared CPU reservations across semantic extraction
+// and CPU-provider model calls. It reads the command CPU limit again while
+// work is queued. One admitted task can cross the limit by its own bounded
+// cost so that partial free capacity does not leave the host idle.
 type dynamicCPUGate struct {
 	mu      sync.Mutex
 	used    int

@@ -18,8 +18,8 @@ const (
 // semanticQueryEmbedding holds the token vectors of one query model call: one
 // or more 128-token query windows, row after row. So a long query keeps every
 // token, in up to semanticModelBatchRows - 1 windows, because the last row of
-// the call holds the empty document. The token vectors drive both USearch and
-// LateOn MaxSim.
+// the call holds the empty document. The token vectors drive both the fine
+// scan and the LateOn MaxSim.
 type semanticQueryEmbedding struct {
 	tokens    []float32
 	scoreMask []bool
@@ -42,7 +42,7 @@ func validSemanticQuery(query *semanticQueryEmbedding) bool {
 // and final scoring. Implementations must permit concurrent method calls while
 // the command is active. The production implementation shares one inference
 // session, plus a CPU session for the index build when the first one is sized
-// for one call. Zoekt and USearch stay outside this boundary.
+// for one call. Zoekt and NumKong stay outside this boundary.
 type semanticModel interface {
 	EmbedSemanticUnits(context.Context, []semanticUnit) ([]semanticUnitEmbedding, error)
 	PrepareSemanticQuery(context.Context, string) (*semanticQueryEmbedding, error)
@@ -185,8 +185,10 @@ type searchExecution struct {
 	policy searchPolicy
 	// model is the command's model. It is set only when the model stages run:
 	// for a query that the semanticSearch policy plans with model text. Then
-	// every node builds and binds its vector generation before its read. A Git
-	// node with no commit has no base to build; the overlay adds its files.
+	// every node builds and binds the vectors that its read scans before its
+	// read. For a folder, these are the vectors of the files that the query's
+	// filters can select (semanticDemand). A Git node with no commit has no
+	// base to build; the overlay adds its files.
 	model     *semanticModelFuture
 	resources searchResources
 	// opened records the nodes that the command opened (openNode), for the
@@ -196,6 +198,11 @@ type searchExecution struct {
 	// With no operand, file: filters read node-relative paths and headers
 	// show absolute paths.
 	operands displayOperands
+	// query is the command's query plan, the plan that every read gets. A
+	// folder build reads its filters, so it embeds only the files that the
+	// read can select (semanticDemand). A plan with no filters needs every
+	// file.
+	query queryPlan
 }
 
 // buildsVectors reports whether a node with the commit head builds and binds a

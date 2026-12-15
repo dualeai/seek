@@ -174,9 +174,10 @@ type lateOnCompileTurn struct {
 // When the key folder holds a published compile, it returns that with no lock.
 // Else it waits for compileLock, so one process on the host compiles and checks
 // the provider while the others wait. It looks again after the wait: a peer can
-// publish, or reject the provider, during it. The holder compiles in a new folder of its own, and end
-// publishes it. Before, each process that started on a new key compiled and
-// probed: tens of processes during one compile on a loaded host.
+// publish, or reject the provider, during it. The holder compiles in a new
+// folder of its own, and end publishes it. Before, each process that started on
+// a new key compiled and probed: tens of processes during one compile on a
+// loaded host.
 //
 // The wait runs in the first-encoder build of the model, which builds with the
 // command's context (lazy). The first interrupt or the end of the command ends
@@ -200,8 +201,9 @@ func beginLateOnCompile(ctx context.Context) (*lateOnCompileTurn, error) {
 	}
 	defer hold.release()
 	// A peer can publish, or reject the provider, during the wait. After a
-	// rejection the caller reads the verdict and takes the CPU provider.
-	if turn.published() || cachedLateOnProviderVerdict() == lateOnVerdictRejected {
+	// rejection the caller reads the verdict and takes the CPU provider. A pin
+	// of the accelerated provider ignores the verdict, so it still compiles.
+	if turn.published() || (!lateOnAcceleratedPinned() && cachedLateOnProviderVerdict() == lateOnVerdictRejected) {
 		return turn, nil
 	}
 	private, err := os.MkdirTemp(key, lateOnCoreMLCompiledDir+cacheTempInfix+"*")
@@ -211,6 +213,13 @@ func beginLateOnCompile(ctx context.Context) (*lateOnCompileTurn, error) {
 	slog.Debug("Compiling the Core ML model", "path", private)
 	turn.private, turn.hold = private, hold.move()
 	return turn, nil
+}
+
+// lateOnAcceleratedPinned reports a pin of the accelerated provider
+// (SEEK_PROVIDER).
+func lateOnAcceleratedPinned() bool {
+	forced, err := lateOnForcedProvider()
+	return err == nil && forced == lateOnAcceleratedProviderName
 }
 
 // published reports whether the key folder holds a published compile.
@@ -246,7 +255,11 @@ func (turn *lateOnCompileTurn) end(publish bool) {
 // The caller publishes after the provider check, so the verdict is on disk
 // first. A waiter runs no second check when the holder wrote "trusted" or
 // "rejected". A pinned holder, a check that did not finish, or a "recheck"
-// verdict writes neither, and each waiter then checks the provider.
+// verdict writes neither, and each waiter then checks the provider. The session
+// of this process keeps working after the rename or the removal. ONNX Runtime
+// opens no cache path after the session exists (model/model.mm in ONNX Runtime
+// 1.30.0). TestFirstCoreMLCompileWaitsAndPublishesWhole moves the folder of a
+// live session.
 func (turn *lateOnCompileTurn) publish(publish bool) bool {
 	if turn == nil || turn.hold == nil || turn.private == "" {
 		return false

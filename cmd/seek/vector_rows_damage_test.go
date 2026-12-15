@@ -236,8 +236,8 @@ func TestFileOfHalfTheShardFormatGetsNoVectorRows(t *testing.T) {
 
 // TestDamagedRowsRepairWaitsForNoBuild checks that the repair of damaged rows
 // keeps every generation while a build holds the node's build lock. That build
-// can still link their graph files. Once the lock is free, the repair removes
-// the generations and the bound descriptor (joinedGenerationFile).
+// can still read them for reuse. Once the lock is free, the repair removes the
+// generations and the bound descriptor (joinedGenerationFile).
 func TestDamagedRowsRepairWaitsForNoBuild(t *testing.T) {
 	cacheDir := t.TempDir()
 	plan := node{cacheDir: cacheDir, indexDir: filepath.Join(cacheDir, "index"), root: t.TempDir()}

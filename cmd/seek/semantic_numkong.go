@@ -2,21 +2,29 @@
 
 package main
 
-// Seek scores vectors with the exact batched dot products of NumKong, the
-// kernel library that USearch uses. These kernels use the SIMD instructions of
-// the host CPU, so they are several times faster than scalar Go code. The dot
-// products of the fine MaxSim use binary16 vectors. The dot products of the
-// final model MaxSim use float32 vectors. Seek does not use NumKong's own
-// MaxSim kernel. Its int8 screen selects the best centroid of a token
-// approximately, and on close centroids it selects a worse one. That score is
-// too low, and a row near the radius can be lost.
+// Seek scores vectors with the exact batched dot products of NumKong. These
+// kernels use the SIMD instructions of the host CPU, so they are several times
+// faster than scalar Go code. The dot products of the fine MaxSim use binary16
+// vectors. The dot products of the final model MaxSim and of the centroid
+// selection (selectCentroids) use float32 vectors.
 //
-// Seek loads the NumKong release library at run time, as it loads USearch.
-// The maintainer asset workflow packages the library of each target. Seek
-// installs it in the cache and opens it with dlopen. The release library
-// contains the kernels of many CPU families and reads the CPU features itself.
-// Seek asks it for the kernels of one family at a time
-// (nk_find_kernel_punned), and it uses only these families:
+// Seek does not use NumKong's own MaxSim kernel. Its int8 screen selects the
+// best centroid of a token approximately, and on close centroids it selects a
+// worse one. That score is too low, and a row near the radius can be lost. The
+// kernel also scores one query against one document in each call, and a search
+// scores up to millions of rows. So Seek packs the query once and gets the
+// binary16 dot products of a block of rows in one NumKong call. Its C helper
+// reduces them to MaxSim sums (seek_nk_fine_maxsim_f16).
+// TODO(https://github.com/ashvardanian/NumKong/issues/419): use NumKong's
+// MaxSim of one query against many documents, with exact dot products and a
+// score bound, once a release has it. Then remove the reduction of the helper.
+//
+// Seek loads the NumKong release library at run time. The maintainer asset
+// workflow packages the library of each target. Seek installs it in the cache
+// and opens it with dlopen. The release library contains the kernels of many
+// CPU families and reads the CPU features itself. Seek asks it for the kernels
+// of one family at a time (nk_find_kernel_punned), and it uses only these
+// families:
 //
 //   - serial, on every CPU;
 //   - neon and neonfhm on arm64;
@@ -66,12 +74,16 @@ typedef void (*seek_nk_packed_fn)(void const* a, void const* packed, void* c, se
                                   seek_nk_size_t columns, seek_nk_size_t depth, seek_nk_size_t a_stride,
                                   seek_nk_size_t c_stride);
 typedef void (*seek_nk_dot_fn)(void const* a, void const* b, seek_nk_size_t count, void* result);
+typedef void (*seek_nk_symmetric_fn)(void const* vectors, seek_nk_size_t count, seek_nk_size_t depth,
+                                     seek_nk_size_t stride, void* result, seek_nk_size_t result_stride,
+                                     seek_nk_size_t row_start, seek_nk_size_t row_count);
 
 enum {
     seek_nk_kernel_dot = 'i',
     seek_nk_kernel_dots_packed_size = 'P',
     seek_nk_kernel_dots_pack = 'Q',
     seek_nk_kernel_dots_packed = 'G',
+    seek_nk_kernel_dots_symmetric = 'y',
     seek_nk_dtype_f32 = 1 << 11,
     seek_nk_dtype_f16 = 1 << 12,
 };
@@ -95,7 +107,8 @@ enum {
 // float32 dots kernels also need one layout, and they always come from one
 // family. In NumKong 7.8.4, the lookup reads only the kind and viable, not the
 // CPU. It tries the families in one fixed order (c/dispatch_f32.c). Each
-// family has all three float32 dots kernels or none of them.
+// family has all three float32 dots kernels or none of them. The float32 Gram
+// kernel reads no pack, so it can come from a slower family of the set.
 typedef struct {
     char const* name;
     seek_nk_capability_t capability;
@@ -108,6 +121,7 @@ typedef struct {
     seek_nk_packed_size_fn f32_packed_size;
     seek_nk_pack_fn f32_pack;
     seek_nk_packed_fn f32_packed;
+    seek_nk_symmetric_fn f32_symmetric;
 } seek_nk_backend_t;
 
 // The table is in order of speed: a later backend is faster.
@@ -163,10 +177,13 @@ static char const* seek_nk_open_library(char const* path) {
             find, seek_nk_kernel_dots_pack, seek_nk_dtype_f32, backend->viable, &other);
         backend->f32_packed = (seek_nk_packed_fn)seek_nk_find(
             find, seek_nk_kernel_dots_packed, seek_nk_dtype_f32, backend->viable, &other);
+        backend->f32_symmetric = (seek_nk_symmetric_fn)seek_nk_find(
+            find, seek_nk_kernel_dots_symmetric, seek_nk_dtype_f32, backend->viable, &other);
         backend->loaded = backend->f16_packed_size != NULL && backend->f16_pack != NULL &&
                           backend->f16_packed != NULL && backend->f16_dot != NULL &&
                           backend->f32_packed_size != NULL && backend->f32_pack != NULL &&
-                          backend->f32_packed != NULL && size_used == backend->capability &&
+                          backend->f32_packed != NULL && backend->f32_symmetric != NULL &&
+                          size_used == backend->capability &&
                           pack_used == backend->capability && packed_used == backend->capability;
     }
     seek_nk_capabilities_ptr = capabilities;
@@ -258,6 +275,14 @@ static void seek_nk_dots_f32(int backend, float const* vectors, size_t count, vo
                              size_t tokens, double* products) {
     seek_nk_backends[backend].f32_packed(vectors, packed_query, products, count, tokens, seek_nk_dimensions,
                                          seek_nk_dimensions * sizeof(float), tokens * sizeof(double));
+}
+
+// seek_nk_gram_f32 writes the dot product of vectors i and j, i <= j, to
+// gram[i * count + j]: the upper triangle and the diagonal. Each vector holds
+// 48 floats.
+static void seek_nk_gram_f32(int backend, float const* vectors, size_t count, double* gram) {
+    seek_nk_backends[backend].f32_symmetric(vectors, count, seek_nk_dimensions, seek_nk_dimensions * sizeof(float),
+                                            gram, count * sizeof(double), 0, count);
 }
 */
 import "C"
@@ -378,11 +403,19 @@ var semanticNumKongAssetKey = sync.OnceValue(func() string {
 	return contentKey(semanticNumKongCompressedRuntime)
 })
 
-// extractSemanticNumKongRuntime installs the bundled NumKong library in the
-// cache, as extractSemanticUSearchRuntime installs USearch.
+// extractSemanticNumKongRuntime installs the bundled NumKong library in its
+// cache folder (semanticRuntimeDir, installPrivateAsset) and returns its path.
 func extractSemanticNumKongRuntime() (string, error) {
-	return installSemanticRuntime("NumKong", semanticNumKongDir, semanticNumKongAssetKey(),
-		semanticNumKongCompressedRuntime, semanticNumKongRuntimeFileName)
+	cacheRoot, err := seekUserCacheRoot()
+	if err != nil {
+		return "", err
+	}
+	path, err := installPrivateAsset(semanticRuntimeDir(cacheRoot, semanticNumKongDir, semanticNumKongAssetKey()),
+		semanticNumKongRuntimeFileName, semanticNumKongCompressedRuntime)
+	if err != nil {
+		return "", fmt.Errorf("load NumKong runtime: %w", err)
+	}
+	return path, nil
 }
 
 // semanticNumKongPack holds query tokens in the layout of one kernel family.
@@ -516,4 +549,10 @@ func semanticNumKongDotsF32(vectors []float32, query *semanticNumKongPack, produ
 		C.size_t(query.tokens),
 		(*C.double)(unsafe.Pointer(&products[0])),
 	)
+}
+
+// semanticNumKongGramF32 writes the dot product of tokens i and j, i <= j, to
+// gram[i*len(tokens)+j]. The kernel does not write the lower triangle.
+func semanticNumKongGramF32(backend int, tokens []semanticVector, gram []float64) {
+	C.seek_nk_gram_f32(C.int(backend), (*C.float)(unsafe.Pointer(&tokens[0][0])), C.size_t(len(tokens)), (*C.double)(unsafe.Pointer(&gram[0])))
 }

@@ -16,7 +16,7 @@ const semanticF16One = 0x3c00
 // testSemanticGoldenEmbedding returns the row of
 // TestSemanticF16LittleEndianGolden. Fine vector 0 is (-0.5, 0.5, sqrt(0.5)).
 // Fine vector c, for c from 1 to 18, is 1 at dimension c. Fine vector 19 is -1
-// at dimension 47. The coarse vectors copy the first fine vectors.
+// at dimension 47.
 func testSemanticGoldenEmbedding() semanticUnitEmbedding {
 	var embedding semanticUnitEmbedding
 	embedding.fine[0] = semanticVector{0: -0.5, 1: 0.5, 2: float32(math.Sqrt(0.5))}
@@ -24,8 +24,25 @@ func testSemanticGoldenEmbedding() semanticUnitEmbedding {
 		embedding.fine[centroid][centroid] = 1
 	}
 	embedding.fine[19][47] = -1
-	copy(embedding.coarse[:], embedding.fine[:semanticCoarseCentroidsPerUnit])
 	return embedding
+}
+
+// semanticSourceSquaredNormBounds returns the smallest and the largest exact
+// squared norm of a vector that validateNormalizedSemanticVector accepts. The
+// check rounds each square to float32 (u32) and sums the 48 squares in
+// float64 (gamma47). It accepts a sum within
+// semanticNormalizedSquaredNormTolerance of 1. A square can also underflow to
+// 0 (underflow).
+func semanticSourceSquaredNormBounds() (float64, float64) {
+	u32 := math.Ldexp(1, -24)
+	u64 := math.Ldexp(1, -53)
+	gamma47 := 47 * u64 / (1 - 47*u64)
+	underflow := semanticEmbeddingDimensions * math.Ldexp(1, -150)
+	lower := (1-semanticNormalizedSquaredNormTolerance)/(1+gamma47) - underflow
+	lower /= 1 + u32
+	upper := (1+semanticNormalizedSquaredNormTolerance)/(1-gamma47) + underflow
+	upper /= 1 - u32
+	return lower, upper
 }
 
 // semanticF16OracleValue decodes a binary16 code from the IEEE 754 formula in
@@ -353,7 +370,7 @@ func TestCheckedSemanticVectorBytesUsesF16Stride(t *testing.T) {
 // time, as the row writer does.
 func BenchmarkEncodeSemanticFineVectors(b *testing.B) {
 	const rows = semanticModelBatchRows
-	vector := semanticUSearchTestVector(7)
+	vector := testSemanticRowVector(7)
 	embeddings := make([]semanticUnitEmbedding, rows)
 	for row := range embeddings {
 		for centroid := range embeddings[row].fine {

@@ -33,7 +33,6 @@ const (
 	corporaDir          = "corpora"  // the corpora, the trash, the unit store
 	rerankerDir         = "reranker" // ONNX Runtime and the compiled Core ML model
 	semanticRuntimesDir = "semantic" // the vector-engine libraries
-	semanticUSearchDir  = "usearch"
 	semanticNumKongDir  = "numkong"
 	gcTrashDir          = ".trash"     // in corporaDir
 	semanticUnitsDir    = "units"      // in corporaDir
@@ -246,8 +245,6 @@ func seekCacheTree(cacheRoot string) *cacheNode {
 		},
 		rerankerDir: reranker,
 		semanticRuntimesDir: {names: map[string]*cacheNode{
-			semanticUSearchDir: cacheFolder(semanticUSearchAssetKey(), assetCacheNode(
-				semanticRuntimeDir(cacheRoot, semanticUSearchDir, semanticUSearchAssetKey()), semanticUSearchRuntimeFileName)),
 			semanticNumKongDir: cacheFolder(semanticNumKongAssetKey(), assetCacheNode(
 				semanticRuntimeDir(cacheRoot, semanticNumKongDir, semanticNumKongAssetKey()), semanticNumKongRuntimeFileName)),
 		}},
@@ -256,9 +253,9 @@ func seekCacheTree(cacheRoot string) *cacheNode {
 
 // corpusCacheNode is the allow-list of one corpus folder of this layout
 // (sweepCorpus). The lock files stay through isLockFile. A private Git index
-// copy of any stamp stays (isGitIndexCopyName): only pruneIndexCopies knows
-// the current stamp.
-var corpusCacheNode = &cacheNode{folder: inCorpus, allow: func(_, name string) bool { return isGitIndexCopyName(name) }, names: map[string]*cacheNode{
+// copy of any stamp, and its walked marker, stay (isGitIndexCopyName): only
+// pruneIndexCopies knows the current stamp.
+var corpusCacheNode = &cacheNode{folder: inCorpus, allow: func(_, name string) bool { return isGitIndexCopyName(strings.TrimSuffix(name, gitIndexWalkedSuffix)) }, names: map[string]*cacheNode{
 	usedFile: nil, corpusSizeFile: nil, stateFile: nil, headFile: nil, emptyFile: nil,
 	// The marker of a torn swap must stay: recoverIncompleteSwap repairs the
 	// family when it finds it.

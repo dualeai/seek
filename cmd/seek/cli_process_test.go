@@ -292,8 +292,8 @@ func TestCLIProcess_LexicalOnlySkipsSemanticCacheAndModel(t *testing.T) {
 	for _, marker := range []string{
 		"Built semantic index",
 		"semantic inference",
-		"USearch",
 		"LateOn",
+		"NumKong", // the vector engine loads only for a vector search
 	} {
 		if strings.Contains(result.stderr, marker) {
 			t.Errorf("lexical-only stderr contains %q: %s", marker, result.stderr)

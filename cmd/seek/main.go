@@ -235,15 +235,21 @@ func searchGraph(
 		resources: liveSearchResources(),
 		opened:    &openedNodes{},
 		operands:  newDisplayOperands(pathOperands),
+		query:     plan,
 	}
 	// The graph is final: stop before any build, and before the model starts,
 	// when the search does not fit the cache budget.
-	if err := checkCacheBudget(ctx, plans, plan.model != nil); err != nil {
+	var budget *budgetQuery
+	if plan.model != nil {
+		budget = &budgetQuery{query: plan, operands: execution.operands}
+	}
+	if err := checkCacheBudget(ctx, plans, budget); err != nil {
 		return err
 	}
 	if plan.model != nil {
-		// The model stages run: every node builds its vectors before its read,
-		// and the model session starts beside the index preparation.
+		// The model stages run: every node builds the vectors that its read
+		// scans before its read, and the model session starts beside the index
+		// preparation.
 		execution.model = newSemanticModelFuture(ctx, runConfig.newModel)
 		execution.model.start()
 		execution.model.startQuery(plan.model.modelQuery)

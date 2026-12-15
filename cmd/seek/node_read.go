@@ -23,8 +23,11 @@ import (
 //     the shards, and the race detector does not see a use after it.
 //   - Every result is a clone (cloneFileMatches), so no result points into a
 //     shard after close.
-//   - close runs before openNode prepares the node again, and the marked
-//     context that openNodeRead returns does not leave the read.
+//   - close runs before openNode prepares the node again. A folder preparation
+//     can open a read to check its vectors. It can hand that read to the node
+//     read of the same openNode (warmNodeRead). The node read then marks its
+//     own context with the hold (lockHold.held). The marked context that
+//     openNodeRead returns does not leave the read.
 //   - The read of a model query takes the text of its semantic hits from the
 //     loaded shards before it closes (readSemanticEvidence).
 //   - Every search sees only the current copy of each file (currentCopies).

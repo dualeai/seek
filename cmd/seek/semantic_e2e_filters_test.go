@@ -126,8 +126,8 @@ func e2eFilterExpect(t *testing.T, row e2eFilterRow) e2eFilterRun {
 }
 
 // e2eFilterCheckTable runs each row as a subtest. The first row runs cold: it
-// builds the vectors of every node, and a warm search must print the same and
-// embed nothing.
+// builds on every node the vectors that its filter reads. A warm search must
+// then print the same and embed nothing.
 func e2eFilterCheckTable(t *testing.T, rows []e2eFilterRow) {
 	t.Helper()
 	for index, row := range rows {

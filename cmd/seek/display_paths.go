@@ -208,19 +208,7 @@ func hasFileNameAtom(halves map[query.Q]struct{}, queries ...query.Q) bool {
 // rules. The strict, relaxed and filter queries all read the sets, so lexical
 // and semantic retrieval keep one rule.
 func nodeHeaderQuery(ctx context.Context, read *nodeRead, qp queryPlan, operands displayOperands) (queryPlan, error) {
-	plan := read.plan
-	queries := []query.Q{qp.strict}
-	if qp.model != nil {
-		queries = append(queries, qp.model.relaxedQ)
-		queries = append(queries, qp.model.filters...)
-	}
-	if !hasFileNameAtom(qp.halves, queries...) {
-		return qp, nil
-	}
-	if len(operands.byRoot) == 0 || operands.headersArePaths(plan.displayRoot) {
-		// The headers are the index paths: Zoekt matches each explicit
-		// file: atom on them and adds its file-name term. The header sets
-		// below keep that term (the atom-or-not-atom clause).
+	if !headerRewriteNeeded(read.plan, qp, operands) {
 		return qp, nil
 	}
 	opts := searchOpts
@@ -231,14 +219,40 @@ func nodeHeaderQuery(ctx context.Context, read *nodeRead, qp queryPlan, operands
 		return queryPlan{}, err
 	}
 	names := make([]string, len(files))
-	headers := make([]string, len(files))
 	for index, file := range files {
 		names[index] = file.FileName
-		header := operands.header(filepath.Join(plan.displayRoot, filepath.FromSlash(file.FileName)))
-		headers[index] = filepath.ToSlash(header)
+	}
+	return rewriteFileNameAtoms(qp, headerAtomSets(read.plan, operands, names)), nil
+}
+
+// headerRewriteNeeded reports whether qp holds an explicit file: atom and the
+// node's headers are not its index paths. Then the file: atoms need the header
+// rewrite. With path headers, Zoekt matches each explicit file: atom on the
+// index path and adds its file-name term. The header sets keep that term (the
+// atom-or-not-atom clause).
+func headerRewriteNeeded(plan node, qp queryPlan, operands displayOperands) bool {
+	queries := []query.Q{qp.strict}
+	if qp.model != nil {
+		queries = append(queries, qp.model.relaxedQ)
+		queries = append(queries, qp.model.filters...)
+	}
+	return hasFileNameAtom(qp.halves, queries...) &&
+		len(operands.byRoot) != 0 && !operands.headersArePaths(plan.displayRoot)
+}
+
+// headerAtomSets gives the header rewrite of each file: atom for the file names
+// of the node. The rewrite is the set of names whose header the atom matches,
+// with Zoekt's case rules. It also holds the atom-or-not-atom clause, which
+// keeps the file-name term of the atom. A folder build before its text family
+// exists passes the walk names (supersetSelection), so it uses the read's
+// matcher.
+func headerAtomSets(plan node, operands displayOperands, names []string) func(query.Q) query.Q {
+	headers := make([]string, len(names))
+	for index, name := range names {
+		headers[index] = filepath.ToSlash(operands.header(filepath.Join(plan.displayRoot, filepath.FromSlash(name))))
 	}
 	sets := map[query.Q]query.Q{}
-	return rewriteFileNameAtoms(qp, func(atom query.Q) query.Q {
+	return func(atom query.Q) query.Q {
 		if set, ok := sets[atom]; ok {
 			return set
 		}
@@ -256,7 +270,7 @@ func nodeHeaderQuery(ctx context.Context, read *nodeRead, qp queryPlan, operands
 		scored := query.NewAnd(set, query.NewOr(atom, &query.Not{Child: atom}))
 		sets[atom] = scored
 		return scored
-	}), nil
+	}
 }
 
 // rewriteFileNameAtoms replaces each explicit file: atom of the strict, relaxed

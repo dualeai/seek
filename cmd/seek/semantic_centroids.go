@@ -7,77 +7,36 @@ import (
 	"slices"
 )
 
-const (
-	// These values define the stored representation. Each unit puts four
-	// once-refined centroids in USearch and stores 20 direct centroids for
-	// exact scoring. semanticRepresentationCompatibility includes them all and
-	// the pass count (zero) of the direct centroids, and
-	// semanticUSearchLayout includes the coarse count. So a change cannot
-	// reuse an old generation. The coarse count must stay a power of two for
-	// the key shift of the bitmap filter (semanticUSearchCentroidShift).
-	semanticCoarseCentroidsPerUnit = 4
-	semanticFineCentroidsPerUnit   = 20
-	semanticCoarseRefinementPasses = 1
-)
+// semanticFineCentroidsPerUnit is the count of stored centroids of a unit,
+// which the exact scan reads. semanticRepresentationCompatibility holds it and
+// the pass count (zero), so a change cannot reuse an old generation.
+const semanticFineCentroidsPerUnit = 20
 
-type semanticCoarseVectors [semanticCoarseCentroidsPerUnit]semanticVector
 type semanticFineVectors [semanticFineCentroidsPerUnit]semanticVector
 
-// semanticUnitEmbedding is the stored vectors of one row: the coarse
-// centroids for the USearch graph and the fine centroids for exact scoring.
+// semanticUnitEmbedding is the stored vectors of one row: the fine centroids
+// for exact scoring.
 type semanticUnitEmbedding struct {
-	coarse semanticCoarseVectors
-	fine   semanticFineVectors
-}
-
-// semanticCoarseSet keeps only the graph vectors after each fine-vector batch
-// is on disk. The USearch stream builds each set from full 128-row batches and
-// at most one short last batch. Row 0 of the set is the row at offset in its
-// first batch, because a shard starts at a file boundary.
-type semanticCoarseSet struct {
-	batches [][]semanticCoarseVectors
-	offset  int
-	rows    int
-}
-
-func (set semanticCoarseSet) Len() int {
-	return set.rows
-}
-
-// At gives the vectors of row, from 0 to Len()-1. The stream makes a set only
-// when all of its rows are ready, and only the last batch of a stream can be
-// short. So each such row is in a batch of the set.
-func (set semanticCoarseSet) At(row int) *semanticCoarseVectors {
-	at := set.offset + row
-	return &set.batches[at/semanticModelBatchRows][at%semanticModelBatchRows]
+	fine semanticFineVectors
 }
 
 // semanticCentroidWorkspace holds the buffers of one centroid build, so a
-// worker reuses them for each row.
+// worker reuses them for each row. gram grows at the first row with more
+// tokens than centroids; the query path never allocates it.
 type semanticCentroidWorkspace struct {
 	tokens  [lateOnSequenceLength]semanticVector
-	nearest [lateOnSequenceLength]float32
-	sums    [semanticFineCentroidsPerUnit]semanticVector
-	members [semanticFineCentroidsPerUnit]int
+	nearest [lateOnSequenceLength]float64
+	gram    []float64
 }
 
-// makeUnitEmbedding builds the centroids of one model output row. The coarse
-// centroids start from the first fine centroids and get
-// semanticCoarseRefinementPasses passes.
-func (workspace *semanticCentroidWorkspace) makeUnitEmbedding(
-	embeddings []float32,
-	mask []bool,
-	row int,
-) (semanticUnitEmbedding, error) {
+// makeUnitEmbedding builds the fine centroids of one model output row.
+func (workspace *semanticCentroidWorkspace) makeUnitEmbedding(embeddings []float32, mask []bool, row int) (semanticUnitEmbedding, error) {
 	tokenCount, err := workspace.loadTokens(embeddings, mask, row)
 	if err != nil {
 		return semanticUnitEmbedding{}, err
 	}
 	var result semanticUnitEmbedding
-	tokens := workspace.tokens[:tokenCount]
-	workspace.selectCentroids(tokens, result.fine[:])
-	copy(result.coarse[:], result.fine[:semanticCoarseCentroidsPerUnit])
-	if err := workspace.refineCentroids(tokens, result.coarse[:]); err != nil {
+	if err := workspace.selectCentroids(workspace.tokens[:tokenCount], result.fine[:]); err != nil {
 		return semanticUnitEmbedding{}, err
 	}
 	return result, nil
@@ -114,91 +73,58 @@ func (workspace *semanticCentroidWorkspace) loadTokens(
 	return count, nil
 }
 
-// selectCentroids keeps the first scoreable token as a fixed anchor. It selects
-// the other centroids by farthest-first traversal. Stable token order resolves
-// every tie. With fewer tokens than centroids, the selected centroids repeat
-// in order to fill destination. tokens holds at least one token (loadTokens).
-func (workspace *semanticCentroidWorkspace) selectCentroids(
-	tokens []semanticVector,
-	destination []semanticVector,
-) {
-	count := len(destination)
+// selectCentroids keeps the first scoreable token as a fixed anchor. It
+// selects the other centroids by farthest-first traversal. Stable token order
+// resolves every tie. tokens holds at least one token (loadTokens).
+//
+// A row of no more tokens than centroids keeps every token. The fine score
+// takes the best centroid for each query token (seek_nk_fine_maxsim_f16). So
+// the order and the repeats of the centroids change no score.
+//
+// For a longer row, NumKong's float32 Gram kernel gives every token dot
+// product in one call. A scalar Go loop took 6.8 to 9.0 % of the busy build
+// CPU samples (BenchmarkLateOnSemanticUnitEmbedding measures both). The loop
+// added in float32 (an error of about 3e-6 for one 48-component dot product).
+// NumKong adds the float32 products in float64, and each kernel family
+// agrees with a float64 sum to 1e-12
+// (TestSemanticNumKongDotsF32MatchesFloat64Oracle). So two hosts can choose
+// another token only at an exact tie, and two accepted model providers
+// already differ by much more (lateOnProbeAgreementLimit). The generation key
+// holds neither the kernel family nor the NumKong version.
+func (workspace *semanticCentroidWorkspace) selectCentroids(tokens, destination []semanticVector) error {
+	count := len(tokens)
+	if count <= len(destination) {
+		for centroid := range destination {
+			destination[centroid] = tokens[centroid%count]
+		}
+		return nil
+	}
+	backend, err := semanticNumKongBackend()
+	if err != nil {
+		return err
+	}
+	if cap(workspace.gram) < count*count {
+		workspace.gram = make([]float64, lateOnSequenceLength*lateOnSequenceLength)
+	}
+	gram := workspace.gram[:count*count]
+	semanticNumKongGramF32(backend, tokens, gram)
+	// The kernel writes the upper triangle and the diagonal only.
+	dot := func(a, b int) float64 { return gram[min(a, b)*count+max(a, b)] }
 	destination[0] = tokens[0]
-	nearest := workspace.nearest[:len(tokens)]
-	for token, vector := range tokens {
-		nearest[token] = semanticVectorDot(vector, destination[0])
+	nearest := workspace.nearest[:count]
+	for token := range nearest {
+		nearest[token] = dot(0, token)
 	}
-	centroidCount := 1
-	for centroidCount < min(count, len(tokens)) {
+	for centroid := 1; centroid < len(destination); centroid++ {
 		selected := 0
-		selectedSimilarity := float32(math.Inf(1))
-		for token, similarity := range nearest {
-			if similarity < selectedSimilarity {
+		for token := 1; token < count; token++ {
+			if nearest[token] < nearest[selected] {
 				selected = token
-				selectedSimilarity = similarity
 			}
 		}
-		destination[centroidCount] = tokens[selected]
-		selectedVector := destination[centroidCount]
-		centroidCount++
-		for token, vector := range tokens {
-			nearest[token] = max(nearest[token], semanticVectorDot(vector, selectedVector))
-		}
-	}
-	for centroidCount < count {
-		destination[centroidCount] = destination[centroidCount%len(tokens)]
-		centroidCount++
-	}
-}
-
-// refineCentroids runs semanticCoarseRefinementPasses passes on centroids. In
-// each pass, every token after the first joins the most similar of the other
-// centroids. Then each centroid with members becomes the normalized mean of
-// its members. A centroid with no members keeps its value. Centroid zero stays
-// on the first scoreable token. tokens holds at least one token, and centroids
-// holds at least two (the per-unit centroid counts).
-func (workspace *semanticCentroidWorkspace) refineCentroids(
-	tokens []semanticVector,
-	centroids []semanticVector,
-) error {
-	count := len(centroids)
-	for range semanticCoarseRefinementPasses {
-		sums := workspace.sums[:count]
-		members := workspace.members[:count]
-		for centroid := range count {
-			sums[centroid] = semanticVector{}
-			members[centroid] = 0
-		}
-		// Centroid zero owns only the first scoreable token. This keeps the
-		// common model prefix stable and is part of the representation format.
-		sums[0] = tokens[0]
-		members[0] = 1
-		for _, vector := range tokens[1:] {
-			best := 1
-			bestScore := semanticVectorDot(vector, centroids[best])
-			for centroid := best + 1; centroid < count; centroid++ {
-				score := semanticVectorDot(vector, centroids[centroid])
-				if score > bestScore {
-					best = centroid
-					bestScore = score
-				}
-			}
-			members[best]++
-			for dimension := range semanticEmbeddingDimensions {
-				sums[best][dimension] += vector[dimension]
-			}
-		}
-		for centroid := range centroids {
-			if members[centroid] == 0 {
-				continue
-			}
-			for dimension := range semanticEmbeddingDimensions {
-				sums[centroid][dimension] /= float32(members[centroid])
-			}
-			if err := normalizeSemanticVector(&sums[centroid]); err != nil {
-				return fmt.Errorf("semantic centroid %d: %w", centroid, err)
-			}
-			centroids[centroid] = sums[centroid]
+		destination[centroid] = tokens[selected]
+		for token := range nearest {
+			nearest[token] = max(nearest[token], dot(selected, token))
 		}
 	}
 	return nil
@@ -256,14 +182,6 @@ func normalizeSemanticVector(vector *semanticVector) error {
 		return fmt.Errorf("normalized vector %w", err)
 	}
 	return nil
-}
-
-func semanticVectorDot(left, right semanticVector) float32 {
-	var dot float32
-	for dimension := range semanticEmbeddingDimensions {
-		dot += left[dimension] * right[dimension]
-	}
-	return dot
 }
 
 // semanticQueryTokenVectors returns the normalized vector of each scoring

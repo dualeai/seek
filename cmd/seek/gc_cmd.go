@@ -53,14 +53,16 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 			unused = append(unused, path)
 			unusedBytes += corpusDirSize(path)
 		})
-		evict, _, err := planCorpusEviction(cacheRoot, entries, evictionPlan{
+		evict, _, budgetErr := planCorpusEviction(cacheRoot, entries, evictionPlan{
 			mode: gcEvictionMode(opts.all), unused: unused, unusedBytes: unusedBytes,
 		})
-		if err != nil {
-			return fmt.Errorf("compute the cache budget: %w", err)
-		}
+		// On a budget error the live GC still evicts the corpora of another
+		// layout, so the plan shows them before the error returns.
 		reportGCPlan(ctx, os.Stdout, cacheRoot, entries, evict, sortKey)
 		reportDirPlan(os.Stdout, "unused files", unused, "This version of Seek does not use them.")
+		if budgetErr != nil {
+			return fmt.Errorf("compute the cache budget: %w", budgetErr)
+		}
 		return nil
 	}
 

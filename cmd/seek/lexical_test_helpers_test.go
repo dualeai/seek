@@ -32,7 +32,7 @@ func testSemanticSearchExecution(tb testing.TB, factory semanticModelFactory) se
 // ensureFolderCorpusFresh brings the folder node at plan up to date with a
 // lexical execution, as a --lexical-only search does before its read.
 func ensureFolderCorpusFresh(ctx context.Context, plan node) (corpusIndexState, error) {
-	return ensureFolderCorpusFreshWithExecution(ctx, plan, testLexicalSearchExecution())
+	return ensureFolderCorpusFreshWithExecution(ctx, plan, testLexicalSearchExecution(), &semanticDemand{plan: plan})
 }
 
 // runIndexingWithCache builds the Git node of paths into store for state, with

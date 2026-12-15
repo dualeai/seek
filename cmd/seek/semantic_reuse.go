@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"log/slog"
 	"os"
 	"path"
@@ -45,10 +44,7 @@ var semanticRowKeyPrefix = sync.OnceValue(func() []byte {
 // always serves the same model input.
 func makeSemanticRowKey(input []int) semanticRowKey {
 	buffer := make([]byte, 0, sha256.Size+4*len(input))
-	buffer = append(buffer, semanticRowKeyPrefix()...)
-	for _, id := range input {
-		buffer = binary.LittleEndian.AppendUint32(buffer, uint32(id))
-	}
+	buffer = appendKeyTokenIDs(append(buffer, semanticRowKeyPrefix()...), input)
 	return semanticRowKey(sha256.Sum256(buffer))
 }
 
@@ -60,13 +56,12 @@ type semanticReuseRef struct {
 	record     []byte
 }
 
-// vectors returns the stored codes of the reference.
-func (ref semanticReuseRef) vectors() (*semanticFineF16Vectors, *semanticCoarseSNORM16Vectors) {
+// vectors returns the stored fine vectors of the reference.
+func (ref semanticReuseRef) vectors() *semanticFineF16Vectors {
 	if ref.record != nil {
-		return (*semanticFineF16Vectors)(unsafe.Pointer(&ref.record[32])),
-			(*semanticCoarseSNORM16Vectors)(unsafe.Pointer(&ref.record[32+semanticFineVectorBytesPerUnit]))
+		return (*semanticFineF16Vectors)(unsafe.Pointer(&ref.record[32]))
 	}
-	return &ref.generation.vectors[ref.row], &ref.generation.coarse[ref.row]
+	return &ref.generation.vectors[ref.row]
 }
 
 // semanticFileReuseKey identifies a file's model input without reading it:
@@ -86,16 +81,18 @@ type semanticFileReuse struct {
 }
 
 // semanticReuseIndex maps the rows that a build can copy: the rows of live
-// generations, and the unit store. shards maps the graph shards of the live
-// generations by ID. base is the model path base of the build's node
-// (modelPathBase). A zero index copies nothing.
+// generations, and the unit store. base is the model path base of the build's
+// node (modelPathBase). A zero index copies nothing.
 type semanticReuseIndex struct {
-	base        string
+	base string
+	// partial holds, in walk order, the names that a partial folder build
+	// reads (buildSemanticFolderGeneration); its manifest then records them
+	// (semanticManifest.Partial). nil: the build holds every file.
+	partial     []string
 	generations []*semanticGeneration
 	rows        map[semanticRowKey]semanticReuseRef
 	files       map[semanticFileReuseKey]semanticFileReuse
 	units       []*semanticUnitSegment
-	shards      semanticUSearchShardSources
 	// skipped holds the row ranges that add left out of rows and files: the
 	// plain tails of other corpora that no node file has. markReused indexes
 	// their keys in pendingRows once, for the first file that needs them.
@@ -228,9 +225,6 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 	started := time.Now()
 	cacheRoot, rootErr := seekUserCacheRoot()
 	dirs := semanticGenerationDirsIn(indexDir)
-	// The bind of the build removes the node's other generations, so their
-	// graph files can move to the new generation as links.
-	own := len(dirs)
 	// holder marks the generations of a corpus whose root holds the node's.
 	holder := make([]bool, len(dirs))
 	if len(dirs) == 0 && lineage != "" && rootErr == nil {
@@ -281,10 +275,9 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 		filesHint += shape.files
 	}
 	index := &semanticReuseIndex{
-		base:   base,
-		rows:   make(map[semanticRowKey]semanticReuseRef, rowsHint),
-		files:  make(map[semanticFileReuseKey]semanticFileReuse, filesHint),
-		shards: make(semanticUSearchShardSources),
+		base:  base,
+		rows:  make(map[semanticRowKey]semanticReuseRef, rowsHint),
+		files: make(map[semanticFileReuseKey]semanticFileReuse, filesHint),
 	}
 	if rootErr == nil {
 		index.units = openSemanticUnits(cacheRoot)
@@ -307,11 +300,10 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 		} else {
 			index.add(generation, nil)
 		}
-		index.shards.add(dirs[position], position < own)
 		rows += len(generation.rows)
 	}
 	slog.Debug("Loaded semantic reuse sources", "generations", len(index.generations), "rows", rows,
-		"unit_segments", len(index.units), "graph_shards", len(index.shards), "elapsed", time.Since(started))
+		"unit_segments", len(index.units), "elapsed", time.Since(started))
 	return index
 }
 
@@ -475,7 +467,7 @@ func (index *semanticReuseIndex) markReused(rows []semanticUnit) {
 		for _, segment := range index.units {
 			if record, ok := segment.find(key); ok {
 				ref := semanticReuseRef{record: record}
-				if fine, coarse := ref.vectors(); semanticVectorsValid(fine, coarse) {
+				if semanticVectorsValid(ref.vectors()) {
 					rows[position].reuse = &ref
 				}
 				break

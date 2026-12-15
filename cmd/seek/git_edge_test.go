@@ -783,7 +783,7 @@ func TestLockBuild_ContextCancellation(t *testing.T) {
 	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, dir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error { return nil }, cancel)
 
-	_, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(ctx)
+	_, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(ctx, nil)
 	lockWaitActed(t, acted)
 	if acquired {
 		t.Error("should not have acquired build lock while held")

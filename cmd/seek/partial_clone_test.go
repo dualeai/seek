@@ -166,7 +166,7 @@ func TestPartialCloneBlobArrivesLater(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := readHeadFile(plans[0].cacheDir)
-	generation, err := openSemanticGenerationForSearch(semanticGenerationDir(plans[0].indexDir, head), head)
+	generation, err := openSemanticGeneration(semanticGenerationDir(plans[0].indexDir, head), head)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestPartialCloneSemanticPublishStops(t *testing.T) {
 	rowsHaveArrivedBlob := func() bool {
 		t.Helper()
 		dir, head := generationDir()
-		generation, err := openSemanticGenerationForSearch(dir, head)
+		generation, err := openSemanticGeneration(dir, head)
 		if err != nil {
 			t.Fatal(err)
 		}

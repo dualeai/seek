@@ -41,6 +41,70 @@ func indexCopies(t *testing.T, cacheDir string) []string {
 	return names
 }
 
+// copyPrefixNames returns the names in cacheDir that start with the copy
+// prefix: the copies, walk locks, and walked markers.
+func copyPrefixNames(t *testing.T, cacheDir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), gitIndexCopyPrefix) {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
+}
+
+// TestGitIndexCopyWarmAfterAWalkThatSavesNothing checks the walked marker. Git
+// saves a copy only when the status changes it, so a walk can leave the seed as
+// it was. A capture that walks a seed marks it. The cold check reads a seed
+// with the marker as warm, so the next captures take no walk lock.
+func TestGitIndexCopyWarmAfterAWalkThatSavesNothing(t *testing.T) {
+	requireTools(t)
+	repo := resolvedPath(t, initGitRepo(t, "a.txt", "zqwalked\n"))
+	setTestUserCache(t)
+	paths, err := resolveGitPaths(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := makeCorpusLock(t, paths)
+	first, _, err := gitRepoStateOnCopy(t.Context(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, ok := lstatRegular(paths.IndexFile)
+	if !ok {
+		t.Fatal("no index")
+	}
+	marker := filepath.Join(cacheDir, indexCopyName(index)+gitIndexWalkedSuffix)
+	if _, ok := lstatRegular(marker); !ok {
+		t.Fatal("the capture that walked the seed left no walked marker")
+	}
+	second, _, err := gitRepoStateOnCopy(t.Context(), paths)
+	if err != nil || !slices.Equal(first.Files, second.Files) {
+		t.Fatalf("second capture: files=%q err=%v, want %q", second.Files, err, first.Files)
+	}
+
+	// A seed, as Git leaves it when it saves nothing: cold with no marker,
+	// warm with one.
+	if _, err := seedIndexCopy(t.Context(), cacheDir, paths.IndexFile, publishReplace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, cold, err := indexCopyCold(cacheDir, paths.IndexFile); err != nil || !cold {
+		t.Fatalf("seed with no marker: cold=%v err=%v, want cold", cold, err)
+	}
+	writeFixtureFile(t, marker, "")
+	if _, cold, err := indexCopyCold(cacheDir, paths.IndexFile); err != nil || cold {
+		t.Fatalf("seed with a walked marker: cold=%v err=%v, want warm", cold, err)
+	}
+}
+
 // TestGitIndexCopyFollowsIndexAndTree captures one repository in steps. A
 // capture and a full search after a touch of a tracked file leave .git/index
 // as it was. The capture runs git status on one private copy that holds the
@@ -71,7 +135,7 @@ func TestGitIndexCopyFollowsIndexAndTree(t *testing.T) {
 	// touchAndCapture gives a.txt an older time, so its stat data no longer
 	// matches .git/index. git status with optional locks on would write it.
 	// After the capture, one full search builds and publishes the node.
-	touchAndCapture := func(step string, age time.Duration, want ...string) {
+	touchAndCapture := func(step string, age time.Duration, afterCapture func(), want ...string) {
 		t.Helper()
 		old := time.Now().Add(-age)
 		if err := os.Chtimes(filepath.Join(repo, "a.txt"), old, old); err != nil {
@@ -86,6 +150,9 @@ func TestGitIndexCopyFollowsIndexAndTree(t *testing.T) {
 			t.Fatal(err)
 		}
 		capture(want...)
+		if afterCapture != nil {
+			afterCapture()
+		}
 		if out, err := seek(t, "--lexical-only", "zqindexcopy", repo); err != nil || !strings.Contains(out, "zqindexcopy") {
 			t.Fatalf("%s: search: %v\n%s", step, err, out)
 		}
@@ -98,7 +165,7 @@ func TestGitIndexCopyFollowsIndexAndTree(t *testing.T) {
 		}
 	}
 
-	touchAndCapture("touch", time.Hour)
+	touchAndCapture("touch", time.Hour, nil)
 	first := indexCopies(t, cacheDir)
 	if len(first) != 1 {
 		t.Fatalf("copies=%q, want one", first)
@@ -113,17 +180,31 @@ func TestGitIndexCopyFollowsIndexAndTree(t *testing.T) {
 	if len(second) != 1 || second[0] == first[0] {
 		t.Fatalf("copies=%q, want one new copy in place of %q", second, first)
 	}
+	// The new copy was cold, so its capture took the walk lock. The prune
+	// removed the walk lock of the old stamp.
+	if _, ok := lstatRegular(filepath.Join(cacheDir, first[0]+gitIndexWalkSuffix)); ok {
+		t.Fatalf("the walk lock of the old copy %s stays", first[0])
+	}
+	if _, ok := lstatRegular(filepath.Join(cacheDir, second[0]+gitIndexWalkSuffix)); !ok {
+		t.Fatalf("the walk lock of the new copy %s is missing", second[0])
+	}
+	names := copyPrefixNames(t, cacheDir)
 
 	writeFileAt(t, repo, "sub/new.txt", "n\n")
 	capture("ignored.txt", "sub/new.txt")
-	if got := indexCopies(t, cacheDir); !slices.Equal(got, second) {
-		t.Fatalf("copies=%q, want the warm copy %q", got, second)
+	if got := copyPrefixNames(t, cacheDir); !slices.Equal(got, names) {
+		t.Fatalf("copy files=%q, want the files of the warm copy %q", got, names)
 	}
 
 	if err := os.RemoveAll(cacheDir); err != nil {
 		t.Fatal(err)
 	}
-	touchAndCapture("fallback", 2*time.Hour, "ignored.txt", "sub/new.txt")
+	// With no corpus .lock the capture makes no corpus folder.
+	touchAndCapture("fallback", 2*time.Hour, func() {
+		if _, err := os.Lstat(cacheDir); err == nil {
+			t.Fatal("the fallback capture made the corpus folder")
+		}
+	}, "ignored.txt", "sub/new.txt")
 }
 
 // TestGitIndexCopyHeldDuringStatus holds the first git status of a capture,
@@ -220,6 +301,12 @@ func TestGitIndexCopyLinkedWorktree(t *testing.T) {
 		state, err := gitRepoState(t.Context(), paths)
 		if err != nil || slices.Contains(state.Files, "staged.txt") != tc.staged {
 			t.Fatalf("%s: files=%q err=%v, want staged.txt=%t", tc.dir, state.Files, err, tc.staged)
+		}
+		// The index of the worktree holds staged.txt as added. The index of
+		// the main work tree does not, so a copy of it would give an
+		// untracked record ("? staged.txt") in place of "1 A.".
+		if added := strings.Contains(state.RawOutput, "1 A. ") && strings.Contains(state.RawOutput, "staged.txt"); added != tc.staged {
+			t.Fatalf("%s: added record of staged.txt=%t, want %t:\n%q", tc.dir, added, tc.staged, state.RawOutput)
 		}
 		if copies := indexCopies(t, cacheDir); len(copies) != 1 {
 			t.Fatalf("%s: copies=%q, want the status on one private copy", tc.dir, copies)

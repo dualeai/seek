@@ -272,7 +272,7 @@ func (g *gitNode) build(
 	preState string,
 	execution searchExecution,
 ) (peer bool, err error) {
-	unlock, ctx, acquired, err := store.lockBuild(ctx)
+	unlock, ctx, acquired, err := store.lockBuild(ctx, nil)
 	if err != nil {
 		return false, err
 	}

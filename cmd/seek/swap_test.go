@@ -427,7 +427,7 @@ func TestSwapRepairWaitsForALiveSwap(t *testing.T) {
 		}
 		return os.Remove(filepath.Join(cacheDir, swappingMarkerFile))
 	}, release)
-	unlock, _, acquired, err := corpusStore{cacheDir: cacheDir, indexDir: indexDir}.lockBuild(t.Context())
+	unlock, _, acquired, err := corpusStore{cacheDir: cacheDir, indexDir: indexDir}.lockBuild(t.Context(), nil)
 	if err != nil || !acquired {
 		t.Fatalf("lockBuild: acquired=%v err=%v", acquired, err)
 	}

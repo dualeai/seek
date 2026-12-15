@@ -142,55 +142,6 @@ func TestJoinedGenerationDescriptorBindsBothIndexParts(t *testing.T) {
 	}
 }
 
-// TestJoinedGenerationInvalidatesDescriptorOnLazyGraphDamage damages a graph
-// shard of a bound generation. The open does not hash the shard, so the
-// descriptor stays. The first check of the shard finds the damage and removes
-// the descriptor.
-func TestJoinedGenerationInvalidatesDescriptorOnLazyGraphDamage(t *testing.T) {
-	root := t.TempDir()
-	cacheDir := filepath.Join(root, "cache")
-	indexDir := filepath.Join(root, "index")
-	store := corpusStore{cacheDir: cacheDir, indexDir: indexDir}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(indexDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(indexDir, familyManifestFile), []byte("family\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	const source = "lazy-graph-source"
-	semanticDir := semanticGenerationDir(indexDir, source)
-	units, embeddings := testSemanticRowsAndVectors(t)
-	if _, err := writeTestSemanticGeneration(
-		t.Context(), semanticDir, source, units, embeddings,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeJoinedGeneration(cacheDir, indexDir, "state", source); err != nil {
-		t.Fatal(err)
-	}
-	graphPath := filepath.Join(semanticDir, semanticUSearchShardName(0))
-	if err := os.WriteFile(graphPath, []byte("damaged"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	generation, err := store.openJoinedSemanticGeneration(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = generation.Close() })
-	if _, err := os.Stat(filepath.Join(cacheDir, joinedGenerationFile)); err != nil {
-		t.Fatal("lazy open removed the descriptor before graph use")
-	}
-	if err := generation.validateUSearchShard(0); err == nil {
-		t.Fatal("lazy graph validation accepted damage")
-	}
-	if _, err := os.Stat(filepath.Join(cacheDir, joinedGenerationFile)); !os.IsNotExist(err) {
-		t.Fatalf("graph damage kept its joined descriptor: %v", err)
-	}
-}
-
 // TestReadJoinedGenerationRejectsInvalidJSON reads a valid descriptor, then
 // descriptors that each differ from it by one defect. The format number comes
 // from joinedGenerationVersion, so each defect stays the only one after a
@@ -275,46 +226,6 @@ func TestJoinedGenerationBindsTheOverlay(t *testing.T) {
 	}
 	if !store.joinedGenerationsMatch(state, "", overlay) {
 		t.Fatal("an overlay-only binding does not match")
-	}
-}
-
-// TestOldOverlayWithAGraph reads an overlay generation that an older build
-// wrote with a USearch graph. The manifest check of the build and of the open
-// rejects it, so the build replaces it before a search reads it. Reuse still
-// reads its rows.
-func TestOldOverlayWithAGraph(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "generation")
-	units, embeddings := testSemanticRowsAndVectors(t)
-	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head-old", units, embeddings); err != nil {
-		t.Fatal(err)
-	}
-	overlay := semanticOverlaySource("state-old")
-	path := filepath.Join(dir, semanticManifestFile)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var manifest map[string]any
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	manifest["source"] = overlay
-	if data, err = json.Marshal(manifest); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readSemanticManifest(dir, overlay); err == nil {
-		t.Fatal("the manifest check accepted an overlay with a graph")
-	}
-	generation, err := openSemanticGenerationRows(dir, overlay)
-	if err != nil {
-		t.Fatalf("reuse cannot read the old overlay: %v", err)
-	}
-	defer func() { _ = generation.Close() }()
-	if len(generation.rows) != len(units) || len(generation.usearch) != 0 {
-		t.Fatalf("rows=%d usearch=%d, want %d rows and no shard", len(generation.rows), len(generation.usearch), len(units))
 	}
 }
 

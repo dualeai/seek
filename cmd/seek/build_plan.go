@@ -88,7 +88,8 @@ type folderBuildInputs struct {
 	hasShard     bool   // the family has a shard
 	intact       bool   // the family matches .family
 	vectors      bool   // the search builds the vector generation
-	// semanticPresent: the generation of stateHash exists; with vectors only.
+	// semanticPresent: a generation of every file of stateHash exists; with
+	// vectors only.
 	semanticPresent bool
 }
 

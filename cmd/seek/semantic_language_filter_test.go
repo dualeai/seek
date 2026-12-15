@@ -2,8 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
-	"log/slog"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -117,63 +115,5 @@ func TestLanguageFilterWithNoFileOfThatLanguage(t *testing.T) {
 	output, scorer, err := stubSearch(t, payloadAccept, "zqalpha zqbeta lang:rust", tree)
 	if !errors.Is(err, errNoMatch) || output != "" || scorer.scores.Load() != 0 {
 		t.Fatalf("err=%v score calls=%d output:\n%s", err, scorer.scores.Load(), output)
-	}
-}
-
-// TestLanguageFilterOnTheFilteredVectorRoutes searches a folder with many
-// Python rows and few Go rows. The Python rows are more than the direct exact
-// route takes (semanticFilteredExactRows), so lang:python takes the filtered
-// USearch route. lang:go takes the direct exact route. Neither route returns a
-// file of another language. The test model makes every row a candidate and
-// accepts it. The direct route is exact, so it returns every Go file. The
-// USearch route is approximate, so it must return at least one Python file
-// but need not return all. Each file has its own content, so no result
-// collapses into the "also:" line of another.
-func TestLanguageFilterOnTheFilteredVectorRoutes(t *testing.T) {
-	requireTools(t)
-	setTestUserCache(t)
-	folder := t.TempDir()
-	const pythonFiles = semanticFilteredExactRows + 44
-	const goFiles = 12
-	for index := range pythonFiles {
-		writeFileAt(t, folder, fmt.Sprintf("py/m%03d.py", index), fmt.Sprintf("# python module %d\n", index))
-	}
-	for index := range goFiles {
-		writeFileAt(t, folder, fmt.Sprintf("go/m%03d.go", index), fmt.Sprintf("package m\n// go module %d\n", index))
-	}
-	t.Chdir(t.TempDir())
-	for _, test := range []struct {
-		filter, dir, backend string
-		files                int
-		exact                bool
-	}{
-		{"lang:python", "py", "filtered-usearch", pythonFiles, false},
-		{"lang:go", "go", "filtered-exact", goFiles, true},
-	} {
-		t.Run(test.filter, func(t *testing.T) {
-			logs := captureTestLogs(t, slog.LevelDebug)
-			output, _, err := stubSearch(t, payloadAccept, "zqalpha zqbeta "+test.filter, folder)
-			if err != nil {
-				t.Fatalf("description: %v", err)
-			}
-			paths := headerPaths(output)
-			if len(paths) == 0 || len(paths) > test.files || test.exact && len(paths) != test.files {
-				t.Fatalf("%s found %d files, want %d (exact route: %t)", test.filter, len(paths), test.files, test.exact)
-			}
-			for _, path := range paths {
-				if filepath.Base(filepath.Dir(path)) != test.dir {
-					t.Fatalf("%s found %s", test.filter, path)
-				}
-			}
-			var backends []string
-			for _, record := range logs.Records() {
-				if record.Message == "Searched semantic index" {
-					backends = append(backends, fmt.Sprint(testLogAttrs(record)["backend"]))
-				}
-			}
-			if !slices.Contains(backends, test.backend) {
-				t.Fatalf("%s ran the backends %v, want %s", test.filter, backends, test.backend)
-			}
-		})
 	}
 }

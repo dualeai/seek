@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"testing"
 )
@@ -26,18 +28,16 @@ func TestLateOnSemanticCentroidsAreStableNormalizedAndAnchored(t *testing.T) {
 	if !reflect.DeepEqual(first, second) {
 		t.Fatal("same semantic tokens produced different centroids")
 	}
-	if first.coarse[0][0] != 1 || first.fine[0][0] != 1 {
+	if first.fine[0][0] != 1 {
 		t.Fatal("first scoreable token did not remain the fixed centroid")
 	}
-	for _, vectors := range [][]semanticVector{first.coarse[:], first.fine[:]} {
-		for index, vector := range vectors {
-			var norm float64
-			for _, value := range vector {
-				norm += float64(value) * float64(value)
-			}
-			if math.Abs(norm-1) > 1e-5 {
-				t.Fatalf("centroid %d norm=%f, want 1", index, norm)
-			}
+	for index, vector := range first.fine {
+		var norm float64
+		for _, value := range vector {
+			norm += float64(value) * float64(value)
+		}
+		if math.Abs(norm-1) > 1e-5 {
+			t.Fatalf("centroid %d norm=%f, want 1", index, norm)
 		}
 	}
 }
@@ -62,16 +62,61 @@ func TestLateOnSemanticCentroidsMatchHandCalculatedOrthonormalCase(t *testing.T)
 	}
 	assertSemanticVectorClose(t, got.fine[5], wantFine[0])
 	assertSemanticVectorClose(t, got.fine[19], wantFine[4])
+}
 
-	wantCoarse := [semanticCoarseCentroidsPerUnit]semanticVector{
-		wantFine[0],
-		{1: float32(1 / math.Sqrt2), 4: float32(1 / math.Sqrt2)},
-		wantFine[2],
-		wantFine[3],
+// TestSelectCentroidsMatchesFarthestFirstReference selects the centroids of
+// 100 rows of 128 random unit tokens with the NumKong Gram kernel. Each pick
+// must equal the pick of a float64 reference: the anchor first, then the
+// first token that is least similar to the selected ones.
+func TestSelectCentroidsMatchesFarthestFirstReference(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	var workspace semanticCentroidWorkspace
+	tokens := make([]semanticVector, lateOnSequenceLength)
+	for row := range 100 {
+		for token := range tokens {
+			tokens[token] = testSemanticRandomUnit(random)
+		}
+		var got semanticFineVectors
+		if err := workspace.selectCentroids(tokens, got[:]); err != nil {
+			t.Fatal(err)
+		}
+		for centroid, token := range farthestFirstReference(tokens, len(got)) {
+			if got[centroid] != tokens[token] {
+				t.Fatalf("row %d centroid %d is not token %d", row, centroid, token)
+			}
+		}
 	}
-	for centroid, want := range wantCoarse {
-		assertSemanticVectorClose(t, got.coarse[centroid], want)
+}
+
+// farthestFirstReference gives the tokens that farthest-first traversal
+// selects from token 0, with each dot product summed in float64. A tie takes
+// the first token.
+func farthestFirstReference(tokens []semanticVector, count int) []int {
+	dot := func(a, b int) float64 {
+		var sum float64
+		for dimension := range semanticEmbeddingDimensions {
+			sum += float64(tokens[a][dimension]) * float64(tokens[b][dimension])
+		}
+		return sum
 	}
+	picks := []int{0}
+	nearest := make([]float64, len(tokens))
+	for token := range tokens {
+		nearest[token] = dot(0, token)
+	}
+	for len(picks) < count {
+		selected := 0
+		for token := 1; token < len(tokens); token++ {
+			if nearest[token] < nearest[selected] {
+				selected = token
+			}
+		}
+		picks = append(picks, selected)
+		for token := range tokens {
+			nearest[token] = max(nearest[token], dot(selected, token))
+		}
+	}
+	return picks
 }
 
 func assertSemanticVectorClose(t *testing.T, got, want semanticVector) {
@@ -164,19 +209,23 @@ func TestNormalizeSemanticVectorPreservesOrdinaryFloat32Result(t *testing.T) {
 }
 
 func BenchmarkLateOnSemanticUnitEmbedding(b *testing.B) {
-	mask := make([]bool, lateOnSequenceLength)
-	embeddings := make([]float32, lateOnSequenceLength*semanticEmbeddingDimensions)
-	for token := range lateOnSequenceLength {
-		mask[token] = true
-		for dimension := range semanticEmbeddingDimensions {
-			embeddings[token*semanticEmbeddingDimensions+dimension] = float32((token+dimension)%17 + 1)
-		}
-	}
-	var workspace semanticCentroidWorkspace
-	b.ReportAllocs()
-	for b.Loop() {
-		if _, err := workspace.makeUnitEmbedding(embeddings, mask, 0); err != nil {
-			b.Fatal(err)
-		}
+	for _, tokens := range []int{32, lateOnSequenceLength} {
+		b.Run(fmt.Sprintf("tokens-%d", tokens), func(b *testing.B) {
+			mask := make([]bool, lateOnSequenceLength)
+			embeddings := make([]float32, lateOnSequenceLength*semanticEmbeddingDimensions)
+			for token := range tokens {
+				mask[token] = true
+				for dimension := range semanticEmbeddingDimensions {
+					embeddings[token*semanticEmbeddingDimensions+dimension] = float32((token+dimension)%17 + 1)
+				}
+			}
+			var workspace semanticCentroidWorkspace
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := workspace.makeUnitEmbedding(embeddings, mask, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

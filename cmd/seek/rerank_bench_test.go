@@ -251,7 +251,7 @@ func benchmarkLateOnScoring(b *testing.B, documentCount int) {
 // BenchmarkSemanticModelPass100k measures the production indexing scheduler
 // with a fixed set of prepared model rows. Setup, model creation, and one warm
 // provider call stay outside the timer. The timed pass includes input packing,
-// model inference, and the production coarse and fine vector calculation.
+// model inference, and the production fine vector calculation.
 func BenchmarkSemanticModelPass100k(b *testing.B) {
 	b.Setenv("SEEK_CACHE_DIR", b.TempDir())
 	scorer, err := newLateOnSemanticModel(b.Context())

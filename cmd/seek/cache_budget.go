@@ -37,10 +37,12 @@ const (
 	// need more: 7.5 on a folder of 10,000 small text files.
 	zoektIndexRatio = 2.76
 	// semanticBytesPerContentByte estimates the semantic generation from the
-	// content. A measurement on the same checkout with 128-token windows gave
-	// 4.0 GB for 278 MB. That is about 3.4 KB per row and one row per 233
-	// bytes of content.
-	semanticBytesPerContentByte = 14.4
+	// content. The format before this one gave 14.4 on the same checkout (4.0
+	// GB for 278 MB, 128-token windows). It also stored a graph and coarse
+	// vectors. In 437 generations of 26.05 million rows, they took 35 % of the
+	// semantic bytes (3,309.5 to about 2,150 bytes per row). So 14.4 × 2,150 /
+	// 3,309.5 gives 9.35.
+	semanticBytesPerContentByte = 9.35
 )
 
 // cacheBudgetError stops a search whose new generations do not fit the cache
@@ -185,6 +187,14 @@ func recordCorpusSize(dir string) int64 {
 	return total
 }
 
+// budgetQuery is the query of a search by meaning, as the cache estimate
+// needs it: a filtered search embeds only the files that it can select. A
+// text search passes nil: it builds no vectors.
+type budgetQuery struct {
+	query    queryPlan
+	operands displayOperands
+}
+
 // checkCacheBudget stops a search before any build when its new generations
 // and the corpora it reuses do not fit the budget. enforceCacheBudget can
 // evict every other corpus after the search, and a rebuilt corpus's old
@@ -193,10 +203,10 @@ func recordCorpusSize(dir string) int64 {
 // searchGraph starts the model only after this check returns nil, so the time
 // of the check adds to each search by meaning. Each branch that fits returns
 // at once; work that does not decide the result does not belong here.
-func checkCacheBudget(ctx context.Context, plans []node, vectors bool) error {
+func checkCacheBudget(ctx context.Context, plans []node, q *budgetQuery) error {
 	// The first pass counts every file by its stat size. Only when that does
 	// not fit does the search read file heads to count binary files as 0.
-	planned, rebuilds, err := plannedCacheBytes(ctx, plans, vectors, false)
+	planned, rebuilds, err := plannedCacheBytes(ctx, plans, q, false)
 	if err != nil || !rebuilds {
 		// With no rebuild the cache cannot grow; the periodic GC handles a
 		// budget that shrank.
@@ -215,7 +225,7 @@ func checkCacheBudget(ctx context.Context, plans []node, vectors bool) error {
 	if err != nil || planned <= budget {
 		return err
 	}
-	if planned, _, err = plannedCacheBytes(ctx, plans, vectors, true); err != nil || planned <= budget {
+	if planned, _, err = plannedCacheBytes(ctx, plans, q, true); err != nil || planned <= budget {
 		return err
 	}
 	var published int64
@@ -224,7 +234,7 @@ func checkCacheBudget(ctx context.Context, plans []node, vectors bool) error {
 	}
 	// A text search runs the same check with no vectors, and none when its
 	// index is current.
-	textFits := vectors && checkCacheBudget(ctx, plans, false) == nil
+	textFits := q != nil && checkCacheBudget(ctx, plans, nil) == nil
 	return &cacheBudgetError{planned: planned, growth: max(0, planned-published), budget: budget, freeBound: freeBound, textFits: textFits}
 }
 
@@ -305,13 +315,13 @@ func corpusSizes(entries []corpusDirEntry, record bool) map[corpusID]int64 {
 // Each estimate reads the node's capture with no freshness check. The graph
 // expansion gives every node of plans its capture (graphExpansion.plans), and
 // checkCacheBudget runs before any route, so no route marked a capture stale.
-func plannedCacheBytes(ctx context.Context, plans []node, vectors, probe bool) (int64, bool, error) {
+func plannedCacheBytes(ctx context.Context, plans []node, q *budgetQuery, probe bool) (int64, bool, error) {
 	var planned atomic.Int64
 	var rebuilds atomic.Bool
 	var group errgroup.Group
 	for _, plan := range plans {
 		group.Go(func() error {
-			bytes, rebuild, err := plan.behavior.estimate(ctx, plan, vectors, probe)
+			bytes, rebuild, err := plan.behavior.estimate(ctx, plan, q, probe)
 			if rebuild {
 				rebuilds.Store(true)
 			}
@@ -336,15 +346,27 @@ func plannedCacheBytes(ctx context.Context, plans []node, vectors, probe bool) (
 
 // estimate gives the folder's next generation from the walk capture: all
 // content when nothing is published, else the changed files.
-func (*folderNode) estimate(ctx context.Context, plan node, vectors, probe bool) (bytes int64, rebuild bool, err error) {
+func (*folderNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error) {
 	published := readStateFile(plan.cacheDir)
 	state, selected := plan.folder.value.stateHash, plan.folder.value.selected
+	vectors := q != nil
 	// decideFolderBuild uses the same rule. The estimate reads the semantic
 	// manifest only when the search wants vectors.
 	present := vectors && semanticManifestPresent(plan.indexDir, plan.folderSemanticSource(state))
 	vectorsMissing := vectorGenerationNeeded(vectors, present, false)
 	if published == state && !vectorsMissing {
 		return publishedCorpusBytes(plan.cacheDir), false, nil
+	}
+	if published == state {
+		// A partial generation of the state can hold every file that the
+		// query selects. Then the search embeds nothing.
+		if missing, ok := partialGenerationMisses(ctx, plan, q, state); ok {
+			if len(missing) == 0 {
+				return publishedCorpusBytes(plan.cacheDir), false, nil
+			}
+			content, err := folderContentBytes(ctx, missing, probe)
+			return publishedCorpusBytes(plan.cacheDir) + semanticBytes(content), true, err
+		}
 	}
 	if published == "" {
 		content, err := folderContentBytes(ctx, selected, probe)
@@ -368,10 +390,44 @@ func (*folderNode) estimate(ctx context.Context, plan node, vectors, probe bool)
 	return bytes, true, err
 }
 
+// partialGenerationMisses gives the walk candidates of a folder that the
+// query can select (supersetSelection) and that the partial generation of
+// state does not hold (coveredFiles). ok is false when no partial generation
+// of state reads, or the selection fails: the caller then counts every file.
+// The estimate holds no lock, so a concurrent bind can make the read fail.
+func partialGenerationMisses(ctx context.Context, plan node, q *budgetQuery, state string) (missing []folderCandidate, ok bool) {
+	demand := &semanticDemand{plan: plan, query: q.query, operands: q.operands}
+	present, covered := demand.stateCoverage(state)
+	if !present || covered == nil {
+		return nil, false
+	}
+	candidates := plan.folder.value.selected
+	selected, all := map[string]struct{}(nil), true
+	if demand.bounded() {
+		names := make([]string, len(candidates))
+		for at, candidate := range candidates {
+			names[at] = candidate.name
+		}
+		var err error
+		if selected, all, err = demand.supersetSelection(ctx, names); err != nil {
+			return nil, false
+		}
+	}
+	for _, candidate := range candidates {
+		_, chosen := selected[candidate.name]
+		_, held := covered[candidate.name]
+		if (all || chosen) && !held {
+			missing = append(missing, candidate)
+		}
+	}
+	return missing, true
+}
+
 // estimate gives the Git node's next generation from the captured status.
 // That is the commit's content when nothing is known, else the commit range
 // and the dirty files.
-func (g *gitNode) estimate(ctx context.Context, plan node, vectors, probe bool) (bytes int64, rebuild bool, err error) {
+func (g *gitNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error) {
+	vectors := q != nil
 	published := readStateFile(plan.cacheDir)
 	state := plan.gitState.value
 	current := gitCorpusStateHash(g.paths, state)
@@ -456,7 +512,7 @@ func (g *gitNode) estimate(ctx context.Context, plan node, vectors, probe bool) 
 func liveBaseSource(indexDir string) (string, bool) {
 	for _, dir := range semanticGenerationDirsIn(indexDir) {
 		manifest, err := readSemanticManifestUnchecked(dir)
-		if err != nil || !semanticSourceHasGraph(manifest.Source) || validateSemanticManifest(manifest, manifest.Source) != nil {
+		if err != nil || strings.HasPrefix(manifest.Source, semanticOverlayPrefix) || validateSemanticManifest(manifest, manifest.Source) != nil {
 			continue
 		}
 		return manifest.Source, true
@@ -464,11 +520,13 @@ func liveBaseSource(indexDir string) (string, bool) {
 	return "", false
 }
 
-// semanticManifestPresent reports a published generation for source in
-// indexDir: a vector build binds it with no model work.
+// semanticManifestPresent reports a published generation of every file of
+// source in indexDir: a vector build binds it with no model work. A partial
+// generation does not count. A later search can need the other files, so the
+// estimate counts the vectors of every file, an overcount at most.
 func semanticManifestPresent(indexDir, source string) bool {
-	_, err := readSemanticManifest(semanticGenerationDir(indexDir, source), source)
-	return err == nil
+	manifest, err := readSemanticManifest(semanticGenerationDir(indexDir, source), source)
+	return err == nil && !manifest.Partial
 }
 
 // publishedCorpusBytes is the ledger size of the corpus in dir, or 0 when dir

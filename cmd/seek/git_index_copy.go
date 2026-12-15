@@ -25,6 +25,10 @@ const gitIndexCopyPrefix = "git-index-"
 // The lock files of Git end in .lock, so the names never meet.
 const gitIndexWalkSuffix = ".walk"
 
+// gitIndexWalkedSuffix ends the name of the empty marker of a seed that a walk
+// holder ran git status on: <copy>.walked (indexCopyCold).
+const gitIndexWalkedSuffix = ".walked"
+
 // gitIndexCopyArgs make git status keep the untracked cache of Git in the
 // private copy, so a warm status opens only the folders that changed. With
 // --untracked-files=all, Git uses the cache only when
@@ -88,7 +92,10 @@ func gitRepoState(ctx context.Context, paths gitPaths) (repoState, error) {
 // flock and rename give no guarantee and folder times can skew. Git trusts an
 // index entry whose time is before the time of the index file. The untracked
 // cache trusts folder times. So a copy on a file system with finer times than
-// the work tree could make a same-second edit read as clean.
+// the work tree could make a same-second edit read as clean. The device check
+// reads only the work-tree root. So a mount inside the work tree whose folder
+// times do not change can hide a new untracked file from the untracked cache.
+// Git has the same gap when a user turns that cache on.
 func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string, error) {
 	if paths.IndexFile == "" || cacheOnNetworkFS() {
 		return repoState{}, "", errors.New("no index path, or the cache is on a network file system")
@@ -145,6 +152,12 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 	if err != nil {
 		return repoState{}, "", err
 	}
+	if walk != nil {
+		// Git saves the copy only when the status changes it. A seed that
+		// it left as it was stays warm through the marker, so the next
+		// captures take no walk lock.
+		_ = touchCacheMarker(filepath.Join(cacheDir, name+gitIndexWalkedSuffix))
+	}
 	// A removal that takes no lock, such as one by hand, can remove the
 	// folder or the copy while Git runs. Git then reads an empty index. A new
 	// copy replaces the file at the path (publishReplace: Git can have
@@ -196,19 +209,30 @@ func lockIndexWalk(ctx context.Context, cacheDir, indexFile string) (os.FileInfo
 	}
 }
 
-// indexCopyCold returns the stat of the index at indexFile and whether its
-// copy in cacheDir is cold: missing, or a seed. A seed has a modification
-// time before the one of the index (seedIndexCopy). Git writes a saved copy
-// as a new file with the time of that write, which is not before the time of
-// the index. An index that is not a regular file gets no copy. A symlink gives
-// the stamp of the link, and an open of a FIFO blocks.
+// indexCopyCold returns the stat of the index at indexFile and whether its copy
+// in cacheDir is cold. A cold copy is missing, or a seed that no walk ran on. A
+// seed has a modification time before the one of the index (seedIndexCopy). Git
+// writes a saved copy as a new file with the time of that write, which is not
+// before the time of the index. Git does not save a status that changes
+// nothing, so the walk holder marks such a seed (gitIndexWalkedSuffix). A later
+// time on the seed itself could make Git trust a same-second edit. An index
+// that is not a regular file gets no copy. A symlink gives the stamp of the
+// link, and an open of a FIFO blocks.
 func indexCopyCold(cacheDir, indexFile string) (os.FileInfo, bool, error) {
 	index, ok := lstatRegular(indexFile)
 	if !ok {
 		return nil, false, fmt.Errorf("%s is missing or not a regular file", indexFile)
 	}
-	saved, ok := lstatRegular(filepath.Join(cacheDir, indexCopyName(index)))
-	return index, !ok || saved.ModTime().Before(index.ModTime()), nil
+	copyPath := filepath.Join(cacheDir, indexCopyName(index))
+	saved, ok := lstatRegular(copyPath)
+	if !ok {
+		return index, true, nil
+	}
+	if !saved.ModTime().Before(index.ModTime()) {
+		return index, false, nil
+	}
+	_, walked := lstatRegular(copyPath + gitIndexWalkedSuffix)
+	return index, !walked, nil
 }
 
 // indexCopyName names the copy of an index by the stamp of its file
@@ -260,16 +284,16 @@ func seedIndexCopy(ctx context.Context, cacheDir, indexFile string, mode publish
 }
 
 // pruneIndexCopies removes every other file of the copy prefix in cacheDir.
-// These are the copies and walk locks of older stamps, and the temporary
-// files and lock files that a killed seed or Git left. It keeps the copy and
-// the walk lock of the current stamp of indexFile: another process can use
-// them now. It also keeps a young temporary file of that copy (sweepCacheDir).
-// The temp rule of the sweep also removes an aged temporary file of another
-// name: it is a leftover (cacheTempMaxAge). It takes the corpus lock exclusive
-// with no wait, so no Git reads a copy while it removes. A held lock skips the
-// prune, and the next new copy prunes. The node of the sweep names no lock
-// folder, so the walk locks of older stamps go too. A late capture that holds
-// one walks once more, and no more.
+// These are the copies, walk locks, and walked markers of older stamps. They
+// are also the temporary files and lock files that a killed seed or Git left.
+// It keeps the copy and the walk lock of the current stamp of indexFile:
+// another process can use them now. It also keeps a young temporary file of
+// that copy (sweepCacheDir). The temp rule of the sweep also removes an aged
+// temporary file of another name: it is a leftover (cacheTempMaxAge). It takes
+// the corpus lock exclusive with no wait, so no Git reads a copy while it
+// removes. A held lock skips the prune, and the next new copy prunes. The node
+// of the sweep names no lock folder, so the walk locks of older stamps go too.
+// A late capture that holds one walks once more, and no more.
 func pruneIndexCopies(ctx context.Context, cacheDir, indexFile string) {
 	prune, ok, err := corpusLock.try(cacheDir, lockExclusive)
 	if err != nil || !ok {
@@ -281,7 +305,7 @@ func pruneIndexCopies(ctx context.Context, cacheDir, indexFile string) {
 		keep = indexCopyName(info)
 	}
 	sweepCacheDir(ctx, cacheDir, &cacheNode{
-		names: map[string]*cacheNode{keep: nil, keep + gitIndexWalkSuffix: nil},
+		names: map[string]*cacheNode{keep: nil, keep + gitIndexWalkSuffix: nil, keep + gitIndexWalkedSuffix: nil},
 		allow: func(_, name string) bool { return !strings.HasPrefix(name, gitIndexCopyPrefix) },
 	}, time.Now(), func(path string) { _ = os.Remove(path) })
 }

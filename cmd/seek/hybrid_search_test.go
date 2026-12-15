@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -78,9 +77,6 @@ func (scorer *hybridTestScorer) EmbedSemanticUnits(
 		} else {
 			vector = payloadUnitVector(unit, scorer.mode)
 		}
-		for centroid := range semanticCoarseCentroidsPerUnit {
-			vectors[index].coarse[centroid] = vector
-		}
 		for centroid := range semanticFineCentroidsPerUnit {
 			vectors[index].fine[centroid] = vector
 		}
@@ -108,10 +104,8 @@ func payloadUnitVector(unit semanticUnit, mode payloadMode) semanticVector {
 
 // testAxisVector puts a vector near axis, with small offsets on four more axes
 // chosen from a hash of seed. The offsets keep the vectors of different seeds
-// distinct, also after USearch's int8 cast, which merges small offsets on few
-// axes. USearch's graph can leave keys with one shared vector unreachable
-// (https://github.com/unum-cloud/USearch/issues/815). Equal seeds give equal
-// vectors. The offsets keep the cosine with the axis above 0.99.
+// distinct. Equal seeds give equal vectors. The offsets keep the cosine with
+// the axis above 0.99.
 func testAxisVector(axis int, seed []byte) semanticVector {
 	first := sha256.Sum256(seed)
 	sum := first[:]
@@ -402,139 +396,6 @@ func TestRunDefaultFolderJoinedSearchAddsSemanticOnlyFile(t *testing.T) {
 	}
 }
 
-// TestRunDefaultFilteredNativeFailureRecoversExactly damages the USearch graph
-// of a folder, then runs a filtered search with a model that accepts every
-// row. The native search fails. The exact recovery over the rows that the
-// filters keep finds every kept file and no other. The printed set and the
-// scored set are the kept files.
-func TestRunDefaultFilteredNativeFailureRecoversExactly(t *testing.T) {
-	requireTools(t)
-	t.Chdir(t.TempDir())
-	folder := t.TempDir()
-	writeFileAt(t, folder, "allowed/strict.go", "package sample\n// seed alpha beta\n")
-	// kept lists the files that the filters of the query below keep. Each
-	// candidate has its own text, so no two of them collapse into one result.
-	kept := []string{"allowed/strict.go", "allowed/meaning.go"}
-	for index := range semanticFilteredExactRows + 8 {
-		path := fmt.Sprintf("allowed/candidate-%03d.go", index)
-		writeFileAt(t, folder, path, fmt.Sprintf("package sample\n// alpha lexical candidate %03d\n", index))
-		kept = append(kept, path)
-	}
-	writeFileAt(t, folder, "allowed/leak_test.go", "package sample\n// alpha beta TEST_LEAK\n")
-	writeFileAt(t, folder, "allowed/leak.py", "# alpha beta LANGUAGE_LEAK\n")
-	writeFileAt(t, folder, "blocked/leak.go", "package sample\n// alpha beta PATH_LEAK\n")
-	// Two files have no query word, so only vectors find them. Only the exact
-	// recovery over the allowed rows can add the allowed one. It must not add
-	// the blocked one.
-	writeFileAt(t, folder, "allowed/meaning.go", "package sample\n// dispatches a request\n")
-	writeFileAt(t, folder, "blocked/meaning.go", "package sample\n// PATH_LEAK dispatches a request\n")
-	plan := planFolderTestCorpus(t, folder)
-
-	// The seed query gives the model text, so it builds the generation. The
-	// mode sets the vectors that the build writes, so it is the mode of the
-	// search below.
-	if _, _, err := stubSearch(t, payloadAccept, "seed alpha beta", folder); err != nil {
-		t.Fatal(err)
-	}
-	state, _, err := folderCorpusFingerprint(t.Context(), plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	semanticDir := semanticGenerationDir(plan.indexDir, plan.folderSemanticSource(state))
-	generation, err := openSemanticGenerationForSearch(semanticDir, plan.folderSemanticSource(state))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The kept files hold more rows than the direct exact route takes, so the
-	// filtered search reads the USearch graph that the test damages below.
-	mask, err := buildSemanticFilterMask(t.Context(), generation, selectedFilesKeep(kept...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !mask.partial() || mask.allowed <= semanticFilteredExactRows {
-		t.Fatalf("fallback fixture mask=%+v", mask)
-	}
-	if err := generation.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	manifest, err := readSemanticManifest(semanticDir, plan.folderSemanticSource(state))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Damage the graph, then refresh its manifest digest. The shard check
-	// before the first native use (validateUSearchShard) then passes, so the
-	// query reaches the native search error and the exact-vector recovery.
-	shardPath := filepath.Join(semanticDir, manifest.USearchFiles[0].Name)
-	shard, err := os.OpenFile(shardPath, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := shard.WriteAt([]byte("damaged"), 0); err != nil {
-		_ = shard.Close()
-		t.Fatal(err)
-	}
-	if err := shard.Close(); err != nil {
-		t.Fatal(err)
-	}
-	manifest.USearchFiles[0].semanticArtifact, err = inspectSemanticArtifact(shardPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifestBytes = append(manifestBytes, '\n')
-	if err := os.WriteFile(
-		filepath.Join(semanticDir, semanticManifestFile), manifestBytes, 0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if !plan.joinedGenerationsMatch(state, plan.folderSemanticSource(state), "") {
-		t.Fatal("fault fixture did not keep the joined generation eligible")
-	}
-
-	logs := captureTestLogs(t, slog.LevelDebug)
-	output, scorer, err := stubSearch(t, payloadAccept, `alpha beta lang:go file:allowed/ -file:_test\.go$`, folder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	slices.Sort(kept)
-	want := make([]string, 0, len(kept))
-	for _, path := range kept {
-		want = append(want, filepath.Join(folder, path))
-	}
-	if got := headerPaths(output); !slices.Equal(got, want) {
-		t.Fatalf("headers=%v, want the %d kept files", got, len(want))
-	}
-	for _, leak := range []string{"leak_test.go", "leak.py", "blocked/leak.go", "blocked/meaning.go", "TEST_LEAK", "LANGUAGE_LEAK", "PATH_LEAK"} {
-		if strings.Contains(output, leak) {
-			t.Fatalf("filtered fallback contains %q:\n%s", leak, output)
-		}
-	}
-	if scorer.scores.Load() != 1 {
-		t.Fatalf("filtered lexical re-rank calls=%d, want 1", scorer.scores.Load())
-	}
-	scored := documentPaths(scorer.documents())
-	if !slices.Equal(scored, kept) {
-		t.Fatalf("scored documents=%v, want the %d kept files", scored, len(kept))
-	}
-	// The debug record proves that the damaged graph failed. So
-	// allowed/meaning.go, which has no query word, came from the exact
-	// recovery.
-	foundRecoveryLog := false
-	for _, record := range logs.Records() {
-		if record.Message == "Filtered USearch search failed; using exact vectors" {
-			foundRecoveryLog = true
-			break
-		}
-	}
-	if !foundRecoveryLog {
-		t.Fatal("filtered native failure did not recover with exact vectors")
-	}
-}
-
 // TestVectorOnlyFilePrintsOnlyWhenTheModelAcceptsIt searches a folder whose
 // one file holds no query word, so only its rows can find it. The mode of the
 // test model sets where the rows lie and what the model says. A row far from
@@ -742,22 +603,15 @@ func TestRunDefaultSemanticBuildFailureKeepsLexicalSearchAndCanRepair(t *testing
 }
 
 // requireSearchableGeneration opens the generation of source as a search
-// does, then runs the check that a native search runs before it reads each
-// USearch shard.
+// does.
 func requireSearchableGeneration(t *testing.T, plan node, source string) {
 	t.Helper()
 	generation, err := plan.openJoinedSemanticGeneration(source)
 	if err != nil {
 		t.Fatalf("open repaired semantic data: %v", err)
 	}
-	defer func() { _ = generation.Close() }()
-	if len(generation.usearch) == 0 {
-		t.Fatal("repaired semantic data has no USearch shard")
-	}
-	for index := range generation.usearch {
-		if err := generation.validateUSearchShard(index); err != nil {
-			t.Fatalf("repaired USearch shard %d: %v", index, err)
-		}
+	if err := generation.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -916,7 +770,7 @@ func TestDefaultFolderBuildPublishesAndUpdatesJoinedGeneration(t *testing.T) {
 	scorer := observeModel(&hybridTestScorer{})
 	execution := testSemanticSearchExecution(t, scorer.factory())
 
-	if state, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution); err != nil {
+	if state, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution, &semanticDemand{plan: plan}); err != nil {
 		t.Fatal(err)
 	} else if state != corpusSearchable {
 		t.Fatalf("folder state=%d, want searchable", state)
@@ -930,7 +784,7 @@ func TestDefaultFolderBuildPublishesAndUpdatesJoinedGeneration(t *testing.T) {
 	}
 
 	writeFileAt(t, folder, "app.go", "package sample\n// second semantic folder text with a new length\n")
-	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution); err != nil {
+	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution, &semanticDemand{plan: plan}); err != nil {
 		t.Fatal(err)
 	}
 	secondState, _, err := folderCorpusFingerprint(t.Context(), plan)

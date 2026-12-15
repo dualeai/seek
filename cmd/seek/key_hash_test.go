@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"hash"
 	"testing"
-	"unsafe"
 )
 
 // stateHashOf is the state hash of one text field, for the tests that check
@@ -14,9 +13,9 @@ import (
 // byte).
 func stateHashOf(s string) string { return newStateHash("test").add(s).hex(8) }
 
-// lengthFramedField is the field framing that the row key, the model
-// identity, and the USearch shard ID used before keyHash: the 8-byte
-// little-endian length of value, then value.
+// lengthFramedField is the field framing that the row key and the model
+// identity used before keyHash: the 8-byte little-endian length of value,
+// then value.
 func lengthFramedField(writer hash.Hash, value []byte) {
 	var size [8]byte
 	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
@@ -25,9 +24,8 @@ func lengthFramedField(writer hash.Hash, value []byte) {
 }
 
 // TestKeyHashKeepsRowKeyAndModelBytes checks that keyHash gives the bytes of
-// the framing that wrote the stored row keys, the model identity, and the
-// USearch shard IDs. A change of one of them would embed every stored row
-// again, or build every graph shard again.
+// the framing that wrote the stored row keys and the model identity. A change
+// of one of them would embed every stored row again.
 func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 	t.Run("row key prefix", func(t *testing.T) {
 		want := sha256.New()
@@ -59,39 +57,6 @@ func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 		// the input.
 		if semanticModelCompatibilityFor(nil, []byte("ab")) == semanticModelCompatibilityFor([]byte("ab"), nil) {
 			t.Fatal("two field lists with the same joined bytes give one model identity")
-		}
-	})
-
-	t.Run("USearch shard ID", func(t *testing.T) {
-		const rows = 3
-		batch := make([]semanticCoarseVectors, rows)
-		for row := range batch {
-			for centroid := range batch[row] {
-				for dimension := range batch[row][centroid] {
-					batch[row][centroid][dimension] = float32(row*1000 + centroid*10 + dimension)
-				}
-			}
-		}
-		coarse := semanticCoarseSet{batches: [][]semanticCoarseVectors{batch}, rows: rows}
-		plan := semanticUSearchShardPlan{start: 7, rows: rows}
-		for i := range plan.digest {
-			plan.digest[i] = byte(i * 3)
-		}
-		const compatibility = "usearch-test-compatibility"
-
-		want := sha256.New()
-		lengthFramedField(want, []byte("seek-usearch-shard-v1"))
-		lengthFramedField(want, []byte(compatibility))
-		lengthFramedField(want, plan.digest[:])
-		var count [8]byte
-		binary.LittleEndian.PutUint64(count[:], plan.rows)
-		_, _ = want.Write(count[:])
-		for row := range coarse.Len() {
-			vectors := coarse.At(row)
-			_, _ = want.Write(unsafe.Slice((*byte)(unsafe.Pointer(vectors)), unsafe.Sizeof(*vectors)))
-		}
-		if got := semanticUSearchShardID(compatibility, plan, coarse); got != hex.EncodeToString(want.Sum(nil)) {
-			t.Fatalf("shard ID = %s, want %x", got, want.Sum(nil))
 		}
 	})
 

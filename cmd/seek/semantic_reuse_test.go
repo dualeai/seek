@@ -180,7 +180,7 @@ func TestRowsIntegrityCheckedOnceAtBind(t *testing.T) {
 	open := func() int64 {
 		t.Helper()
 		before := semanticRowsHashed.Load()
-		generation, err := openSemanticGenerationForSearch(dir, "head")
+		generation, err := openSemanticGeneration(dir, "head")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -236,7 +236,7 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 	if !ok {
 		t.Fatal("the reuse index has no rows for the same tail and content")
 	}
-	fresh, err := openSemanticGenerationRows(build(t.TempDir(), path), "source")
+	fresh, err := openSemanticGeneration(build(t.TempDir(), path), "source")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 		if copied[index].reuse == nil {
 			t.Fatalf("row %d names no vectors to copy", index)
 		}
-		if fine, coarse := copied[index].reuse.vectors(); *fine != fresh.vectors[index] || *coarse != fresh.coarse[index] {
+		if *copied[index].reuse.vectors() != fresh.vectors[index] {
 			t.Fatalf("row %d copies other vectors than the fresh build stores for it", index)
 		}
 	}
@@ -367,7 +367,7 @@ func TestRowsCheckRefreshedAfterAFullCheck(t *testing.T) {
 	}
 	for index, wantHashed := range []bool{true, false} {
 		before := semanticRowsHashed.Load()
-		generation, err := openSemanticGenerationForSearch(dir, "head")
+		generation, err := openSemanticGeneration(dir, "head")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -766,8 +766,8 @@ def main() -> int:
             stop(
                 f"sample {sample} used a fallback path; see {run_dir / 'command.stderr'}", 1
             )
-        if 'msg="Searched semantic index" backend=usearch' not in sample_log:
-            stop(f"sample {sample} did not use USearch for semantic retrieval", 1)
+        if 'msg="Searched semantic index" backend=exact' not in sample_log:
+            stop(f"sample {sample} did not use the exact vector scan for semantic retrieval", 1)
         if len(list(corpora.rglob(".joined"))) != 1 or len(
             list(corpora.glob("**/semantic-*/manifest.json"))
         ) != 1:

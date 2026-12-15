@@ -191,32 +191,3 @@ func TestOverlayColdBuildReusesTheStagedBase(t *testing.T) {
 		t.Fatalf("clean embeds %d windows, the cold dirty search %d; want at most %d", clean, dirty, clean+2)
 	}
 }
-
-// TestOverlayHasNoUSearchGraph builds an overlay, which holds no USearch
-// shard. With a test model that accepts every row, its search still finds the
-// untracked file, which holds no query word.
-func TestOverlayHasNoUSearchGraph(t *testing.T) {
-	requireTools(t)
-	f := newGraphFixture(t)
-	repo := f.GitRepo("repo", "a.go", "package a\n// alpha beta committed\n")
-	writeFixtureFile(t, filepath.Join(repo, "u.go"), "package u\n// routes the request\n")
-	setTestUserCache(t)
-	t.Chdir(repo)
-	if output, _, err := stubSearch(t, payloadAccept, "alpha beta", "."); err != nil || !strings.Contains(output, "## u.go (Go) [uncommitted]") {
-		t.Fatalf("err=%v\n%s", err, output)
-	}
-	plans, err := planCorpora(t.Context(), []string{"."})
-	if err != nil {
-		t.Fatal(err)
-	}
-	descriptor, err := readJoinedGeneration(plans[0].cacheDir)
-	if err != nil || descriptor.OverlayKey == "" || descriptor.SemanticKey == "" {
-		t.Fatalf("descriptor=%+v err=%v", descriptor, err)
-	}
-	for key, want := range map[string]bool{descriptor.SemanticKey: true, descriptor.OverlayKey: false} {
-		shards, _ := filepath.Glob(filepath.Join(plans[0].indexDir, semanticGenerationPrefix+key, "*.usearch"))
-		if (len(shards) > 0) != want {
-			t.Fatalf("generation %s: USearch shards %v, want present=%t", key, shards, want)
-		}
-	}
-}

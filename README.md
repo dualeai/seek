@@ -217,6 +217,7 @@ count of such files, other than those under three bytes, that could also match.
 |-----------|--------------|
 | The index is current | All searches run at the same time |
 | Another search updates the index | Searches use the last complete index, can miss its newest changes, and find text matches only |
+| Another search builds the vectors of a folder whose text index is current | Searches of that folder wait for it, then use its vectors |
 | An update fails | Seek warns, uses the last complete index, and finds text matches only |
 | No index yet | The first search builds it; the others wait |
 

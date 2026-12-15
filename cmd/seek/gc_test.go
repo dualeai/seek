@@ -1624,9 +1624,6 @@ func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 	if _, err := ensureLateOnModel(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := extractSemanticUSearchRuntime(); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := extractSemanticNumKongRuntime(); err != nil {
 		t.Fatal(err)
 	}

@@ -609,11 +609,27 @@ func TestPlanEvictsSegmentsOfAnotherStoreFirst(t *testing.T) {
 	}
 }
 
+// TestGCCmd_DryRunShowsOtherLayoutsOnABudgetError gives a budget that does not
+// parse. The live GC still evicts the corpus of another layout, so the dry run
+// lists it as evicted, then returns the budget error.
+func TestGCCmd_DryRunShowsOtherLayoutsOnABudgetError(t *testing.T) {
+	root := cacheRootForTest(t)
+	other := otherLayoutCorpusHash(t, 1)
+	seedCorpus(t, root, other, time.Now().Add(-time.Hour))
+	t.Setenv(envCacheBudget, "5Q")
+	var err error
+	out := captureStdoutGC(t, func() { err = runGCCommand(context.Background(), []string{"--dry-run"}) })
+	if err == nil || !strings.Contains(err.Error(), "cache budget") {
+		t.Fatalf("dry run with a bad budget: err=%v, want the budget error", err)
+	}
+	requireRow(t, out, other, "evicted")
+}
+
 // TestGCCmd_DryRunCountsUnusedPathsAsRemoved gives a volume where the 5 %
-// free-space floor sets the budget, and a 1 MiB file that the live GC removes
-// before it plans: a path that the allow-list does not hold, or a file in the
-// trash. Its bytes are then free, and both corpora fit. The dry run plans the
-// same.
+// free-space floor sets the budget. It adds a 1 MiB file that the live GC
+// removes before it plans. The file is a path that the allow-list does not
+// hold, or a file in the trash. Its bytes are then free, and both corpora fit.
+// The dry run plans the same.
 func TestGCCmd_DryRunCountsUnusedPathsAsRemoved(t *testing.T) {
 	for name, parts := range map[string][]string{
 		"unused path": {rerankerDir, "junk.bin"},
@@ -629,8 +645,8 @@ func TestGCCmd_DryRunCountsUnusedPathsAsRemoved(t *testing.T) {
 			writeFixtureFile(t, junk, strings.Repeat("j", 1<<20))
 			// Capacity 100 MiB: the floor keeps 5 MiB free. With 4.5 MiB free
 			// and the junk, the budget is 2 MiB + 4.5 MiB - 5 MiB = 1.5 MiB,
-			// under the 2 MiB of the corpora; with the junk removed it is
-			// 2.5 MiB.
+			// under the 2 MiB of the corpora. With the junk removed it is 2.5
+			// MiB.
 			old := cacheVolume
 			cacheVolume = func(string) (int64, int64, error) {
 				free := int64(9) << 19

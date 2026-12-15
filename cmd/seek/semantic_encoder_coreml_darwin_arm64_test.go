@@ -391,6 +391,35 @@ func TestRejectionDuringTheCompileWaitTakesTheCPU(t *testing.T) {
 	}
 }
 
+// TestPinnedProviderCompilesUnderTheLockAfterARejection pins the accelerated
+// provider on a host whose verdict file reads "rejected". The pin ignores the
+// verdict, so the encoder compiles in its own folder under compileLock and
+// publishes it once. No session builds on key/compiled before the publish.
+func TestPinnedProviderCompilesUnderTheLockAfterARejection(t *testing.T) {
+	t.Setenv(envProvider, lateOnAcceleratedProviderName)
+	t.Setenv(envCacheDir, t.TempDir())
+	key, err := lateOnRunCoreMLCacheDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, filepath.Join(key, lateOnProviderVerdictFile), "rejected\n")
+	records := captureTestLogs(t, slog.LevelDebug)
+	model := newTestLateOnModel(t)
+	t.Cleanup(func() { _ = model.Close() })
+	if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, record := range records.Records() {
+		counts[record.Message]++
+	}
+	for _, message := range []string{"Compiling the Core ML model", "Published the Core ML model"} {
+		if counts[message] != 1 {
+			t.Errorf("%q was logged %d times, want once", message, counts[message])
+		}
+	}
+}
+
 // TestCompileEndKeepsAPeersPublish has two holders of compileLock, as on a
 // network file system whose locks do not exclude. The rename of the second
 // fails because compiled is not empty. Then end keeps the peer's compile,
@@ -523,7 +552,7 @@ func buildFolderWithFailingModel(t *testing.T, embedErr error) {
 	) ([]semanticUnitEmbedding, error) {
 		return nil, embedErr
 	}}))
-	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution); err != nil {
+	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution, &semanticDemand{plan: plan}); err != nil {
 		t.Fatalf("the build must keep lexical search, not fail: %v", err)
 	}
 }

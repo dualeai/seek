@@ -22,7 +22,7 @@ func semanticPathFilterForTest(t testing.TB, source string) semanticPathFilter {
 }
 
 // selectedFilesKeep gives the row predicate that scanNode gives
-// buildSemanticFilterMask when Zoekt selects exactly paths.
+// searchSemanticRows when Zoekt selects exactly paths.
 func selectedFilesKeep(paths ...string) func(path string) bool {
 	selected := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
@@ -59,95 +59,45 @@ func TestSemanticFilenameFilterMatchesZoektCaseRules(t *testing.T) {
 	}
 }
 
-func TestBuildSemanticFilterMask(t *testing.T) {
-	rows := []semanticUnit{
-		{row: 0, path: "keep/a.go"},
-		{row: 1, path: "keep/a.go"},
-		{row: 2, path: "drop/a.go"},
-		{row: 3, path: "keep/b.go"},
-		{row: 4, path: "keep/b.go"},
-	}
+// TestSemanticSelectedRows selects the rows of a 5-row generation by file.
+// A filter that drops a file gives the sorted rows of the kept files. A
+// filter that keeps every file gives all with no list. A filter that keeps no
+// file gives an empty list.
+func TestSemanticSelectedRows(t *testing.T) {
 	generation := &semanticGeneration{
-		manifest: semanticManifest{
-			Rows: 5,
-			USearchFiles: []semanticUSearchShard{
-				{Start: 0, Rows: 3},
-				{Start: 3, Rows: 2},
-			},
+		manifest: semanticManifest{Rows: 5},
+		rows: []semanticUnit{
+			{row: 0, path: "keep/a.go"},
+			{row: 1, path: "keep/a.go"},
+			{row: 2, path: "drop/a.go"},
+			{row: 3, path: "keep/b.go"},
+			{row: 4, path: "keep/b.go"},
 		},
-		rows: rows,
 	}
-	mask, err := buildSemanticFilterMask(t.Context(), generation, selectedFilesKeep("keep/a.go", "keep/b.go"))
-	if err != nil {
-		t.Fatal(err)
+	rows, all, err := semanticSelectedRows(t.Context(), generation, selectedFilesKeep("keep/a.go", "keep/b.go"))
+	if err != nil || all || !reflect.DeepEqual(rows, []uint64{0, 1, 3, 4}) {
+		t.Fatalf("rows=%v all=%t error=%v, want [0 1 3 4] and not all", rows, all, err)
 	}
-	if !mask.partial() || mask.allowed != 4 || mask.rows != 5 {
-		t.Fatalf("mask=%+v", mask)
+	rows, all, err = semanticSelectedRows(t.Context(), generation, selectedFilesKeep("keep/a.go", "drop/a.go", "keep/b.go"))
+	if err != nil || !all || rows != nil {
+		t.Fatalf("every file: rows=%v all=%t error=%v, want all and no list", rows, all, err)
 	}
-	if !reflect.DeepEqual(mask.shardAllowed, []uint64{2, 2}) {
-		t.Fatalf("shard counts=%v, want [2 2]", mask.shardAllowed)
-	}
-	if got, want := mask.selectedRows(), []uint64{0, 1, 3, 4}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("selected rows=%v, want %v", got, want)
-	}
-	if !reflect.DeepEqual(mask.exactRows, []uint64{0, 1, 3, 4}) {
-		t.Fatalf("retained exact rows=%v", mask.exactRows)
-	}
-	if len(mask.bits) != 1 {
-		t.Fatalf("bitmap bytes=%d, want 1", len(mask.bits))
-	}
-
-	all, err := buildSemanticFilterMask(
-		t.Context(), generation, selectedFilesKeep("keep/a.go", "drop/a.go", "keep/b.go"),
-	)
-	if err != nil || all.allowed != all.rows || len(all.bits) != 0 || len(all.shardAllowed) != 0 {
-		t.Fatalf("all mask=%+v error=%v", all, err)
-	}
-	none, err := buildSemanticFilterMask(t.Context(), generation, selectedFilesKeep())
-	if err != nil || none.allowed != 0 || len(none.bits) != 0 || len(none.shardAllowed) != 0 {
-		t.Fatalf("none mask=%+v error=%v", none, err)
+	rows, all, err = semanticSelectedRows(t.Context(), generation, selectedFilesKeep())
+	if err != nil || all || len(rows) != 0 {
+		t.Fatalf("no file: rows=%v all=%t error=%v, want no row", rows, all, err)
 	}
 }
 
-func TestBuildSemanticFilterMaskHonorsCancellation(t *testing.T) {
+func TestSemanticSelectedRowsHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	generation := &semanticGeneration{
 		manifest: semanticManifest{Rows: 1},
 		rows:     []semanticUnit{{row: 0, path: "main.go"}},
 	}
-	_, err := buildSemanticFilterMask(ctx, generation, selectedFilesKeep("main.go"))
+	_, _, err := semanticSelectedRows(ctx, generation, selectedFilesKeep("main.go"))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error=%v, want cancellation", err)
-	}
-}
-
-func TestSemanticFilterMaskCrossesByteAndShardBoundary(t *testing.T) {
-	rows := make([]semanticUnit, 9)
-	for row := range rows {
-		path := "drop.go"
-		if row == 8 {
-			path = "keep.go"
-		}
-		rows[row] = semanticUnit{row: uint64(row), path: path}
-	}
-	generation := &semanticGeneration{
-		manifest: semanticManifest{
-			Rows: 9,
-			USearchFiles: []semanticUSearchShard{
-				{Start: 0, Rows: 8},
-				{Start: 8, Rows: 1},
-			},
-		},
-		rows: rows,
-	}
-	mask, err := buildSemanticFilterMask(t.Context(), generation, selectedFilesKeep("keep.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !mask.partial() || !reflect.DeepEqual(mask.bits, []byte{0, 1}) ||
-		!reflect.DeepEqual(mask.shardAllowed, []uint64{0, 1}) {
-		t.Fatalf("boundary mask=%+v", mask)
 	}
 }
 

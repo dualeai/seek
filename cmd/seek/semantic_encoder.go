@@ -416,7 +416,7 @@ func newLateOnRowEncoder(ctx context.Context, modelPath string, interactive bool
 		// Core ML can still use the CPU, GPU, or Neural Engine. The adaptive
 		// call controller sets the call count from measured throughput and
 		// memory use. A zero reservation prevents provider waits from blocking
-		// ready tokenizer, ctags, or USearch CPU work.
+		// ready tokenizer or ctags CPU work.
 		accountedCallCPUs = 0
 	}
 	selected := lateOnCPUProviderName

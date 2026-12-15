@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 )
 
@@ -39,12 +38,6 @@ func semanticOverlaySource(state string) string {
 }
 
 const semanticOverlayPrefix = "overlay:"
-
-// semanticSourceHasGraph reports whether a generation of source holds USearch
-// shards: an overlay holds none.
-func semanticSourceHasGraph(source string) bool {
-	return !strings.HasPrefix(source, semanticOverlayPrefix)
-}
 
 // joinedKey is the generation key of source, or none for no generation.
 func joinedKey(source string) string {
@@ -121,36 +114,44 @@ func (store corpusStore) writeJoinedGenerations(
 	return writeCacheFile(store.cacheDir, joinedGenerationFile, string(content))
 }
 
-// joinedGenerationsMatch is the fast activation check for a joined index: the
-// base generation and the overlay that a dirty Git node binds. An empty source
-// or overlay means that the node binds none. It checks the descriptor, the
-// Zoekt family-manifest digest, and the manifest of each bound generation with
-// its USearch shard list. It does not open the row, vector, or USearch shard
-// files. The open for search (openSemanticGenerationForSearch) checks the row
-// and vector data, and checks each graph before its first native use.
-func (store corpusStore) joinedGenerationsMatch(
-	state string,
-	source string,
-	overlay string,
-) bool {
+// joinedGenerationsMatch is the fast activation check for a joined index
+// (joinedGenerations).
+func (store corpusStore) joinedGenerationsMatch(state, source, overlay string) bool {
+	_, ok := store.joinedGenerations(state, source, overlay)
+	return ok
+}
+
+// joinedGenerations checks the descriptor, the Zoekt family-manifest digest,
+// and the manifest of each bound generation. These are the base generation and
+// the overlay that a dirty Git node binds. An empty source or overlay binds
+// none. It does not open the row or vector files: the open
+// (openSemanticGeneration) checks them. It gives the checked manifest of the
+// bound base generation (zero with no source); a folder search reads its
+// Partial flag (semanticDemand).
+func (store corpusStore) joinedGenerations(state, source, overlay string) (semanticManifest, bool) {
 	descriptor, err := readJoinedGeneration(store.cacheDir)
 	if err != nil || descriptor.State != state ||
 		descriptor.SemanticKey != joinedKey(source) || descriptor.OverlayKey != joinedKey(overlay) {
-		return false
+		return semanticManifest{}, false
 	}
 	familySHA, err := joinedFamilyDigest(store.indexDir)
 	if err != nil || familySHA != descriptor.FamilySHA {
-		return false
+		return semanticManifest{}, false
 	}
+	var base semanticManifest
 	for _, bound := range []string{source, overlay} {
 		if bound == "" {
 			continue
 		}
-		if _, err := readSemanticManifest(semanticGenerationDir(store.indexDir, bound), bound); err != nil {
-			return false
+		manifest, err := readSemanticManifest(semanticGenerationDir(store.indexDir, bound), bound)
+		if err != nil {
+			return semanticManifest{}, false
+		}
+		if bound == source {
+			base = manifest
 		}
 	}
-	return true
+	return base, true
 }
 
 func joinedFamilyDigest(indexDir string) (string, error) {
@@ -189,7 +190,7 @@ func semanticGenerationPresent(indexDir, source string) bool {
 // build hashed each artifact while it wrote it. The checks recorded then let
 // the open trust the files that the build wrote.
 func validateSemanticGeneration(indexDir, source string) error {
-	generation, err := openSemanticGenerationForSearch(semanticGenerationDir(indexDir, source), source)
+	generation, err := openSemanticGeneration(semanticGenerationDir(indexDir, source), source)
 	if err != nil {
 		return err
 	}
@@ -198,21 +199,15 @@ func validateSemanticGeneration(indexDir, source string) error {
 
 // openJoinedSemanticGeneration opens the source generation. The caller holds
 // the node's read lock and has matched the joined descriptor; this function
-// does not read or select the descriptor itself. It defers each graph checksum
-// until a native plan first needs that shard. An open error or graph damage
-// clears the descriptor. On graph damage the node read also removes the
-// generations (removeDamagedVectors), because the next bind would serve the
-// same graph file.
+// does not read or select the descriptor itself. An open error clears the
+// descriptor.
 func (store corpusStore) openJoinedSemanticGeneration(
 	source string,
 ) (*semanticGeneration, error) {
-	generation, err := openSemanticGenerationForSearch(semanticGenerationDir(store.indexDir, source), source)
+	generation, err := openSemanticGeneration(semanticGenerationDir(store.indexDir, source), source)
 	if err != nil {
 		removeJoinedGeneration(store.cacheDir)
 		return nil, err
-	}
-	generation.onUSearchDamage = func() {
-		removeJoinedGeneration(store.cacheDir)
 	}
 	return generation, nil
 }
@@ -240,11 +235,6 @@ func (store corpusStore) bindSemanticGenerations(
 	// again.
 	archiveSupersededUnits(store.indexDir, live...)
 	removeSemanticGenerationsExcept(store.indexDir, live...)
-	// The removal changed the ctime of each graph file that the new
-	// generation links: record the checks again, so searches trust them.
-	for _, dir := range live {
-		refreshSemanticUSearchChecks(dir)
-	}
 	return nil
 }
 

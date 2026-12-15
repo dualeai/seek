@@ -12,7 +12,7 @@ type nodeKind interface {
 	prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error)
 	// estimate gives the cache bytes of the node's next generation and
 	// whether the search rebuilds it (cache_budget.go).
-	estimate(ctx context.Context, plan node, vectors, probe bool) (bytes int64, rebuild bool, err error)
+	estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error)
 }
 
 // gitNode is the kind of a Git work tree.
@@ -56,7 +56,8 @@ func (g *gitNode) prepare(ctx context.Context, plan node, execution searchExecut
 // prepare builds the folder's index. A folder whose update fails while shards
 // exist serves them with a warning.
 func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error) {
-	indexState, err := ensureFolderCorpusFreshWithExecution(ctx, plan, execution)
+	demand := &semanticDemand{plan: plan, query: execution.query, operands: execution.operands}
+	indexState, err := ensureFolderCorpusFreshWithExecution(ctx, plan, execution, demand)
 	if err != nil {
 		if !plan.servesStale(err) {
 			return openedNode{}, err
@@ -75,6 +76,7 @@ func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecu
 	return openedNode{
 		plan:       plan,
 		indexState: indexState,
+		warm:       demand.warm,
 		// The walk state and the model path base give the semantic source
 		// (folderSemanticSource). The read checks the state under the lock
 		// (readStateFile in readNodeEvidence).

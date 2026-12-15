@@ -2586,12 +2586,11 @@ func mustRunBenchmarkSearch(b *testing.B, query string, operands []string) {
 	}
 }
 
-// benchmarkNodeModel is the test model with one vector per file, so USearch's
-// graph has distinct points: equal vectors give a degenerate graph that finds
-// nothing. It runs no inference, so a benchmark with it times Seek's stages;
-// BenchmarkCLIProcess times a warm description search with the bundled model.
-// The files whose path starts with pkg/f00s lie near the query, and the
-// others lie far from it. The model accepts every document that it scores.
+// benchmarkNodeModel is the test model with one vector per file. It runs no
+// inference, so a benchmark with it times Seek's stages; BenchmarkCLIProcess
+// times a warm description search with the bundled model. The files whose
+// path starts with pkg/f00s lie near the query, and the others lie far from
+// it. The model accepts every document that it scores.
 func benchmarkNodeModel(context.Context) (semanticModel, error) {
 	return &hybridTestScorer{mode: payloadAccept, vectorForUnit: func(unit semanticUnit) semanticVector {
 		var vector semanticVector

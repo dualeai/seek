@@ -9,13 +9,13 @@ import (
 )
 
 // Every lock of seek is one row in this file, declared with declareLock. A row
-// names the lock file (or the in-process gate), its folder, its rank in the
-// lock order, and the debug line of a wait in each mode. For a lock file that
-// GC can move, it also names the error of a lost file. lock.go opens, takes,
-// waits for, and releases a lock from its row, so a call names only the row,
-// the folder, and the mode. The comment of each row gives its job, its holders,
-// the check after a wait, and the writer that keeps two holders safe. A row
-// that only one build target reads lives in the file of that target. Lint
+// names the lock file (or the in-process gate), its folder, and its rank in the
+// lock order. It also names the debug line of a wait in each mode. For a lock
+// file that GC can move, it also names the error of a lost file. lock.go opens,
+// takes, waits for, and releases a lock from its row, so a call names only the
+// row, the folder, and the mode. The comment of each row gives its job, its
+// holders, the check after a wait, and the writer that keeps two holders safe.
+// A row that only one build target reads lives in the file of that target. Lint
 // reports a row variable that no code of a target reads.
 
 // lockRank is the place of a lock in the lock order. A goroutine waits for a
@@ -31,8 +31,17 @@ import (
 // eviction can hold the corpus lock and then try the build lock.
 //
 // flock keeps no queue: a publish waits while reads overlap. During that wait
-// the publisher's own search waits too, and the peers act as they do for any
-// held build lock (lockBuild). The end line of each wait records its time.
+// the publisher's own search waits too. A peer serves the current shards while
+// another process holds the build lock (lockBuild). The exception is a folder
+// search whose text index holds the walk state and whose vectors miss. Two
+// processes never build one index at the same time. So that search waits for
+// the peer's build and checks its result under a shared build hold. A folder
+// preparation can take the read lock to check its vectors
+// (semanticDemand.ready). It takes it with no lock held, under that shared
+// hold, or under the build lock. On a hit it hands the read lock to the node
+// read (warmNodeRead) with no wait between. So a peer's publish waits for the
+// check and the read. On a miss it releases the read lock before any build
+// wait. The end line of each wait records its time.
 type lockRank uint8
 
 const (
@@ -44,7 +53,8 @@ const (
 	// lease on the index file (rankLease), and for its Git process. So its
 	// waiters delay no publish and no GC.
 	rankWalk
-	// rankBuild: the build lock, for the whole build (lockBuild).
+	// rankBuild: the build lock, for the whole build (lockBuild), or shared
+	// while a folder search waits for a peer's build to check its result.
 	rankBuild
 	// rankSlot: the build slot of this process, after the build lock. A node
 	// that waits for a peer's build holds no slot, so the other nodes of the
@@ -242,9 +252,11 @@ var (
 	// others serve its current shards or wait (lockBuild). Each build writes a
 	// folder of its own (newBuildDir) and publishes it under corpusLock, so
 	// two holders build twice and no more. After a wait, the build reads the
-	// state again (.state): a peer that published leaves no work.
+	// state again (.state): a peer that published leaves no work. A shared
+	// hold waits for a peer's build only to check its result.
 	buildLock = declareLock(&fileLock{
 		name: buildLockFile, folder: inCorpus, rank: rankBuild,
+		waitSH: "Waiting for another build of the node, to check its result",
 		waitEX: "Waiting for another build of the node", poll: buildLockPollMax,
 	})
 
@@ -256,13 +268,13 @@ var (
 		sem: semaphore.NewWeighted(buildWindowBytes), size: buildWindowBytes,
 	})
 
-	// corpusLock keeps the output correct and fails closed. Shared: a node
-	// read (openNodeRead), and a git status on the private index copy of a
-	// Git node (gitRepoStateOnCopy), which gives its hold to Git (passTo).
-	// Exclusive: a publish, the swap repair (recoverIncompleteSwap), the
-	// vector and family repairs, an eviction, and the prune of old index
-	// copies (pruneIndexCopies). GC moves a corpus folder to its trash under
-	// it, so each acquire checks the path: a lost file is an evicted corpus.
+	// corpusLock keeps the output correct and fails closed. Shared: a node read
+	// (openNodeRead), and a git status on the private index copy of a Git node
+	// (gitRepoStateOnCopy). The status gives its hold to Git (passTo).
+	// Exclusive: a publish, the swap repair (recoverIncompleteSwap), the vector
+	// and family repairs, an eviction, and the prune of old index copies
+	// (pruneIndexCopies). GC moves a corpus folder to its trash under it, so
+	// each acquire checks the path: a lost file is an evicted corpus.
 	corpusLock = declareLock(&fileLock{
 		name: lockFile, folder: inCorpus, rank: rankCorpus,
 		waitSH: "Waiting for a publish of the node", waitEX: "Waiting for the readers of the node",

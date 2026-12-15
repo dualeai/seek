@@ -387,7 +387,7 @@ func TestCacheBudgetBinaryCountsZeroEverywhere(t *testing.T) {
 // TestCacheBudgetCountsColdVectorBytes checks the cold estimate of one node,
 // with and without vectors, against hand-worked byte counts. budgetFolder
 // holds 109,749 bytes, and the dirty strict.go holds 35. The estimate counts
-// 2.76 index bytes and 14.4 vector bytes per content byte, rounded down. A
+// 2.76 index bytes and 9.35 vector bytes per content byte, rounded down. A
 // dirty Git node adds the vectors of the commit and of the overlay; a node
 // with no commit adds the overlay only.
 func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
@@ -396,14 +396,14 @@ func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
 		kind             string
 		lexical, vectors int64
 	}{
-		// 109,749 × 2.76 index bytes; 109,749 × (2.76 + 14.4) with vectors.
-		{kind: "folder", lexical: 302_907, vectors: 1_883_292},
-		// (109,749 + 35) × 2.76 index bytes; with vectors, add 109,749 × 14.4
-		// for the commit and 35 × 14.4 for the overlay.
-		{kind: "dirty", lexical: 303_003, vectors: 303_003 + 1_580_385 + 504},
-		// 109,749 × 2.76 index bytes; with vectors, add 109,749 × 14.4 for the
+		// 109,749 × 2.76 index bytes; 109,749 × (2.76 + 9.35) with vectors.
+		{kind: "folder", lexical: 302_907, vectors: 1_329_060},
+		// (109,749 + 35) × 2.76 index bytes; with vectors, add 109,749 × 9.35
+		// for the commit and 35 × 9.35 for the overlay.
+		{kind: "dirty", lexical: 303_003, vectors: 303_003 + 1_026_153 + 327},
+		// 109,749 × 2.76 index bytes; with vectors, add 109,749 × 9.35 for the
 		// overlay.
-		{kind: "no-head", lexical: 302_907, vectors: 302_907 + 1_580_385},
+		{kind: "no-head", lexical: 302_907, vectors: 302_907 + 1_026_153},
 	} {
 		t.Run(row.kind, func(t *testing.T) {
 			setTestUserCache(t)
@@ -414,11 +414,11 @@ func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			lexical, _, err := plans[0].behavior.estimate(t.Context(), plans[0], false, false)
+			lexical, _, err := plans[0].behavior.estimate(t.Context(), plans[0], nil, false)
 			if err != nil || lexical != row.lexical {
 				t.Fatalf("lexical estimate %d (err=%v), want %d", lexical, err, row.lexical)
 			}
-			vectors, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+			vectors, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
 			if err != nil || !rebuild || vectors != row.vectors {
 				t.Fatalf("estimate with vectors %d (rebuild=%t err=%v), want %d", vectors, rebuild, err, row.vectors)
 			}
@@ -453,7 +453,7 @@ func TestCacheBudgetStopNamesTextSearchWhenItFits(t *testing.T) {
 	setTestUserCache(t)
 	folder := t.TempDir()
 	// 8,390 bytes of content: its text index is about 23 KB, and with vectors
-	// about 144 KB (zoektIndexRatio, semanticBytesPerContentByte).
+	// about 102 KB (zoektIndexRatio, semanticBytesPerContentByte).
 	for index := range 40 {
 		writeFileAt(t, folder, fmt.Sprintf("f%02d.go", index),
 			fmt.Sprintf("package p\n// Foo%d alpha beta\n%s", index, strings.Repeat("// filler text line\n", 9)))
@@ -1151,9 +1151,9 @@ func TestCacheBudgetEstimatesAnOrphanBranch(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	for _, vectors := range []bool{false, true} {
-		if _, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], vectors, false); err != nil || !rebuild {
-			t.Fatalf("vectors=%t: rebuild=%t err=%v, want a rebuild with no error", vectors, rebuild, err)
+	for _, q := range []*budgetQuery{nil, {}} {
+		if _, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], q, false); err != nil || !rebuild {
+			t.Fatalf("vectors=%t: rebuild=%t err=%v, want a rebuild with no error", q != nil, rebuild, err)
 		}
 	}
 }
@@ -1176,15 +1176,15 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// The commit holds the 109,749 bytes of budgetFolder: strict.go (29),
 	// f00.go to f09.go (2,443 each), f10.go to f39.go (2,843 each). The dirty
-	// strict.go holds 35 bytes. At 14.4 vector bytes per content byte, their
-	// vectors are 1,580,385 and 504 bytes.
-	const want = 1_580_385 + 504
+	// strict.go holds 35 bytes. At 9.35 vector bytes per content byte, their
+	// vectors are 1,026,153 and 327 bytes.
+	const want = 1_026_153 + 327
 	// The estimate adds to the ledger size; a private index copy that the
 	// capture made after the last publish is not in it yet.
 	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
@@ -1221,13 +1221,13 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+			bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
 			if err != nil || !rebuild {
 				t.Fatalf("rebuild=%t err=%v", rebuild, err)
 			}
-			// added.go holds 153,025 bytes. At 14.4 vector bytes per content
-			// byte, its vectors are 2,203,560 bytes.
-			const want = 2_203_560
+			// added.go holds 153,025 bytes. At 9.35 vector bytes per content
+			// byte, its vectors are 1,430,783 bytes.
+			const want = 1_430_783
 			// The estimate adds to the ledger size; a private index copy that the
 			// capture made after the last publish is not in it yet.
 			got := bytes - publishedCorpusBytes(plans[0].cacheDir)
@@ -1241,6 +1241,72 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 				t.Fatalf("added bytes %d, want at least %d (the vectors of the new file)", got, want)
 			}
 		})
+	}
+}
+
+// TestCacheBudgetCountsEveryFileOfAPartialFolder builds the vectors of the
+// files that one filtered search selects. The next estimate of a search with
+// no filter counts the vectors of every other file: a partial generation does
+// not count as present (semanticManifestPresent), and the build embeds the
+// files that it lacks.
+func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
+	requireTools(t)
+	setTestUserCache(t)
+	root := t.TempDir()
+	budgetFolder(t, root)
+	if _, _, err := stubSearch(t, payloadFar, "zqalpha file:f0", root); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatal(err)
+	}
+	plans, err := planCorpora(t.Context(), []string{root})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+	if err != nil || !rebuild {
+		t.Fatalf("rebuild=%t err=%v", rebuild, err)
+	}
+	var others int64
+	for _, candidate := range plans[0].folder.value.selected {
+		if !strings.HasPrefix(candidate.name, "f0") {
+			others += candidate.size
+		}
+	}
+	if got, want := bytes-publishedCorpusBytes(plans[0].cacheDir), semanticBytes(others); got != want {
+		t.Fatalf("added bytes %d, want %d (the vectors of every other file)", got, want)
+	}
+}
+
+// TestCacheBudgetCountsNoFileThatAPartialFolderHolds runs one filtered search,
+// then the same search again. Its partial generation holds every file that the
+// query selects, so the estimate adds nothing, and a budget below the vectors
+// of every file lets the search print its results.
+func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
+	requireTools(t)
+	setTestUserCache(t)
+	root := t.TempDir()
+	budgetFolder(t, root)
+	const search = "zqalpha file:f0"
+	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatal(err)
+	}
+	plans, err := planCorpora(t.Context(), []string{root})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	qp, err := planQuery(search, semanticSearch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, false)
+	published := publishedCorpusBytes(plans[0].cacheDir)
+	if err != nil || rebuild || bytes != published {
+		t.Fatalf("estimate: bytes=%d rebuild=%t err=%v, want the published %d and no rebuild", bytes, rebuild, err, published)
+	}
+	// budgetFolder holds 109,749 bytes of content: a budget below their
+	// vectors stopped this search before.
+	t.Setenv(envCacheBudget, strconv.FormatInt(published+semanticBytes(109_749)/2, 10))
+	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatalf("second search under the budget: %v", err)
 	}
 }
 
@@ -1262,13 +1328,13 @@ func TestCacheBudgetCountsTheChangedFilesOfABoundFolder(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// The edit holds 36 bytes: 99 text index bytes at 2.76 per content byte,
-	// and 518 vector bytes at 14.4 per content byte.
-	const want = 99 + 518
+	// and 336 vector bytes at 9.35 per content byte.
+	const want = 99 + 336
 	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the text and vectors of the edited file)", got, want)
 	}
@@ -1296,13 +1362,13 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// added.go holds 14,425 bytes: 39,813 text index bytes at 2.76 per
-	// content byte, and 207,720 vector bytes at 14.4 per content byte.
-	const want = 39_813 + 207_720
+	// content byte, and 134,873 vector bytes at 9.35 per content byte.
+	const want = 39_813 + 134_873
 	// The estimate adds to the ledger size; a private index copy that the
 	// capture made after the last publish is not in it yet.
 	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
@@ -1315,7 +1381,7 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 exec "$SEEK_TEST_REAL_GIT" "$@"
 `)
 	t.Setenv("SEEK_TEST_GIT_CALLS", calls)
-	if _, _, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false); err != nil {
+	if _, _, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false); err != nil {
 		t.Fatal(err)
 	}
 	logged, _ := os.ReadFile(calls)

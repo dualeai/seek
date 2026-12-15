@@ -242,7 +242,7 @@ func runGC(ctx context.Context, opts gcOptions) {
 			size = corpusDirSize(path)
 		}
 		// One rename takes the path away whole. A killed GC then leaves the
-		// path or nothing, never a part of a folder: a part of a compile would
+		// path or nothing, never a part of a folder. A part of a compile would
 		// fail every Core ML session. A path on another volume goes in place.
 		target, err := moveToTrash(trashPath, "unused", path)
 		if err != nil {

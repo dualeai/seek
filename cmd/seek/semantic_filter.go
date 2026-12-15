@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	mathbits "math/bits"
 	"strings"
 	"unicode/utf8"
 
@@ -75,197 +74,78 @@ func (filter semanticPathFilter) matches(path string) bool {
 	}
 }
 
-// semanticFilterMask has one bit for each global semantic row. allowed counts
-// the selected rows. A mask that selects no row (allowed is 0) or every row
-// (allowed equals rows) has no bits and no shardAllowed. A partial mask has
-// (rows+7)/8 bitmap bytes and one count for each USearch shard, in manifest
-// order. exactRows holds the complete sorted selection only when its length
-// equals allowed.
-type semanticFilterMask struct {
-	bits         []byte
-	rows         uint64
-	allowed      uint64
-	shardAllowed []uint64
-	exactRows    []uint64
-}
-
-// semanticFilteredExactRows is the largest complete semantic-row selection
-// that Seek scores directly without planning individual shard routes.
-// TODO(https://github.com/unum-cloud/USearch/issues/817): let USearch score
-// these rows once its C API has an exact filtered search.
-const semanticFilteredExactRows = 256
-
-// buildSemanticFilterMask evaluates keep once for each adjacent group of rows
-// of one file. It writes bitmap ranges and shard counts during that same pass,
-// for the bitmap filter of USearch's filtered search. The open of a
-// generation checks that each row holds its index and a path
-// (readSemanticRowsFrom). It also checks that the shards cover the rows in
-// order (validateSemanticUSearchShardMetadata). So the mask does not check
-// them again.
-func buildSemanticFilterMask(
-	ctx context.Context,
-	generation *semanticGeneration,
-	keep func(path string) bool,
-) (semanticFilterMask, error) {
-	rowCount := uint64(len(generation.rows))
-	shards := generation.manifest.USearchFiles
-	var bits []byte
-	var shardAllowed []uint64
-	var exactRows []uint64
-	exactRowsComplete := true
-	var allowed uint64
-	shardAt := 0
-	seenMatch := false
-	seenMiss := false
+// semanticSelectedRows gives the sorted rows of generation whose file keep
+// selects. It calls keep once for each run of rows of one file, and checks ctx
+// at each run and every 4,096 rows. all is true when keep is nil, or when keep
+// selects every row of a generation that has rows. Then rows is nil, and the
+// scorer reads every row with no list. The list starts only at the first file
+// that keep drops, so a filter that keeps every row allocates nothing. The open
+// of a generation checks that each row holds its index and a path
+// (readSemanticRowsFrom), so this pass does not check them again.
+func semanticSelectedRows(ctx context.Context, generation *semanticGeneration, keep func(path string) bool) (rows []uint64, all bool, err error) {
+	if keep == nil {
+		return nil, true, nil
+	}
+	dropped := false
 	for at := 0; at < len(generation.rows); {
 		if err := ctx.Err(); err != nil {
-			return semanticFilterMask{}, err
+			return nil, false, err
 		}
-		first := generation.rows[at]
 		end := at + 1
-		for end < len(generation.rows) && generation.rows[end].path == first.path {
+		for end < len(generation.rows) && generation.rows[end].path == generation.rows[at].path {
 			if end&4095 == 0 {
 				if err := ctx.Err(); err != nil {
-					return semanticFilterMask{}, err
+					return nil, false, err
 				}
 			}
 			end++
 		}
-		if keep(first.path) {
-			seenMatch = true
-			startRow, endRow := uint64(at), uint64(end)
-			if seenMiss {
-				if bits == nil {
-					bits = make([]byte, (rowCount+7)/8)
-					shardAllowed = make([]uint64, len(shards))
-				}
-				setSemanticFilterRange(bits, startRow, endRow)
-				addSemanticFilterShardRange(shards, shardAllowed, &shardAt, startRow, endRow)
-			}
-			matched := endRow - startRow
-			if exactRowsComplete {
-				if allowed+matched <= semanticFilteredExactRows {
-					if exactRows == nil {
-						exactRows = make(
-							[]uint64, 0, min(uint64(semanticFilteredExactRows), rowCount),
-						)
-					}
-					for row := startRow; row < endRow; row++ {
-						exactRows = append(exactRows, row)
-					}
-				} else {
-					exactRows = nil
-					exactRowsComplete = false
+		switch {
+		case keep(generation.rows[at].path):
+			if dropped {
+				for row := at; row < end; row++ {
+					rows = append(rows, uint64(row))
 				}
 			}
-			allowed += matched
-		} else if !seenMiss {
-			seenMiss = true
-			if seenMatch {
-				bits = make([]byte, (rowCount+7)/8)
-				shardAllowed = make([]uint64, len(shards))
-				setSemanticFilterRange(bits, 0, uint64(at))
-				addSemanticFilterShardRange(shards, shardAllowed, &shardAt, 0, uint64(at))
+		case !dropped:
+			dropped = true
+			rows = make([]uint64, at)
+			for row := range rows {
+				rows[row] = uint64(row)
 			}
 		}
 		at = end
 	}
-	if allowed == 0 || allowed == rowCount {
-		return semanticFilterMask{rows: rowCount, allowed: allowed}, nil
+	if !dropped {
+		// A filter on a generation with no rows runs nothing.
+		return nil, len(generation.rows) > 0, nil
 	}
-	return semanticFilterMask{
-		bits: bits, rows: rowCount,
-		allowed: allowed, shardAllowed: shardAllowed, exactRows: exactRows,
-	}, nil
+	return rows, false, nil
 }
 
-// partial reports whether the mask selects some rows, but not all of them.
-func (mask semanticFilterMask) partial() bool {
-	return mask.allowed != 0 && mask.allowed != mask.rows
-}
-
-func setSemanticFilterRange(bits []byte, start, end uint64) {
-	for start < end && start&7 != 0 {
-		bits[start/8] |= byte(1 << (start & 7))
-		start++
+// searchSemanticRows scores the rows of generation that keep selects (nil keep:
+// every row) with exact NumKong binary16 dot products. It gives the rows whose
+// summed fine MaxSim reaches floor, best first. It scores every selected row,
+// so it loses no row within the radius. Seek had an approximate graph (USearch)
+// in front of this scan. On a Kubernetes checkout (1,347,164 rows),
+// descriptions of 1 to 51 words walked 373 of the 379 graph shards to all of
+// their rows. The 6 other shards gave all of their rows too, so the graph
+// pruned no row. Its build took 37 to 40 % of the busy build CPU samples. The
+// graph and its coarse vectors took 35 % of the vector disk. backend names the
+// route for the debug record: "exact" scans every row, "filtered-exact" the
+// selected rows in row order. rows counts the scanned rows. A selection with no
+// row runs nothing and gives no backend.
+func searchSemanticRows(ctx context.Context, generation *semanticGeneration, query *semanticQueryEmbedding, keep func(path string) bool, floor float32) (hits []semanticHit, backend string, rows int, err error) {
+	selected, all, err := semanticSelectedRows(ctx, generation, keep)
+	switch {
+	case err != nil:
+		return nil, "", 0, err
+	case all:
+		hits, err = exactSemanticSearch(ctx, generation.vectors, query, nil, floor)
+		return hits, "exact", len(generation.vectors), err
+	case len(selected) == 0:
+		return nil, "", 0, nil
 	}
-	for end-start >= 8 {
-		bits[start/8] = 0xff
-		start += 8
-	}
-	for start < end {
-		bits[start/8] |= byte(1 << (start & 7))
-		start++
-	}
-}
-
-// addSemanticFilterShardRange adds the rows in [start, end) to the count of
-// each shard that holds them. The caller gives the ranges in row order. So
-// shardAt keeps the first shard that a later range can reach, and the next
-// call starts there.
-func addSemanticFilterShardRange(
-	shards []semanticUSearchShard,
-	counts []uint64,
-	shardAt *int,
-	start, end uint64,
-) {
-	for *shardAt < len(shards) && start >= shards[*shardAt].Start+shards[*shardAt].Rows {
-		(*shardAt)++
-	}
-	row, index := start, *shardAt
-	for row < end && index < len(shards) {
-		shardEnd := shards[index].Start + shards[index].Rows
-		partEnd := min(end, shardEnd)
-		counts[index] += partEnd - row
-		row = partEnd
-		if row == shardEnd {
-			index++
-		}
-	}
-	*shardAt = index
-}
-
-// allows reports whether a partial mask selects row. Every caller holds a
-// partial mask: a mask without bits allows no row.
-func (mask semanticFilterMask) allows(row uint64) bool {
-	return row < mask.rows && row/8 < uint64(len(mask.bits)) &&
-		mask.bits[row/8]&(1<<(row&7)) != 0
-}
-
-// selectedRows returns the sorted rows that a partial mask selects.
-func (mask semanticFilterMask) selectedRows() []uint64 {
-	if uint64(len(mask.exactRows)) == mask.allowed {
-		return mask.exactRows
-	}
-	return mask.appendSelectedRowsInRange(make([]uint64, 0, min(mask.allowed, mask.rows)), 0, mask.rows)
-}
-
-// appendSelectedRowsInRange appends the rows in [start, end) that a partial
-// mask selects. A mask without bits appends no row.
-func (mask semanticFilterMask) appendSelectedRowsInRange(rows []uint64, start, end uint64) []uint64 {
-	end = min(end, mask.rows)
-	if start >= end {
-		return rows
-	}
-	firstByte := start / 8
-	if firstByte >= uint64(len(mask.bits)) {
-		return rows
-	}
-	lastByte := (end - 1) / 8
-	lastByte = min(lastByte, uint64(len(mask.bits)-1))
-	for byteIndex := firstByte; byteIndex <= lastByte; byteIndex++ {
-		value := mask.bits[byteIndex]
-		if byteIndex == firstByte {
-			value &= byte(0xff << (start & 7))
-		}
-		if byteIndex == lastByte && end&7 != 0 {
-			value &= byte(1<<(end&7)) - 1
-		}
-		for value != 0 {
-			bit := uint64(mathbits.TrailingZeros8(value))
-			rows = append(rows, byteIndex*8+bit)
-			value &= value - 1
-		}
-	}
-	return rows
+	hits, err = exactSemanticSearch(ctx, generation.vectors, query, selected, floor)
+	return hits, "filtered-exact", len(selected), err
 }

@@ -65,18 +65,21 @@ func (k *keyHash) addUint(values ...uint64) *keyHash {
 	return k
 }
 
-// addRaw adds fixed with no length. Use it only for a value that has the same
-// length at this place in every call (a fixed-size array).
-func (k *keyHash) addRaw(fixed []byte) *keyHash {
-	_, _ = k.h.Write(fixed)
-	return k
-}
-
 // appendKeyField appends one string or byte field of a key: its length
 // (appendKeyLength), then the field. A key that hashes one buffer, such as the
 // unit ID (makeSemanticUnitIDBuffered), frames its fields with it.
 func appendKeyField[T ~string | ~[]byte](buf []byte, field T) []byte {
 	return append(appendKeyLength(buf, len(field)), field...)
+}
+
+// appendKeyTokenIDs appends each token ID of a row key as 4 little-endian
+// bytes (makeSemanticRowKey). The IDs need no length: each has the same width,
+// and the row key prefix before them has a fixed size.
+func appendKeyTokenIDs(buf []byte, ids []int) []byte {
+	for _, id := range ids {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(id))
+	}
+	return buf
 }
 
 // appendKeyLength appends n as 8 little-endian bytes: the length before a
@@ -96,10 +99,7 @@ func (k *keyHash) hex(bytes int) string { return hex.EncodeToString(k.h.Sum(nil)
 func (k *keyHash) sum64() uint64 { return binary.BigEndian.Uint64(k.h.Sum(k.buf[:0])) }
 
 // contentKey names one blob by its content: the hex of the first 16 bytes of
-// its SHA-256. One blob needs no framing. The value of the USearch library is a
-// field of every semantic manifest (semanticUSearchCompatibility), so it must
-// not change. A new value would make every stored generation unusable and embed
-// it again.
+// its SHA-256. One blob needs no framing.
 func contentKey(content []byte) string {
 	digest := sha256.Sum256(content)
 	return hex.EncodeToString(digest[:16])
