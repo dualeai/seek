@@ -6,6 +6,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
@@ -73,12 +76,17 @@ func readSemanticEvidence(
 	for index := range files {
 		byPath[files[index].FileName] = index
 	}
+	// A later read can find a mismatch for many files, so it reads the folder
+	// manifest once. The read lock keeps the manifest fixed during the read.
+	manifest := sync.OnceValues(func() (folderManifest, bool) {
+		return readFolderManifest(read.plan.cacheDir, readStateFile(read.plan.cacheDir))
+	})
 	kept := make([]semanticFileCandidate, 0, len(candidates))
 	matches := make([]zoekt.FileMatch, 0, len(candidates))
 	for _, candidate := range candidates {
 		at, ok := byPath[candidate.unit.path]
 		if !ok {
-			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt) {
+			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt, manifest) {
 			case mismatchChangedFile:
 				return nil, treeChanged(read.plan)
 			case mismatchChangedAgain:
@@ -97,7 +105,7 @@ func readSemanticEvidence(
 			if nameOnlyContent(file.Content) {
 				continue
 			}
-			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt) {
+			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt, manifest) {
 			case mismatchChangedFile:
 				return nil, treeChanged(read.plan)
 			case mismatchChangedAgain:
@@ -140,7 +148,7 @@ const (
 )
 
 // evidenceMismatch judges a mismatch for the file at name in the read of
-// attempt. The check cannot tell which side is wrong, so the repair goes in
+// attempt. manifest gives the published folder manifest. The check cannot tell which side is wrong, so the repair goes in
 // two steps. The first read rebuilds the shards (mismatchDamagedShard), unless
 // a folder file changed since the walk. A folder build reads each file once
 // for Zoekt and once for the vectors. So a save between the two reads gives a
@@ -151,7 +159,7 @@ const (
 // build. A folder file also counts as changed again when the walk capture is
 // stale on the first read. The same holds when a later read finds no readable
 // manifest or no manifest entry for it.
-func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind {
+func evidenceMismatch(plan node, name string, attempt int, manifest func() (folderManifest, bool)) evidenceMismatchKind {
 	if plan.folder == nil {
 		if attempt == 0 {
 			return mismatchDamagedShard
@@ -173,24 +181,25 @@ func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind 
 		}
 		return mismatchDamagedShard
 	}
-	manifest, ok := readFolderManifest(plan.cacheDir, readStateFile(plan.cacheDir))
+	published, ok := manifest()
 	if !ok {
 		return mismatchChangedAgain
 	}
-	for _, entry := range manifest.Files {
-		if entry.Name != name {
-			continue
-		}
-		// The model path is the file's absolute path, also for a file root,
-		// whose root is the file itself.
-		path := filepath.FromSlash(semanticModelPath(plan.modelPathBase(), name))
-		candidate, regular, err := lstatFolderCandidate(name, path)
-		if err != nil || !regular || !folderManifestFileMatchesCandidate(entry, candidate) {
-			return mismatchChangedAgain
-		}
-		return mismatchDamagedRows
+	// The manifest keeps the name order of the walk.
+	at, found := slices.BinarySearchFunc(published.Files, name, func(entry folderManifestEntry, name string) int {
+		return strings.Compare(entry.Name, name)
+	})
+	if !found {
+		return mismatchChangedAgain
 	}
-	return mismatchChangedAgain
+	// The model path is the file's absolute path, also for a file root,
+	// whose root is the file itself.
+	path := filepath.FromSlash(semanticModelPath(plan.modelPathBase(), name))
+	candidate, regular, err := lstatFolderCandidate(name, path)
+	if err != nil || !regular || !folderManifestFileMatchesCandidate(published.Files[at], candidate) {
+		return mismatchChangedAgain
+	}
+	return mismatchDamagedRows
 }
 
 // folderFileChangedSince reports whether the file of a walk record differs on
