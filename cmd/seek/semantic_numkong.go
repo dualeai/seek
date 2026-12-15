@@ -74,16 +74,12 @@ typedef void (*seek_nk_packed_fn)(void const* a, void const* packed, void* c, se
                                   seek_nk_size_t columns, seek_nk_size_t depth, seek_nk_size_t a_stride,
                                   seek_nk_size_t c_stride);
 typedef void (*seek_nk_dot_fn)(void const* a, void const* b, seek_nk_size_t count, void* result);
-typedef void (*seek_nk_symmetric_fn)(void const* vectors, seek_nk_size_t count, seek_nk_size_t depth,
-                                     seek_nk_size_t stride, void* result, seek_nk_size_t result_stride,
-                                     seek_nk_size_t row_start, seek_nk_size_t row_count);
 
 enum {
     seek_nk_kernel_dot = 'i',
     seek_nk_kernel_dots_packed_size = 'P',
     seek_nk_kernel_dots_pack = 'Q',
     seek_nk_kernel_dots_packed = 'G',
-    seek_nk_kernel_dots_symmetric = 'y',
     seek_nk_dtype_f32 = 1 << 11,
     seek_nk_dtype_f16 = 1 << 12,
 };
@@ -107,8 +103,7 @@ enum {
 // float32 dots kernels also need one layout, and they always come from one
 // family. In NumKong 7.8.4, the lookup reads only the kind and viable, not the
 // CPU. It tries the families in one fixed order (c/dispatch_f32.c). Each
-// family has all three float32 dots kernels or none of them. The float32 Gram
-// kernel reads no pack, so it can come from a slower family of the set.
+// family has all three float32 dots kernels or none of them.
 typedef struct {
     char const* name;
     seek_nk_capability_t capability;
@@ -121,7 +116,6 @@ typedef struct {
     seek_nk_packed_size_fn f32_packed_size;
     seek_nk_pack_fn f32_pack;
     seek_nk_packed_fn f32_packed;
-    seek_nk_symmetric_fn f32_symmetric;
 } seek_nk_backend_t;
 
 // The table is in order of speed: a later backend is faster.
@@ -177,13 +171,10 @@ static char const* seek_nk_open_library(char const* path) {
             find, seek_nk_kernel_dots_pack, seek_nk_dtype_f32, backend->viable, &other);
         backend->f32_packed = (seek_nk_packed_fn)seek_nk_find(
             find, seek_nk_kernel_dots_packed, seek_nk_dtype_f32, backend->viable, &other);
-        backend->f32_symmetric = (seek_nk_symmetric_fn)seek_nk_find(
-            find, seek_nk_kernel_dots_symmetric, seek_nk_dtype_f32, backend->viable, &other);
         backend->loaded = backend->f16_packed_size != NULL && backend->f16_pack != NULL &&
                           backend->f16_packed != NULL && backend->f16_dot != NULL &&
                           backend->f32_packed_size != NULL && backend->f32_pack != NULL &&
-                          backend->f32_packed != NULL && backend->f32_symmetric != NULL &&
-                          size_used == backend->capability &&
+                          backend->f32_packed != NULL && size_used == backend->capability &&
                           pack_used == backend->capability && packed_used == backend->capability;
     }
     seek_nk_capabilities_ptr = capabilities;
@@ -275,14 +266,6 @@ static void seek_nk_dots_f32(int backend, float const* vectors, size_t count, vo
                              size_t tokens, double* products) {
     seek_nk_backends[backend].f32_packed(vectors, packed_query, products, count, tokens, seek_nk_dimensions,
                                          seek_nk_dimensions * sizeof(float), tokens * sizeof(double));
-}
-
-// seek_nk_gram_f32 writes the dot product of vectors i and j, i <= j, to
-// gram[i * count + j]: the upper triangle and the diagonal. Each vector holds
-// 48 floats.
-static void seek_nk_gram_f32(int backend, float const* vectors, size_t count, double* gram) {
-    seek_nk_backends[backend].f32_symmetric(vectors, count, seek_nk_dimensions, seek_nk_dimensions * sizeof(float),
-                                            gram, count * sizeof(double), 0, count);
 }
 */
 import "C"
@@ -456,6 +439,18 @@ func packSemanticF32Query(backend int, query []float32) semanticNumKongPack {
 	return pack
 }
 
+// packF32Tokens packs tokens as the query side of the float32 dots kernel of
+// backend. It reuses the buffer of pack when that is large enough: the
+// centroid selection packs the tokens of each row into one buffer.
+func (pack *semanticNumKongPack) packF32Tokens(backend int, tokens []semanticVector) {
+	words := (int(C.seek_nk_f32_query_bytes(C.int(backend), C.size_t(len(tokens)))) + 7) / 8
+	if cap(pack.words) < words {
+		pack.words = make([]uint64, words)
+	}
+	pack.backend, pack.tokens, pack.words = backend, len(tokens), pack.words[:words]
+	C.seek_nk_f32_query_pack(C.int(backend), (*C.float)(unsafe.Pointer(&tokens[0][0])), C.size_t(len(tokens)), pack.pointer())
+}
+
 // semanticFineScratch holds the buffers of one worker. They hold the dot
 // products of one block of rows, the rows of a block with gaps, and the block
 // scores. A pool keeps the buffers, so a search does not clear new memory for
@@ -549,10 +544,4 @@ func semanticNumKongDotsF32(vectors []float32, query *semanticNumKongPack, produ
 		C.size_t(query.tokens),
 		(*C.double)(unsafe.Pointer(&products[0])),
 	)
-}
-
-// semanticNumKongGramF32 writes the dot product of tokens i and j, i <= j, to
-// gram[i*len(tokens)+j]. The kernel does not write the lower triangle.
-func semanticNumKongGramF32(backend int, tokens []semanticVector, gram []float64) {
-	C.seek_nk_gram_f32(C.int(backend), (*C.float)(unsafe.Pointer(&tokens[0][0])), C.size_t(len(tokens)), (*C.double)(unsafe.Pointer(&gram[0])))
 }

@@ -21,12 +21,13 @@ type semanticUnitEmbedding struct {
 }
 
 // semanticCentroidWorkspace holds the buffers of one centroid build, so a
-// worker reuses them for each row. gram grows at the first row with more
+// worker reuses them for each row. pack grows at the first row with more
 // tokens than centroids; the query path never allocates it.
 type semanticCentroidWorkspace struct {
 	tokens  [lateOnSequenceLength]semanticVector
 	nearest [lateOnSequenceLength]float64
-	gram    []float64
+	dots    [lateOnSequenceLength]float64
+	pack    semanticNumKongPack
 }
 
 // makeUnitEmbedding builds the fine centroids of one model output row.
@@ -81,16 +82,19 @@ func (workspace *semanticCentroidWorkspace) loadTokens(
 // takes the best centroid for each query token (seek_nk_fine_maxsim_f16). So
 // the order and the repeats of the centroids change no score.
 //
-// For a longer row, NumKong's float32 Gram kernel gives every token dot
-// product in one call. A scalar Go loop took 6.8 to 9.0 % of the busy build
-// CPU samples (BenchmarkLateOnSemanticUnitEmbedding measures both). The loop
-// added in float32 (an error of about 3e-6 for one 48-component dot product).
-// NumKong adds the float32 products in float64, and each kernel family
-// agrees with a float64 sum to 1e-12
+// For a longer row, NumKong's float32 dots kernel gives the dot products of one
+// centroid with every token in one call. So the selection makes one dots call
+// per centroid on the packed tokens. A scalar Go loop took 6.8 to 9.0 % of the
+// busy build CPU samples. BenchmarkLateOnSemanticUnitEmbedding gave 20.6 µs per
+// row of 128 tokens, against 65.2 µs for the loop and 87.7 µs for one Gram
+// call. At 32 tokens it gave 5.7 µs, against 16.7 µs and 8.3 µs. The loop added
+// in float32 (an error of about 3e-6 for one 48-component dot
+// product). NumKong adds the float32 products in float64, and each kernel
+// family agrees with a float64 sum to 1e-12
 // (TestSemanticNumKongDotsF32MatchesFloat64Oracle). So two hosts can choose
-// another token only at an exact tie, and two accepted model providers
-// already differ by much more (lateOnProbeAgreementLimit). The generation key
-// holds neither the kernel family nor the NumKong version.
+// another token only at an exact tie, and two accepted model providers already
+// differ by much more (lateOnProbeAgreementLimit). The generation key holds
+// neither the kernel family nor the NumKong version.
 func (workspace *semanticCentroidWorkspace) selectCentroids(tokens, destination []semanticVector) error {
 	count := len(tokens)
 	if count <= len(destination) {
@@ -103,18 +107,11 @@ func (workspace *semanticCentroidWorkspace) selectCentroids(tokens, destination 
 	if err != nil {
 		return err
 	}
-	if cap(workspace.gram) < count*count {
-		workspace.gram = make([]float64, lateOnSequenceLength*lateOnSequenceLength)
-	}
-	gram := workspace.gram[:count*count]
-	semanticNumKongGramF32(backend, tokens, gram)
-	// The kernel writes the upper triangle and the diagonal only.
-	dot := func(a, b int) float64 { return gram[min(a, b)*count+max(a, b)] }
+	workspace.pack.packF32Tokens(backend, tokens)
+	dots := workspace.dots[:count]
 	destination[0] = tokens[0]
 	nearest := workspace.nearest[:count]
-	for token := range nearest {
-		nearest[token] = dot(0, token)
-	}
+	semanticNumKongDotsF32(tokens[0][:], &workspace.pack, nearest)
 	for centroid := 1; centroid < len(destination); centroid++ {
 		selected := 0
 		for token := 1; token < count; token++ {
@@ -123,8 +120,12 @@ func (workspace *semanticCentroidWorkspace) selectCentroids(tokens, destination 
 			}
 		}
 		destination[centroid] = tokens[selected]
+		if centroid == len(destination)-1 {
+			break
+		}
+		semanticNumKongDotsF32(tokens[selected][:], &workspace.pack, dots)
 		for token := range nearest {
-			nearest[token] = max(nearest[token], dot(selected, token))
+			nearest[token] = max(nearest[token], dots[token])
 		}
 	}
 	return nil

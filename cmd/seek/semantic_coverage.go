@@ -358,13 +358,19 @@ func semanticNameSuperset(q query.Q, positive bool) query.Q {
 
 // nameShard builds a Zoekt shard in memory with one empty document for each
 // name. So Zoekt evaluates file-name atoms on the names with its own rules.
+//
+// Each document has a set category. Else Add finds the category with the
+// regular expressions of go-enry for each name. On a Kubernetes folder of
+// 31,245 files, a warm filtered search then took 1.53 s, against 0.55 s. The
+// category changes only the rank, and the selection reads only the names of
+// the matches.
 func nameShard(names []string) (zoekt.Searcher, error) {
 	builder, err := index.NewShardBuilder(nil)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		if err := builder.Add(index.Document{Name: name}); err != nil {
+		if err := builder.Add(index.Document{Name: name, Category: index.FileCategoryDefault}); err != nil {
 			return nil, err
 		}
 	}

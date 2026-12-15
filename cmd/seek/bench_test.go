@@ -1830,9 +1830,8 @@ func BenchmarkLargeRepo_Phases(b *testing.B) {
 	})
 
 	// It times the read lock that each node search takes and releases: a
-	// node read that loads no shard. It keeps its old name, so its series
-	// compares with the runs before the lock module.
-	b.Run("acquireSearchLock_uncontended", func(b *testing.B) {
+	// node read that loads no shard.
+	b.Run("corpusLockRead_uncontended", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			read, _, err := openNodeRead(ctx, plan, nil)

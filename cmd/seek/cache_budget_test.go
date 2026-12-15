@@ -387,7 +387,7 @@ func TestCacheBudgetBinaryCountsZeroEverywhere(t *testing.T) {
 // TestCacheBudgetCountsColdVectorBytes checks the cold estimate of one node,
 // with and without vectors, against hand-worked byte counts. budgetFolder
 // holds 109,749 bytes, and the dirty strict.go holds 35. The estimate counts
-// 2.76 index bytes and 9.35 vector bytes per content byte, rounded down. A
+// 2.76 index bytes and 10.5 vector bytes per content byte, rounded down. A
 // dirty Git node adds the vectors of the commit and of the overlay; a node
 // with no commit adds the overlay only.
 func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
@@ -396,14 +396,14 @@ func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
 		kind             string
 		lexical, vectors int64
 	}{
-		// 109,749 × 2.76 index bytes; 109,749 × (2.76 + 9.35) with vectors.
-		{kind: "folder", lexical: 302_907, vectors: 1_329_060},
-		// (109,749 + 35) × 2.76 index bytes; with vectors, add 109,749 × 9.35
-		// for the commit and 35 × 9.35 for the overlay.
-		{kind: "dirty", lexical: 303_003, vectors: 303_003 + 1_026_153 + 327},
-		// 109,749 × 2.76 index bytes; with vectors, add 109,749 × 9.35 for the
+		// 109,749 × 2.76 index bytes; 109,749 × (2.76 + 10.5) with vectors.
+		{kind: "folder", lexical: 302_907, vectors: 1_455_271},
+		// (109,749 + 35) × 2.76 index bytes; with vectors, add 109,749 × 10.5
+		// for the commit and 35 × 10.5 for the overlay.
+		{kind: "dirty", lexical: 303_003, vectors: 303_003 + 1_152_364 + 367},
+		// 109,749 × 2.76 index bytes; with vectors, add 109,749 × 10.5 for the
 		// overlay.
-		{kind: "no-head", lexical: 302_907, vectors: 302_907 + 1_026_153},
+		{kind: "no-head", lexical: 302_907, vectors: 302_907 + 1_152_364},
 	} {
 		t.Run(row.kind, func(t *testing.T) {
 			setTestUserCache(t)
@@ -453,7 +453,7 @@ func TestCacheBudgetStopNamesTextSearchWhenItFits(t *testing.T) {
 	setTestUserCache(t)
 	folder := t.TempDir()
 	// 8,390 bytes of content: its text index is about 23 KB, and with vectors
-	// about 102 KB (zoektIndexRatio, semanticBytesPerContentByte).
+	// about 111 KB (zoektIndexRatio, semanticBytesPerContentByte).
 	for index := range 40 {
 		writeFileAt(t, folder, fmt.Sprintf("f%02d.go", index),
 			fmt.Sprintf("package p\n// Foo%d alpha beta\n%s", index, strings.Repeat("// filler text line\n", 9)))
@@ -1182,9 +1182,9 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	}
 	// The commit holds the 109,749 bytes of budgetFolder: strict.go (29),
 	// f00.go to f09.go (2,443 each), f10.go to f39.go (2,843 each). The dirty
-	// strict.go holds 35 bytes. At 9.35 vector bytes per content byte, their
-	// vectors are 1,026,153 and 327 bytes.
-	const want = 1_026_153 + 327
+	// strict.go holds 35 bytes. At 10.5 vector bytes per content byte, their
+	// vectors are 1,152,364 and 367 bytes.
+	const want = 1_152_364 + 367
 	// The estimate adds to the ledger size; a private index copy that the
 	// capture made after the last publish is not in it yet.
 	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
@@ -1225,9 +1225,9 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 			if err != nil || !rebuild {
 				t.Fatalf("rebuild=%t err=%v", rebuild, err)
 			}
-			// added.go holds 153,025 bytes. At 9.35 vector bytes per content
-			// byte, its vectors are 1,430,783 bytes.
-			const want = 1_430_783
+			// added.go holds 153,025 bytes. At 10.5 vector bytes per content
+			// byte, its vectors are 1,606,762 bytes.
+			const want = 1_606_762
 			// The estimate adds to the ledger size; a private index copy that the
 			// capture made after the last publish is not in it yet.
 			got := bytes - publishedCorpusBytes(plans[0].cacheDir)
@@ -1333,8 +1333,8 @@ func TestCacheBudgetCountsTheChangedFilesOfABoundFolder(t *testing.T) {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// The edit holds 36 bytes: 99 text index bytes at 2.76 per content byte,
-	// and 336 vector bytes at 9.35 per content byte.
-	const want = 99 + 336
+	// and 378 vector bytes at 10.5 per content byte.
+	const want = 99 + 378
 	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the text and vectors of the edited file)", got, want)
 	}
@@ -1367,8 +1367,8 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// added.go holds 14,425 bytes: 39,813 text index bytes at 2.76 per
-	// content byte, and 134,873 vector bytes at 9.35 per content byte.
-	const want = 39_813 + 134_873
+	// content byte, and 151,462 vector bytes at 10.5 per content byte.
+	const want = 39_813 + 151_462
 	// The estimate adds to the ledger size; a private index copy that the
 	// capture made after the last publish is not in it yet.
 	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {

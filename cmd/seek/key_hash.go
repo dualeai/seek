@@ -24,25 +24,48 @@ import (
 //
 // The framing is the one of the row key and the unit ID (appendKeyField). So
 // the row-key prefix keeps its bytes, and no stored vector is embedded again.
+//
+// A state hash holds its xxHash64 digest as a value, with no interface, so
+// each write is a direct call. BenchmarkComputeStateHash_Small gave 57.8 ns and
+// 2 allocations, against 66.3 ns and 4 with a hash.Hash digest.
 type keyHash struct {
+	// sha is the SHA-256 digest of a cache key, nil for a state hash.
+	sha *shaKey
+	// xx is the xxHash64 digest of a state hash.
+	xx  xxhash.Digest
+	buf [8]byte
+}
+
+// shaKey is the digest of a cache key with its own length buffer. An
+// interface write leaks its buffer, so this buffer is not in keyHash.
+type shaKey struct {
 	h   hash.Hash
 	buf [8]byte
 }
 
 // newCacheKey starts a SHA-256 key of the kind tag.
-func newCacheKey(tag string) *keyHash { return (&keyHash{h: sha256.New()}).add(tag) }
+func newCacheKey(tag string) *keyHash {
+	return (&keyHash{sha: &shaKey{h: sha256.New()}}).add(tag)
+}
 
 // newStateHash starts an xxHash64 state hash of the kind tag.
-func newStateHash(tag string) *keyHash { return (&keyHash{h: xxhash.New()}).add(tag) }
+func newStateHash(tag string) *keyHash {
+	k := &keyHash{}
+	k.xx.Reset()
+	return k.add(tag)
+}
 
 // add adds each field after its length.
 func (k *keyHash) add(fields ...string) *keyHash {
 	for _, field := range fields {
-		_, _ = k.h.Write(appendKeyLength(k.buf[:0], len(field)))
-		// xxhash.Digest writes a string with no copy (io.StringWriter): the
-		// folder walk adds every file name. The SHA-256 digest copies it,
-		// but a cache key is made a few times per command.
-		_, _ = io.WriteString(k.h, field)
+		k.addWord(uint64(len(field)))
+		if k.sha != nil {
+			// The SHA-256 digest copies the string, but a cache key is
+			// made a few times per command.
+			_, _ = io.WriteString(k.sha.h, field)
+		} else {
+			_, _ = k.xx.WriteString(field)
+		}
 	}
 	return k
 }
@@ -50,8 +73,12 @@ func (k *keyHash) add(fields ...string) *keyHash {
 // addBytes adds each field after its length.
 func (k *keyHash) addBytes(fields ...[]byte) *keyHash {
 	for _, field := range fields {
-		_, _ = k.h.Write(appendKeyLength(k.buf[:0], len(field)))
-		_, _ = k.h.Write(field)
+		k.addWord(uint64(len(field)))
+		if k.sha != nil {
+			_, _ = k.sha.h.Write(field)
+		} else {
+			_, _ = k.xx.Write(field)
+		}
 	}
 	return k
 }
@@ -59,10 +86,20 @@ func (k *keyHash) addBytes(fields ...[]byte) *keyHash {
 // addUint adds each value as 8 little-endian bytes.
 func (k *keyHash) addUint(values ...uint64) *keyHash {
 	for _, value := range values {
-		binary.LittleEndian.PutUint64(k.buf[:], value)
-		_, _ = k.h.Write(k.buf[:])
+		k.addWord(value)
 	}
 	return k
+}
+
+// addWord writes value as 8 little-endian bytes: a length or a number.
+func (k *keyHash) addWord(value uint64) {
+	if k.sha != nil {
+		binary.LittleEndian.PutUint64(k.sha.buf[:], value)
+		_, _ = k.sha.h.Write(k.sha.buf[:])
+		return
+	}
+	binary.LittleEndian.PutUint64(k.buf[:], value)
+	_, _ = k.xx.Write(k.buf[:])
 }
 
 // appendKeyField appends one string or byte field of a key: its length
@@ -88,15 +125,32 @@ func appendKeyLength(buf []byte, n int) []byte {
 	return binary.LittleEndian.AppendUint64(buf, uint64(n))
 }
 
-// sum returns the whole sum.
-func (k *keyHash) sum() []byte { return k.h.Sum(nil) }
+// sum returns the whole sum: 32 bytes for a cache key, and for a state hash
+// its xxHash64 value as 8 big-endian bytes.
+func (k *keyHash) sum() []byte {
+	if k.sha != nil {
+		return k.sha.h.Sum(nil)
+	}
+	return binary.BigEndian.AppendUint64(nil, k.xx.Sum64())
+}
 
 // hex returns the hex of the first bytes bytes of the sum.
-func (k *keyHash) hex(bytes int) string { return hex.EncodeToString(k.h.Sum(nil)[:bytes]) }
+func (k *keyHash) hex(bytes int) string {
+	if k.sha != nil {
+		return hex.EncodeToString(k.sha.h.Sum(nil)[:bytes])
+	}
+	binary.BigEndian.PutUint64(k.buf[:], k.xx.Sum64())
+	return hex.EncodeToString(k.buf[:bytes])
+}
 
 // sum64 is the first 8 bytes of the sum, big-endian: the xxHash64 value of a
-// state hash. It does not allocate for a state hash.
-func (k *keyHash) sum64() uint64 { return binary.BigEndian.Uint64(k.h.Sum(k.buf[:0])) }
+// state hash.
+func (k *keyHash) sum64() uint64 {
+	if k.sha != nil {
+		return binary.BigEndian.Uint64(k.sha.h.Sum(nil))
+	}
+	return k.xx.Sum64()
+}
 
 // contentKey names one blob by its content: the hex of the first 16 bytes of
 // its SHA-256. One blob needs no framing.

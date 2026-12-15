@@ -37,12 +37,10 @@ const (
 	// need more: 7.5 on a folder of 10,000 small text files.
 	zoektIndexRatio = 2.76
 	// semanticBytesPerContentByte estimates the semantic generation from the
-	// content. The format before this one gave 14.4 on the same checkout (4.0
-	// GB for 278 MB, 128-token windows). It also stored a graph and coarse
-	// vectors. In 437 generations of 26.05 million rows, they took 35 % of the
-	// semantic bytes (3,309.5 to about 2,150 bytes per row). So 14.4 × 2,150 /
-	// 3,309.5 gives 9.35.
-	semanticBytesPerContentByte = 9.35
+	// content. A measurement on the same checkout with 128-token windows gave
+	// 2.92 GB for 278 MB: about 2,164 bytes per row and one row per 206 bytes
+	// of content.
+	semanticBytesPerContentByte = 10.5
 )
 
 // cacheBudgetError stops a search whose new generations do not fit the cache
