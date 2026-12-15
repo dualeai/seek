@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -62,7 +63,7 @@ func expandGraph(ctx context.Context, seeds plannedExternalOperands) ([]node, er
 	x := &graphExpansion{
 		ctx:     gctx,
 		group:   group,
-		slots:   make(chan struct{}, indexParallelism()),
+		slots:   make(chan struct{}, runtime.GOMAXPROCS(0)),
 		git:     make(map[string]*externalGitRoot),
 		folders: make(map[corpusID]*node),
 	}
@@ -102,14 +103,8 @@ func (x *graphExpansion) run(task func() error) {
 // search goes on without it. A cancellation and an environment
 // failure stop the expansion.
 func (x *graphExpansion) nodeError(root string, err error) error {
-	if x.ctx.Err() != nil {
-		return x.ctx.Err()
-	}
-	if interruptedChild(err) {
-		return context.Canceled
-	}
-	if environmentFailure(err) {
-		return err
+	if stop := commandStop(x.ctx, err); stop != nil {
+		return stop
 	}
 	warnSkippedNode(x.ctx, root, err)
 	return nil
@@ -187,7 +182,7 @@ func gitNodeError(paths gitPaths, err error) error {
 	if plan, planErr := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir); planErr == nil {
 		indexDir = plan.indexDir
 	}
-	return gitCorpusError(paths.RepoDir, indexDir, err)
+	return newCorpusError(corpusKindGit, paths.RepoDir, indexDir, err)
 }
 
 // addGitChild adds the repository that Git listed at dir below parentRoot.
@@ -238,7 +233,7 @@ func (x *graphExpansion) addFolderNode(root externalRoot) {
 			x.mu.Lock()
 			delete(x.folders, plan.id)
 			x.mu.Unlock()
-			return x.nodeError(plan.root, folderCorpusError(plan, err))
+			return x.nodeError(plan.root, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err))
 		}
 		x.mu.Lock()
 		x.folders[plan.id].folder = capture
@@ -266,7 +261,7 @@ func (x *graphExpansion) plans() ([]node, error) {
 			}
 			continue
 		}
-		plan.gitState = &capturedGitState{state: root.state}
+		plan.gitState = &capture[repoState]{value: root.state}
 		plans = append(plans, plan)
 	}
 	byRoot := make(map[string][]*node, len(x.folders))

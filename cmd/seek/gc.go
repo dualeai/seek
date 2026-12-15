@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,8 +44,6 @@ const (
 	// here because the collector compiles on every target, and the provider
 	// code only where an accelerator exists.
 	providerArtifactUsedFile = ".used"
-
-	envGCInterval = "SEEK_GC_INTERVAL"
 
 	gcLocalCacheHint = "File locks there can fail to exclude other hosts that share the cache. " +
 		"Set SEEK_CACHE_DIR to a local directory. " +
@@ -164,7 +163,7 @@ func fireOpportunisticGC(runFn func(context.Context), timeout time.Duration) {
 func runOpportunisticGC(ctx context.Context) {
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Warn("gc panic", "error", r)
+			slog.Warn("GC panicked", "error", r)
 		}
 	}()
 	runGC(ctx, gcOptions{})
@@ -196,7 +195,7 @@ func runOpportunisticGC(ctx context.Context) {
 func runGC(ctx context.Context, opts gcOptions) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
-		slog.Debug("gc skipped: cannot resolve cache root", "error", err)
+		slog.Debug("Skipped the GC: no cache root", "error", err)
 		return
 	}
 
@@ -213,7 +212,7 @@ func runGC(ctx context.Context, opts gcOptions) {
 	}
 
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
-		slog.Debug("gc skipped: cannot create cache root", "error", err)
+		slog.Debug("Skipped the GC: cannot make the cache root", "error", err)
 		return
 	}
 
@@ -224,7 +223,7 @@ func runGC(ctx context.Context, opts gcOptions) {
 
 	gc, ok, err := gcLock.try(cacheRoot, lockExclusive)
 	if err != nil {
-		slog.Debug("GC skipped", "error", err) // the error names gc.lock
+		slog.Debug("Skipped the GC: cannot open the GC lock", "error", err) // the error names gc.lock
 		return
 	}
 	if !ok {
@@ -242,7 +241,7 @@ func runGC(ctx context.Context, opts gcOptions) {
 	corporaPath := filepath.Join(cacheRoot, corporaDir)
 	trashPath := filepath.Join(corporaPath, gcTrashDir)
 	if err := os.MkdirAll(trashPath, 0o755); err != nil {
-		slog.Warn("gc cannot create trash dir", "error", err)
+		slog.Warn("GC cannot make the trash folder", "error", err)
 		return
 	}
 
@@ -252,16 +251,16 @@ func runGC(ctx context.Context, opts gcOptions) {
 
 	entries, err := enumerateCorpusDirs(corporaPath)
 	if err != nil {
-		slog.Warn("gc cannot enumerate corpora", "error", err)
+		slog.Warn("GC cannot list the corpora", "error", err)
 		// Update the stamp all the same, to throttle the next run.
 		touchStamp(cacheRoot)
 		return
 	}
 
 	now := time.Now()
-	evict, err := planCorpusEviction(cacheRoot, entries, opts.evictAll, nil, true)
+	evict, units, err := planCorpusEviction(cacheRoot, entries, opts.evictAll, nil, true)
 	if err != nil {
-		slog.Warn("gc cannot compute the cache budget", "error", err)
+		slog.Warn("GC cannot compute the cache budget", "error", err)
 	}
 	streaming := opts.writer != nil
 	if streaming {
@@ -312,7 +311,7 @@ func runGC(ctx context.Context, opts gcOptions) {
 		}
 	}
 	if ctx.Err() == nil {
-		evictPlannedUnits(cacheRoot, evict)
+		evictPlannedUnits(units, evict)
 	}
 	if streaming && stats.rendered > 0 {
 		// The summary counts the rendered rows, not len(entries). A Ctrl-C or
@@ -437,21 +436,9 @@ func touchRuntimeUse(dir string) {
 	_ = os.Chtimes(dir, now, now)
 }
 
-// touchStamp updates the .last-gc modification time (touchCacheFile).
+// touchStamp updates the .last-gc modification time (touchCacheMarker).
 func touchStamp(cacheRoot string) {
-	_ = touchCacheFile(cacheRoot, gcStampFile)
-}
-
-// touchCacheFile sets the modification time of the marker cacheDir/name to
-// now. When that fails (the file is missing), it makes the marker with a
-// temporary file and a rename (writeCacheFile). Two touches can share the
-// temporary file, so one rename can fail; the other touch makes the marker.
-func touchCacheFile(cacheDir, name string) error {
-	now := time.Now()
-	if err := os.Chtimes(filepath.Join(cacheDir, name), now, now); err == nil {
-		return nil
-	}
-	return writeCacheFile(cacheDir, name, "")
+	_ = touchCacheMarker(filepath.Join(cacheRoot, gcStampFile))
 }
 
 // warnNFSOnce logs a warning the first time GC finds the cache on a network
@@ -461,13 +448,13 @@ func warnNFSOnce(cacheRoot string) {
 	stampPath := filepath.Join(cacheRoot, gcStampFile)
 	if _, err := os.Stat(stampPath); errors.Is(err, fs.ErrNotExist) {
 		slog.Warn(
-			"seek cache on network filesystem; auto-GC disabled. "+gcLocalCacheHint,
-			"cache_root", cacheRoot,
+			"Seek cache is on a network file system; auto-GC disabled. "+gcLocalCacheHint,
+			"path", cacheRoot,
 		)
 		touchStamp(cacheRoot)
 		return
 	}
-	slog.Debug("gc skipped: cache on network filesystem", "cache_root", cacheRoot)
+	slog.Debug("Skipped the GC: the cache is on a network file system", "path", cacheRoot)
 }
 
 // providerArtifactAge is the age after which GC collects a compiled model or
@@ -482,11 +469,11 @@ func providerArtifactAge(all bool) time.Duration {
 // gcIntervalFromEnv returns the interval of SEEK_GC_INTERVAL, or
 // defaultGCInterval when the variable is not set or not valid.
 func gcIntervalFromEnv() time.Duration {
-	if v := os.Getenv(envGCInterval); v != "" {
+	if v := strings.TrimSpace(os.Getenv(envGCInterval)); v != "" {
 		if d, err := parseGCDuration(v); err == nil && d >= 0 {
 			return d
 		}
-		slog.Debug("invalid SEEK_GC_INTERVAL, using default", "value", v)
+		slog.Debug("SEEK_GC_INTERVAL is not valid; using the default", "value", v)
 	}
 	return defaultGCInterval
 }
@@ -685,10 +672,10 @@ func sweepOrphanBuildDirs(indexDir string, before time.Time) {
 }
 
 // sweepOrphanManifestTmps removes old temporary files from a corpus cache or
-// index directory: the .tmp files of the manifests and the temp files of
-// writeSharedCacheFile. Each writer writes a temporary file and renames it. A
-// forced stop can leave the temporary file. Readers use only the canonical
-// names.
+// index directory: the temporary files of the manifests and of the .bm25-v2
+// and .size records (cacheTempBase). Each writer writes a temporary file and
+// renames it. A forced stop can leave the temporary file. Readers use only the
+// canonical names.
 //
 // Restrict cleanup to known names (isOrphanManifestTmpName) so it cannot
 // remove an unrelated file.
@@ -717,20 +704,12 @@ func sweepOrphanManifestTmps(cacheDir string, before time.Time) {
 }
 
 // isOrphanManifestTmpName reports a temporary file name of a manifest or of
-// writeSharedCacheFile.
+// the .bm25-v2 and .size records (cacheTempBase).
 func isOrphanManifestTmpName(name string) bool {
-	switch name {
-	case folderManifestFileName + cacheTmpSuffix,
-		uncommittedManifestFileName + cacheTmpSuffix,
-		familyManifestFile + cacheTmpSuffix:
-		return true
-	}
-	for _, record := range []string{bm25StatsFile, corpusSizeFile} {
-		if strings.HasPrefix(name, record+sharedTmpInfix) {
-			return true
-		}
-	}
-	return false
+	base, ok := cacheTempBase(name)
+	return ok && slices.Contains([]string{
+		folderManifestFileName, uncommittedManifestFileName, familyManifestFile, bm25StatsFile, corpusSizeFile,
+	}, base)
 }
 
 // enumerateCorpusDirs returns the cache's corpora in hash order, because
@@ -789,8 +768,8 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 
 // sweepCorpusOrphans removes the leftovers of a crash in one corpus
 // directory:
-//   - .tmp manifest files (folder, uncommitted, family) and the temporary
-//     files of writeSharedCacheFile (.bm25-v2, .size) older than 1 hour. A
+//   - the temporary files of the manifests (folder, uncommitted, family) and
+//     of the .bm25-v2 and .size records older than 1 hour. A
 //     SIGKILL between the write and the rename can leave them, and no live
 //     process reads them again. Errors stay silent, because the user has
 //     nothing to do.
@@ -800,7 +779,7 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 func sweepCorpusOrphans(e corpusDirEntry, now time.Time) {
 	sweepOrphanManifestTmps(e.path, now.Add(-1*time.Hour))
 	// The publish puts .family-v1 beside the shards, not in cacheDir, so the
-	// sweep also reads the index directory for its .tmp file.
+	// sweep also reads the index directory for its temporary file.
 	sweepOrphanManifestTmps(filepath.Join(e.path, corpusIndexDir), now.Add(-1*time.Hour))
 	if build, ok, _ := buildLock.try(e.path, lockExclusive); ok {
 		build.release()
@@ -817,9 +796,9 @@ func evictIfPlanned(e corpusDirEntry, trashDir string, evict map[corpusID]bool) 
 	res := evictCorpus(e, trashDir)
 	switch res.action {
 	case actionFailed:
-		slog.Warn("gc eviction failed", "corpus", e.name, "error", res.err)
+		slog.Warn("GC eviction failed", "path", e.path, "error", res.err)
 	case actionTrashed:
-		slog.Warn("gc partial eviction", "corpus", e.name, "error", res.err)
+		slog.Warn("GC evicted part of a corpus", "path", e.path, "error", res.err)
 	}
 	return res
 }
@@ -947,7 +926,7 @@ func drainTrash(trashDir string) {
 	}
 	for _, ent := range entries {
 		if err := os.RemoveAll(filepath.Join(trashDir, ent.Name())); err != nil {
-			slog.Warn("gc drain trash entry", "entry", ent.Name(), "error", err)
+			slog.Warn("GC cannot remove a trash entry", "path", filepath.Join(trashDir, ent.Name()), "error", err)
 		}
 	}
 }
@@ -959,7 +938,7 @@ func touchUsed(cacheDir string) {
 	if cacheOnNetworkFS() {
 		return
 	}
-	if err := touchCacheFile(cacheDir, usedFile); err != nil {
-		slog.Debug("touch used failed", "cache_dir", cacheDir, "error", err)
+	if err := touchCacheMarker(filepath.Join(cacheDir, usedFile)); err != nil {
+		slog.Debug("Cannot mark the corpus as used", "path", cacheDir, "error", err)
 	}
 }

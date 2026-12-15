@@ -157,11 +157,11 @@ func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind 
 		return mismatchDamagedRows
 	}
 	if attempt == 0 {
-		_, selected, ok := plan.folder.current()
+		walk, ok := plan.folder.current()
 		if !ok {
 			return mismatchChangedAgain
 		}
-		for _, candidate := range selected {
+		for _, candidate := range walk.selected {
 			if candidate.name == name {
 				if folderFileChangedSince(candidate) {
 					return mismatchChangedFile

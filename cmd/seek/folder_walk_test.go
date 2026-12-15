@@ -111,12 +111,12 @@ func TestFolderWalkVisitedSet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(capture.selected) != 1 || capture.selected[0].name != "a/x.txt" {
-			t.Fatalf("selected=%v, want only a/x.txt", capture.selected)
+		if len(capture.value.selected) != 1 || capture.value.selected[0].name != "a/x.txt" {
+			t.Fatalf("selected=%v, want only a/x.txt", capture.value.selected)
 		}
 		if first == "" {
-			first = capture.stateHash
-		} else if capture.stateHash != first {
+			first = capture.value.stateHash
+		} else if capture.value.stateHash != first {
 			t.Fatal("the state hash depends on worker timing")
 		}
 	}
@@ -296,14 +296,14 @@ func TestFolderWalkVisitedSetPrefixOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			var names []string
-			for _, candidate := range capture.selected {
+			for _, candidate := range capture.value.selected {
 				names = append(names, candidate.name)
 			}
 			if want := []string{"a/s/f.txt", "a/top.txt"}; !slices.Equal(names, want) {
 				runtime.GOMAXPROCS(old)
 				t.Fatalf("selected %q, want %q", names, want)
 			}
-			states[capture.stateHash] = true
+			states[capture.value.stateHash] = true
 		}
 		runtime.GOMAXPROCS(old)
 	}
@@ -439,8 +439,8 @@ func TestFolderWalkCutsALoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(capture.selected) != 1 || capture.selected[0].name != "top.txt" {
-		t.Fatalf("selected=%v, want only top.txt (the loop is cut)", capture.selected)
+	if len(capture.value.selected) != 1 || capture.value.selected[0].name != "top.txt" {
+		t.Fatalf("selected=%v, want only top.txt (the loop is cut)", capture.value.selected)
 	}
 }
 

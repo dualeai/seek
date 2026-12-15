@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"slices"
 	"strings"
 
@@ -57,6 +56,7 @@ type gitTreeEntry struct {
 	mode string
 	oid  gitObjectID
 	path string
+	size int64 // the blob size, with sizes only (readNativeGitTree)
 }
 
 // gitBlobInfo is the `info` reply of one blob. oversize marks a blob too large
@@ -198,16 +198,6 @@ func nativeGitReadError(ctx context.Context, operation string, err error) error 
 	return fmt.Errorf("%s: %w", operation, err)
 }
 
-// abortNativeGitChild closes stdin when it is set, kills the Git child, and
-// waits for it.
-func abortNativeGitChild(cmd *exec.Cmd, stdin io.Closer) {
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-}
-
 // readExactEOF reports an error unless reader is at its end, so trailing
 // output of Git fails the read.
 func readExactEOF(reader io.Reader) error {
@@ -227,8 +217,10 @@ func readExactEOF(reader io.Reader) error {
 
 // parseNativeGitTreeRecord parses one NUL-terminated `ls-tree -z` record. It
 // accepts the blob modes 100644, 100755, and 120000, and the submodule mode
-// 160000 with the type commit.
-func parseNativeGitTreeRecord(record []byte) (gitTreeEntry, error) {
+// 160000 with the type commit. With sizes, the record comes from `ls-tree -l`:
+// the header ends with the blob size, which ls-tree pads to a column, or "-"
+// for a submodule.
+func parseNativeGitTreeRecord(record []byte, sizes bool) (gitTreeEntry, error) {
 	if len(record) == 0 || record[len(record)-1] != 0 {
 		return gitTreeEntry{}, fmt.Errorf("git tree record has no final NUL")
 	}
@@ -239,6 +231,22 @@ func parseNativeGitTreeRecord(record []byte) (gitTreeEntry, error) {
 	}
 	header := record[:tab]
 	path := record[tab+1:]
+	var size int64
+	if sizes {
+		cut := bytes.LastIndexByte(header, ' ')
+		if cut < 0 {
+			return gitTreeEntry{}, fmt.Errorf("malformed Git tree header %q", header)
+		}
+		sizeRaw := header[cut+1:]
+		header = bytes.TrimRight(header[:cut], " ")
+		if string(sizeRaw) != "-" {
+			parsed, ok := parseGitDecimal(sizeRaw)
+			if !ok {
+				return gitTreeEntry{}, fmt.Errorf("malformed Git tree size %q", sizeRaw)
+			}
+			size = parsed
+		}
+	}
 	modeRaw, typeRaw, oidRaw, ok := splitGitHeader(header)
 	if !ok {
 		return gitTreeEntry{}, fmt.Errorf("malformed Git tree header %q", header)
@@ -265,29 +273,28 @@ func parseNativeGitTreeRecord(record []byte) (gitTreeEntry, error) {
 	if err != nil {
 		return gitTreeEntry{}, fmt.Errorf("git tree object: %w", err)
 	}
-	return gitTreeEntry{mode: mode, oid: oid, path: string(path)}, nil
+	return gitTreeEntry{mode: mode, oid: oid, path: string(path), size: size}, nil
 }
 
 // readNativeGitTree runs `git ls-tree` on the captured commit and passes its
-// records to consume in groups of at most gitObjectBatchSize.
+// records to consume in groups of at most gitObjectBatchSize. With sizes, it
+// lists the blob sizes too (`ls-tree -l`, gitTreeEntry.size).
 func readNativeGitTree(
 	ctx context.Context,
 	repoDir string,
 	snapshot gitObjectID,
+	sizes bool,
 	consume func([]gitTreeEntry) error,
 ) error {
-	cmd := newGitCommand(ctx, repoDir, "ls-tree", "-r", "-z", "--full-tree", "--no-abbrev", snapshot.String())
-	stdout, err := cmd.StdoutPipe()
+	args := []string{"ls-tree", "-r", "-z", "--full-tree", "--no-abbrev"}
+	if sizes {
+		args = append(args, "-l")
+	}
+	stream, err := startGitStream(ctx, repoDir, "git ls-tree", false, append(args, snapshot.String())...)
 	if err != nil {
-		return fmt.Errorf("open git ls-tree stdout: %w", err)
+		return err
 	}
-	var stderr boundedGitStderr
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return gitCommandError(ctx, "start git ls-tree", err, &stderr)
-	}
-
-	reader := bufio.NewReaderSize(stdout, 64*1024)
+	reader := stream.out
 	chunk := make([]gitTreeEntry, 0, gitObjectBatchSize)
 	var longRecord []byte
 	for {
@@ -303,18 +310,18 @@ func readNativeGitTree(
 		}
 		if len(record) > 0 {
 			if errors.Is(readErr, io.EOF) {
-				abortNativeGitChild(cmd, nil)
+				stream.abort()
 				return nativeGitReadError(ctx, "read git ls-tree", fmt.Errorf("truncated Git tree record"))
 			}
-			entry, parseErr := parseNativeGitTreeRecord(record)
+			entry, parseErr := parseNativeGitTreeRecord(record, sizes)
 			if parseErr != nil {
-				abortNativeGitChild(cmd, nil)
+				stream.abort()
 				return parseErr
 			}
 			chunk = append(chunk, entry)
 			if len(chunk) == gitObjectBatchSize {
 				if err := consume(chunk); err != nil {
-					abortNativeGitChild(cmd, nil)
+					stream.abort()
 					return err
 				}
 				chunk = make([]gitTreeEntry, 0, gitObjectBatchSize)
@@ -326,13 +333,13 @@ func readNativeGitTree(
 		case errors.Is(readErr, io.EOF):
 			if len(chunk) > 0 {
 				if err := consume(chunk); err != nil {
-					abortNativeGitChild(cmd, nil)
+					stream.abort()
 					return err
 				}
 			}
-			return gitCommandError(ctx, "git ls-tree", cmd.Wait(), &stderr)
+			return stream.finish()
 		default:
-			abortNativeGitChild(cmd, nil)
+			stream.abort()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
@@ -513,7 +520,7 @@ func readNativeGitDiff(
 	targetOID gitObjectID,
 	maxEntries int,
 ) ([]gitDiffEntry, error) {
-	cmd := newGitCommand(ctx, repoDir,
+	stream, err := startGitStream(ctx, repoDir, "git diff-tree", false,
 		"diff-tree",
 		"-r",
 		"--no-commit-id",
@@ -526,32 +533,26 @@ func readNativeGitDiff(
 		targetOID.String(),
 		"--",
 	)
-	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("open git diff-tree stdout: %w", err)
+		return nil, err
 	}
-	var stderr boundedGitStderr
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, gitCommandError(ctx, "start git diff-tree", err, &stderr)
-	}
-	reader := bufio.NewReaderSize(stdout, 64*1024)
+	reader := stream.out
 	entries := make([]gitDiffEntry, 0, min(maxEntries, gitObjectBatchSize))
 	for {
 		header, ok, err := readNativeGitNULRecord(reader)
 		if err != nil {
-			abortNativeGitChild(cmd, nil)
+			stream.abort()
 			return nil, nativeGitReadError(ctx, "read Git raw diff header", err)
 		}
 		if !ok {
-			if err := gitCommandError(ctx, "git diff-tree", cmd.Wait(), &stderr); err != nil {
+			if err := stream.finish(); err != nil {
 				return nil, err
 			}
 			return entries, nil
 		}
 		path, ok, err := readNativeGitNULRecord(reader)
 		if err != nil || !ok {
-			abortNativeGitChild(cmd, nil)
+			stream.abort()
 			if err == nil {
 				err = io.ErrUnexpectedEOF
 			}
@@ -559,12 +560,12 @@ func readNativeGitDiff(
 		}
 		entry, err := parseNativeGitDiffHeader(header, path, len(targetOID))
 		if err != nil {
-			abortNativeGitChild(cmd, nil)
+			stream.abort()
 			return nil, err
 		}
 		entries = append(entries, entry)
 		if len(entries) > maxEntries {
-			abortNativeGitChild(cmd, nil)
+			stream.abort()
 			return nil, errNativeGitDeltaTooLarge
 		}
 	}

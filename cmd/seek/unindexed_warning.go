@@ -156,7 +156,7 @@ type markerCheck struct {
 func (check markerCheck) reasons(ctx context.Context) []string {
 	matches, err := searchPlannedCorpusParsed(ctx, check.plan, check.dirty, notIndexedMarkerQuery(), defaultSearchConfig())
 	if err != nil {
-		slog.Debug("Skipped the not-indexed check", "root", check.plan.root, "error", err)
+		slog.Debug("Skipped the not-indexed check", "root", check.plan.displayRoot, "error", err)
 		return nil
 	}
 	reasons := make([]string, len(check.names))

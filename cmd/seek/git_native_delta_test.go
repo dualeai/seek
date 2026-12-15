@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -286,7 +287,7 @@ func TestNativeGitDeltaMatchesCleanFull(t *testing.T) {
 				seedBytes[path] = content
 			}
 			deltaDir := t.TempDir()
-			if err := indexNativeGitDelta(t.Context(), paths.RepoDir, deltaDir, scan.paths(familyCommitted), delta, indexParallelism()); err != nil {
+			if err := indexNativeGitDelta(t.Context(), paths.RepoDir, deltaDir, scan.paths(familyCommitted), delta, runtime.GOMAXPROCS(0)); err != nil {
 				t.Fatalf("build delta: %v", err)
 			}
 			for path, want := range seedBytes {

@@ -393,7 +393,7 @@ func TestBuildSemanticUSearchStreamReusesUnchangedShards(t *testing.T) {
 				t.Fatalf("shard %d is not the first build's file", index)
 			}
 			info, err := os.Lstat(filepath.Join(dir, shard.Name))
-			if err != nil || semanticRowsCheckOf(info) != shard.Check {
+			if err != nil || fileStampOf(info) != shard.Check {
 				t.Fatalf("shard %d check does not match its link: %v", index, err)
 			}
 		}
@@ -511,7 +511,7 @@ func TestBuildSemanticUSearchStreamLinksNothingWhenItFails(t *testing.T) {
 	}
 	for _, shard := range built.shards {
 		info, err := os.Lstat(filepath.Join(first, shard.Name))
-		if err != nil || semanticRowsCheckOf(info) != shard.Check {
+		if err != nil || fileStampOf(info) != shard.Check {
 			t.Fatalf("source %s changed: err=%v", shard.Name, err)
 		}
 	}
@@ -581,13 +581,13 @@ func TestGraphShardsSurviveAOneFileCommit(t *testing.T) {
 	if len(firstManifest.USearchFiles) < 4 || firstManifest.USearchShardRows != semanticUSearchMinShardRows {
 		t.Fatalf("first generation has %d shards of %d rows", len(firstManifest.USearchFiles), firstManifest.USearchShardRows)
 	}
-	inodes := map[semanticRowsCheck]bool{}
+	inodes := map[fileStamp]bool{}
 	for _, shard := range firstManifest.USearchFiles {
 		info, err := os.Lstat(filepath.Join(firstDir, shard.Name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		inodes[semanticRowsCheck{Device: semanticRowsCheckOf(info).Device, Inode: semanticRowsCheckOf(info).Inode}] = true
+		inodes[fileStamp{Device: fileStampOf(info).Device, Inode: fileStampOf(info).Inode}] = true
 	}
 
 	writeFileAt(t, repo, "pkg/d12/f0600.go", "package sample\n// alpha beta changed file\n\nfunc Changed() int {\n\treturn 1\n}\n")
@@ -605,8 +605,8 @@ func TestGraphShardsSurviveAOneFileCommit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		check := semanticRowsCheckOf(info)
-		if inodes[semanticRowsCheck{Device: check.Device, Inode: check.Inode}] {
+		check := fileStampOf(info)
+		if inodes[fileStamp{Device: check.Device, Inode: check.Inode}] {
 			linked++
 		}
 		if check != shard.Check {
@@ -658,7 +658,7 @@ func TestFolderOneFileChangeReusesGraphShards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inodes[semanticRowsCheckOf(info).Inode] = true
+		inodes[fileStampOf(info).Inode] = true
 	}
 	// Set the mtime of the changed file 1 s after its old one, as a later
 	// edit would. Its stat then differs from the indexed one on any clock
@@ -689,7 +689,7 @@ func TestFolderOneFileChangeReusesGraphShards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if inodes[semanticRowsCheckOf(info).Inode] {
+		if inodes[fileStampOf(info).Inode] {
 			linked++
 		}
 	}
@@ -750,7 +750,7 @@ func TestRefusedGraphLinkCopiesTheFile(t *testing.T) {
 	}
 	source := semanticUSearchShardSource{
 		path:  sourcePath,
-		shard: semanticUSearchShard{Name: "source.usearch", semanticArtifact: artifact, Check: semanticRowsCheckOf(info)},
+		shard: semanticUSearchShard{Name: "source.usearch", semanticArtifact: artifact, Check: fileStampOf(info)},
 		link:  true,
 	}
 	reuse, err := verifySemanticUSearchShardSource(source)
@@ -770,9 +770,9 @@ func TestRefusedGraphLinkCopiesTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.SameFile(placed, info) || check != semanticRowsCheckOf(placed) {
+	if os.SameFile(placed, info) || check != fileStampOf(placed) {
 		t.Fatalf("placement: same file as the source=%v, check matches=%v; want a copy with its own check",
-			os.SameFile(placed, info), check == semanticRowsCheckOf(placed))
+			os.SameFile(placed, info), check == fileStampOf(placed))
 	}
 	if copied, err := inspectSemanticArtifact(target); err != nil || copied != artifact {
 		t.Fatalf("the copy holds other bytes: %v", err)

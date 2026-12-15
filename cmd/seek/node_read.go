@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
@@ -34,12 +33,16 @@ import (
 type nodeRead struct {
 	plan node
 	// dirty holds the dirty files of the node's capture.
-	dirty   dirtyFileSet
-	hold    *lockHold // nil after close
-	load    sync.Once
-	loaded  nodeShards
-	loadErr error
+	dirty dirtyFileSet
+	hold  *lockHold // nil after close
+	// load is the shard load of the read. It runs with the context that
+	// openNodeRead returns, so a canceled search cannot become the load
+	// error of every later search of the read.
+	load *lazy[nodeShards]
 }
+
+// errNodeReadClosed is the error of a search or a load of a closed node read.
+var errNodeReadClosed = fmt.Errorf("%w: a search of a closed node read", errInvariant)
 
 // nodeShards is one load of a node's shards.
 type nodeShards struct {
@@ -60,7 +63,7 @@ func openNodeRead(ctx context.Context, plan node, dirty dirtyFileSet) (*nodeRead
 	if err != nil {
 		return nil, ctx, err
 	}
-	return &nodeRead{plan: plan, dirty: dirty, hold: hold}, ctx, nil
+	return &nodeRead{plan: plan, dirty: dirty, hold: hold, load: newLazy[nodeShards](ctx, errNodeReadClosed)}, ctx, nil
 }
 
 // shards loads the node's shards once per read. The load starts at the first
@@ -71,36 +74,31 @@ func openNodeRead(ctx context.Context, plan node, dirty dirtyFileSet) (*nodeRead
 // The read holds the read lock, so the shard list cannot interleave with a
 // successful swap; the folder delta lists its own build directory.
 func (r *nodeRead) shards(ctx context.Context) (nodeShards, error) {
-	r.load.Do(func() {
+	return r.load.get(ctx, func(owner context.Context) (nodeShards, error) {
 		// A live publish holds .lock exclusive from the .swapping marker to its
 		// removal (publishShardFamilyLocked). So a marker that this read sees
 		// under its shared lock is a swap that a crash or a failed move back
 		// stopped, and the family can be torn. Report damage: openNode prepares
 		// again, and the build repairs the family (recoverIncompleteSwap).
 		if _, err := os.Lstat(filepath.Join(r.plan.cacheDir, swappingMarkerFile)); err == nil {
-			r.loadErr = fmt.Errorf("%w: a publish of the node did not finish", errShardUnloadable)
-			return
+			return nodeShards{}, fmt.Errorf("%w: a publish of the node did not finish", errShardUnloadable)
 		}
 		paths, err := familyShardNames(r.plan.indexDir)
 		if err != nil || len(paths) == 0 {
-			r.loadErr = err
-			return
+			return nodeShards{}, err
 		}
 		searchers, err := loadShardPaths(paths)
 		if err != nil {
-			r.loadErr = err
-			return
+			return nodeShards{}, err
 		}
-		current, err := currentCopies(ctx, searchers, paths, r.dirty)
+		current, err := currentCopies(owner, searchers, paths, r.dirty)
 		if err != nil {
 			closeShards(searchers)
-			r.loadErr = err
-			return
+			return nodeShards{}, err
 		}
-		r.loaded = nodeShards{searchers: searchers, paths: paths, current: current}
 		slog.Debug("Loaded the node's shards", "root", r.plan.displayRoot, "shards", len(searchers))
+		return nodeShards{searchers: searchers, paths: paths, current: current}, nil
 	})
-	return r.loaded, r.loadErr
 }
 
 // search runs q on the node's shards within the node's scope, on the current
@@ -108,7 +106,7 @@ func (r *nodeRead) shards(ctx context.Context) (nodeShards, error) {
 // damage that openNode repairs.
 func (r *nodeRead) search(ctx context.Context, q query.Q, config searchConfig) ([]zoekt.FileMatch, error) {
 	if r.hold == nil {
-		return nil, fmt.Errorf("%w: a search of a closed node read", errInvariant)
+		return nil, errNodeReadClosed
 	}
 	shards, err := r.shards(ctx)
 	if err != nil {
@@ -167,10 +165,11 @@ func (r *nodeRead) close() {
 	if r.hold == nil {
 		return
 	}
-	// No search loads the shards after close.
-	r.load.Do(func() {})
-	closeShards(r.loaded.searchers)
-	r.loaded = nodeShards{}
+	// No search loads the shards after close; close waits for a running load.
+	_ = r.load.close(func(loaded nodeShards) error {
+		closeShards(loaded.searchers)
+		return nil
+	})
 	r.hold.release()
 	r.hold = nil
 }

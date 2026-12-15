@@ -374,7 +374,7 @@ func semanticNumKongBackendName(backend int) string {
 
 // semanticNumKongAssetKey is the digest of the bundled library.
 func semanticNumKongAssetKey() string {
-	return semanticRuntimeAssetKey(semanticNumKongCompressedRuntime)
+	return contentKey(semanticNumKongCompressedRuntime)
 }
 
 // extractSemanticNumKongRuntime installs the bundled NumKong library in the

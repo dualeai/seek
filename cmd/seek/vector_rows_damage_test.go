@@ -57,7 +57,7 @@ func damageVectorRows(t *testing.T, root, name string) int {
 		if err != nil {
 			t.Fatal(err)
 		}
-		refreshSemanticRowsCheck(dir, semanticRowsCheckOf(info))
+		refreshSemanticRowsCheck(dir, fileStampOf(info))
 		changed += local
 		return nil
 	})

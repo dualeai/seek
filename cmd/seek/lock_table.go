@@ -22,10 +22,12 @@ import (
 // "holds A, waits for B" goes up the ranks, and the wait-for graph of all seek
 // processes on a host has no cycle: every process of this binary uses these
 // ranks, and the kernel shares the lock objects. Every wait call checks its
-// rank against the highest rank that its context holds (checkRank), also when
-// the lock is free, and fails a wrong wait as a seek defect (errLockOrder). A
-// try never waits: it adds no edge and checks no rank, so an eviction can hold
-// the corpus lock and then try the build lock.
+// rank against the highest rank that its context holds (checkRank), and fails
+// a wrong wait as a seek defect (errLockOrder). A file or gate wait checks it
+// before its first try, also when the lock is free. A retry wait checks it at
+// its first held result, because its call (the open of a work-tree file) is a
+// hot path. A try never waits: it adds no edge and checks no rank, so an
+// eviction can hold the corpus lock and then try the build lock.
 //
 // flock keeps no queue: a publish waits while reads overlap. During that wait
 // the publisher's own search waits too, and the peers act as they do for any
@@ -49,7 +51,8 @@ const (
 	// rankCorpus: the corpus lock. Shared for a read, and for a Git status on
 	// the index copy. Exclusive for a publish, and for the swap repair of a
 	// build when a .swapping marker exists. An exclusive holder waits for no
-	// lock.
+	// other seek lock. Only a lease wait (rankLease) can come under it: the
+	// uncommitted delta reads work-tree files under the publish lock.
 	rankCorpus
 	// rankCompile: the Core ML compile lock. Its holder takes no other lock.
 	// The first-encoder sync.Once of a model counts as this rank: its runner

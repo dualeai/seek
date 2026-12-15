@@ -213,7 +213,7 @@ func searchGraph(
 	// Every node of the command shares one warning registry, so a node that
 	// two parts of the graph find gets one warning. Every node needs the cache
 	// root: an unusable root ends the command before any node fails on it.
-	ctx = withSkippedNodes(ctx)
+	ctx = withCommandWarnings(ctx)
 	if err := checkCacheRoot(); err != nil {
 		return err
 	}
@@ -234,9 +234,9 @@ func searchGraph(
 	if plan.model != nil {
 		// The model stages run: every node builds its vectors before its read,
 		// and the model session starts beside the index preparation.
-		execution.model = newSemanticModelFuture(runConfig.newModel)
-		execution.model.start(ctx)
-		execution.model.startQuery(ctx, plan.model.modelQuery)
+		execution.model = newSemanticModelFuture(ctx, runConfig.newModel)
+		execution.model.start()
+		execution.model.startQuery(plan.model.modelQuery)
 		defer func() { _ = execution.model.Close() }()
 	}
 

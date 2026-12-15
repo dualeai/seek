@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -70,7 +69,7 @@ func runJoinedIndexBuilds(lexical, semantic func()) {
 
 func readJoinedGeneration(cacheDir string) (joinedGenerationDescriptor, error) {
 	path := filepath.Join(cacheDir, joinedGenerationFile)
-	file, err := openRegularSemanticFile(path)
+	file, err := openRegularCacheFile(path)
 	if err != nil {
 		return joinedGenerationDescriptor{}, err
 	}
@@ -82,16 +81,8 @@ func readJoinedGeneration(cacheDir string) (joinedGenerationDescriptor, error) {
 	if len(content) > joinedGenerationMaxBytes {
 		return joinedGenerationDescriptor{}, fmt.Errorf("joined generation descriptor is too large")
 	}
-	if err := validateJSONFields(json.NewDecoder(bytes.NewReader(content))); err != nil {
-		return joinedGenerationDescriptor{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(content))
-	decoder.DisallowUnknownFields()
 	var descriptor joinedGenerationDescriptor
-	if err := decoder.Decode(&descriptor); err != nil {
-		return joinedGenerationDescriptor{}, err
-	}
-	if err := requireJSONEOF(decoder); err != nil {
+	if err := decodeStrictJSON(content, &descriptor); err != nil {
 		return joinedGenerationDescriptor{}, err
 	}
 	if descriptor.Format != joinedGenerationVersion || descriptor.State == "" ||

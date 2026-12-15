@@ -178,7 +178,7 @@ func TestCancelDuringKeptDeltaKeepsChanges(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	captureTestLogsWithAction(t, slog.LevelWarn, "Indexing an uncommitted file by name only after a read error", cancel)
-	// One read worker (indexParallelism follows GOMAXPROCS) reads the files in
+	// One read worker (runtime.GOMAXPROCS) reads the files in
 	// order: x1.txt, then x2.txt, which the delta keeps by name.
 	old := runtime.GOMAXPROCS(1)
 	_, _ = captureStdout(t, func() error { return seekRoot(ctx, t, nil, "--lexical-only", "zqcancel", repo) })

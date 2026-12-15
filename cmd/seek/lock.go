@@ -51,6 +51,14 @@ import (
 //
 // A caller never holds an unlocked lock file: one call opens and locks, and
 // after any error this module closes the file. A hold releases once.
+//
+// Some mechanisms look like locks but are not rows of lock_table.go. The
+// in-process budgets and pools (readSemaphore, dynamicCPUGate,
+// lateOnTokenizers) share memory and CPU among the goroutines of one process:
+// no holder waits for a lock or for another process while it holds one, so
+// they add no edge to the lock order. Marker files beside their data (.used, .swapping, the manifests)
+// are data that a lock guards, and Git's own lock files (index.lock) belong to
+// Git: seek never takes them.
 
 // lockMode is the mode of a flock.
 type lockMode int

@@ -104,8 +104,7 @@ func TestGitVisibility_SubmoduleInteriorRoutesOutside(t *testing.T) {
 	inner := initGitRepoNoRemote(t, "inner.txt", "x\n")
 	outer := initGitRepoNoRemote(t, "outer.txt", "y\n")
 	// Git refuses file-protocol submodules by default; the add allows them.
-	gitRunIn(t, outer, "-c", "protocol.file.allow=always", "submodule", "add", inner, "modsub")
-	gitRunIn(t, outer, "commit", "-m", "add submodule")
+	addTestSubmodule(t, outer, inner, "modsub")
 	// An ignored file alongside the submodule so the exit-128 per-path retry
 	// also exercises the ignored arm (not only the aborted and visible arms).
 	ignored := writeIgnoredFile(t, outer, "secret.txt", "shh\n")

@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
-	"hash"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -279,13 +278,4 @@ func makeSemanticUnitIDBuffered(unit semanticUnit, buffer []byte) (semanticUnitI
 func appendSemanticUnitIDField[T ~string | ~[]byte](buffer []byte, value T) []byte {
 	buffer = binary.LittleEndian.AppendUint64(buffer, uint64(len(value)))
 	return append(buffer, value...)
-}
-
-// writeSemanticHashField writes the little-endian length of value, then
-// value. So two lists of fields give the same bytes only when they are equal.
-func writeSemanticHashField(writer hash.Hash, value []byte) {
-	var size [8]byte
-	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-	_, _ = writer.Write(size[:])
-	_, _ = writer.Write(value)
 }

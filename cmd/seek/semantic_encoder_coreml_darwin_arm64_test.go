@@ -458,7 +458,7 @@ func TestLateOnProbeVerdict(t *testing.T) {
 func TestProviderProbeStoresTheRuleVerdict(t *testing.T) {
 	// The probe runs only with the automatic choice, so no pin may come from
 	// the environment.
-	t.Setenv(lateOnProviderEnv, "")
+	t.Setenv(envProvider, "")
 	rawModel, _, path := newModelWithVerdictPath(t)
 	prior := lateOnProviderRecord{faults: 1, at: time.Now().Unix()}
 	written := fmt.Sprintf("recheck 1 %d\n", prior.at)

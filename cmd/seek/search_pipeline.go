@@ -420,9 +420,8 @@ func openNode(
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			// The first read saw damage or a tree change: read the tree
-			// again.
-			plan.gitState.invalidate()
-			plan.folder.invalidate()
+			// again. The change is known here, so its error is not needed.
+			_ = treeChanged(plan)
 		}
 		opened, err := prepareNode(ctx, plan, execution)
 		if err != nil {
@@ -441,7 +440,7 @@ func openNode(
 				// family or a complete folder family. Keep current shards until
 				// publication.
 				removeDamagedFamilyManifest(ctx, plan, err)
-				slog.Warn("Index damage detected; rebuilding the corpus", "root", plan.root, "error", err)
+				slog.Warn("Index damage detected; rebuilding the corpus", "root", plan.displayRoot, "error", err)
 			}
 			continue
 		case retry:
@@ -477,20 +476,20 @@ func openNode(
 func removeDamagedVectors(ctx context.Context, plan node) {
 	build, ok, err := buildLock.try(plan.cacheDir, lockExclusive)
 	if err != nil || !ok {
-		slog.Debug("Kept the damaged vector index", "root", plan.root, "cause", "a build runs", "error", err)
+		slog.Debug("Kept the damaged vector index", "root", plan.displayRoot, "reason", "a build runs", "error", err)
 		return
 	}
 	defer build.release()
 	pub, _, err := corpusLock.waitExisting(build.held(ctx), plan.cacheDir, lockExclusive)
 	if err != nil {
-		slog.Debug("Kept the damaged vector index", "root", plan.root, "error", err)
+		slog.Debug("Kept the damaged vector index", "root", plan.displayRoot, "error", err)
 		return
 	}
 	defer pub.release()
 	removeJoinedGeneration(plan.cacheDir)
 	archiveSupersededUnits(plan.indexDir)
 	removeSemanticGenerationsExcept(plan.indexDir)
-	slog.Warn("Vector index damage detected; rebuilding the vectors", "root", plan.root)
+	slog.Warn("Vector index damage detected; rebuilding the vectors", "root", plan.displayRoot)
 }
 
 // removeDamagedFamilyManifest removes the family manifest that a damaged read
@@ -506,14 +505,14 @@ func removeDamagedFamilyManifest(ctx context.Context, plan node, err error) {
 	}
 	pub, _, err := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 	if err != nil {
-		slog.Debug("Kept the family manifest of the damaged index", "root", plan.root, "error", err)
+		slog.Debug("Kept the family manifest of the damaged index", "root", plan.displayRoot, "error", err)
 		return
 	}
 	defer pub.release()
-	// A publish writes a new file and renames it; the time also covers a
-	// reused inode.
+	// A publish writes a new file and renames it; the stamp (fileStamp) also
+	// covers a reused inode.
 	current, err := os.Stat(filepath.Join(plan.indexDir, familyManifestFile))
-	if err == nil && os.SameFile(current, damage.manifest) && current.ModTime().Equal(damage.manifest.ModTime()) {
+	if err == nil && current.Size() == damage.manifest.Size() && fileStampOf(current) == fileStampOf(damage.manifest) {
 		removeFamilyManifest(plan.indexDir)
 	}
 }
@@ -579,18 +578,11 @@ type nodeOpenError struct {
 
 func (e *nodeOpenError) Error() string { return e.err.Error() }
 
-// asNodeFailure marks err as a failure of one node. A cancellation and
-// an environment failure (environmentFailure) stay as they are and end the
-// command.
+// asNodeFailure marks err as a failure of one node. An error that ends the
+// command (commandStop) returns as the error that ends it.
 func asNodeFailure(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return err
-	}
-	if interruptedChild(err) {
-		return context.Canceled
-	}
-	if environmentFailure(err) {
-		return err
+	if stop := commandStop(ctx, err); stop != nil {
+		return stop
 	}
 	return &nodeOpenError{err: err}
 }
@@ -609,6 +601,28 @@ func environmentFailure(err error) bool {
 		return true
 	}
 	return outOfFileDescriptors(err) || errors.Is(err, errInvariant)
+}
+
+// canceled reports a command that a cancel ends: its context ended, or a
+// terminal signal stopped a Git child (interruptedChild). Such a node writes
+// no warning.
+func canceled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || interruptedChild(err)
+}
+
+// commandStop returns the error that ends the command, or nil when err fails
+// one node. A cancel gives the context error (context.Canceled for a stopped
+// child); an environment failure (environmentFailure) gives err.
+func commandStop(ctx context.Context, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case interruptedChild(err):
+		return context.Canceled
+	case environmentFailure(err):
+		return err
+	}
+	return nil
 }
 
 // servesStale reports whether a node whose update failed with err serves its
@@ -722,45 +736,55 @@ func searchNodes[T any](
 // warnSkippedNode writes the one warning of a node that the search skips. A
 // cancellation is silent.
 func warnSkippedNode(ctx context.Context, root string, err error) {
-	if ctx.Err() != nil || interruptedChild(err) {
-		slog.Debug("search node failed after cancellation", "root", root, "error", err)
+	if canceled(ctx, err) {
+		slog.Debug("Search node failed after a cancel", "root", root, "error", err)
 		return
 	}
-	if warned, ok := ctx.Value(skippedNodesKey{}).(*skippedNodes); ok && !warned.first(root) {
+	if !warnOnce(ctx, "skipped node", root) {
 		return
 	}
 	cause := strings.ReplaceAll(strings.TrimPrefix(formatCLIError(err), "seek: "), "\n", "; ")
 	slog.Warn("Skipped a search node; its results are missing", "root", root, "cause", cause)
 }
 
-// skippedNodes holds the roots that one command already warned about. The
-// operand resolver, the walks, and the node search can meet one failed node,
-// and it gets one warning. The registry keys each root by its file identity,
-// so two spellings of one directory are one root.
-type skippedNodes struct {
-	mu    sync.Mutex
-	roots map[string]struct{}
+// commandWarnings holds the warnings that one command already wrote, by kind
+// and by the file identity of a root, so two spellings of one folder are one
+// key. The operand resolver, the walks, the node search, and the lexical and
+// semantic builds can meet one failure, and it gets one warning.
+//
+// Per-command facts live in context values that the command sets before any
+// node goroutine starts; per-process pure facts are sync.OnceValue(s) or
+// commandMemo; a model fact belongs to the model value.
+type commandWarnings struct {
+	mu   sync.Mutex
+	seen map[[2]string]struct{}
 }
 
-type skippedNodesKey struct{}
+type commandWarningsKey struct{}
 
-// withSkippedNodes gives the command's context its warning registry.
-func withSkippedNodes(ctx context.Context) context.Context {
-	return context.WithValue(ctx, skippedNodesKey{}, &skippedNodes{roots: make(map[string]struct{})})
+// withCommandWarnings gives the command's context its warning registry.
+func withCommandWarnings(ctx context.Context) context.Context {
+	return context.WithValue(ctx, commandWarningsKey{}, &commandWarnings{seen: make(map[[2]string]struct{})})
 }
 
-// first records root and reports whether it is new.
-func (nodes *skippedNodes) first(root string) bool {
+// warnOnce reports whether this command has not yet warned for kind and
+// root, and records it. With no registry (a direct call in a test) it reports
+// true.
+func warnOnce(ctx context.Context, kind, root string) bool {
+	warnings, ok := ctx.Value(commandWarningsKey{}).(*commandWarnings)
+	if !ok {
+		return true
+	}
 	key := canonicalCorpusPath(root)
 	if identity, err := filesystemIdentity(key); err == nil {
 		key = identity
 	}
-	nodes.mu.Lock()
-	defer nodes.mu.Unlock()
-	if _, seen := nodes.roots[key]; seen {
+	warnings.mu.Lock()
+	defer warnings.mu.Unlock()
+	if _, seen := warnings.seen[[2]string{kind, key}]; seen {
 		return false
 	}
-	nodes.roots[key] = struct{}{}
+	warnings.seen[[2]string{kind, key}] = struct{}{}
 	return true
 }
 
@@ -892,7 +916,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	case node.indexState == corpusStale:
 		// The build failed or a peer builds: the prior index holds no
 		// captured state, so no bound vectors either.
-		slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", "the index is not current")
+		slog.Debug("Vectors unavailable", "root", plan.displayRoot, "reason", "the index is not current")
 	case node.version != nil:
 		state, source, ok = node.version()
 	}
@@ -903,7 +927,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 		// The tree changed again after the retry's capture, as a file
 		// written on each save does. The node serves its text with no
 		// vectors, as a stale index does.
-		slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", "the tree changed again")
+		slog.Debug("Vectors unavailable", "root", plan.displayRoot, "reason", "the tree changed again")
 		ok = false
 	}
 	if ok {
@@ -937,7 +961,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 			err = errors.New("no bound generation")
 		}
 		if err != nil {
-			slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", err)
+			slog.Debug("Vectors unavailable", "root", plan.displayRoot, "error", err)
 			if generation != nil {
 				_ = generation.Close()
 			}
@@ -977,11 +1001,9 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	if generation != nil {
 		group.Go(func() error {
 			hits, scanErr := scanNode(groupCtx, node, qp, generation, execution, selection)
-			if scanErr != nil && groupCtx.Err() == nil {
-				// The model failed: the node gives its lexical hits, and the
-				// model stages fall back to strict order.
-				slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", scanErr)
-				execution.model.recordFault(scanErr)
+			// The model failed: the node gives its lexical hits, and the
+			// model stages fall back to strict order.
+			if scanErr != nil && execution.semanticDegraded(groupCtx, plan.displayRoot, "Vectors unavailable", scanErr) {
 				return nil
 			}
 			semanticHits = hits
@@ -992,9 +1014,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	if overlay != nil && len(overlay.rows) > 0 {
 		group.Go(func() error {
 			hits, scanErr := scanOverlay(groupCtx, qp, overlay, execution, selection)
-			if scanErr != nil && groupCtx.Err() == nil {
-				slog.Debug("overlay vectors unavailable", "root", plan.displayRoot, "cause", scanErr)
-				execution.model.recordFault(scanErr)
+			if scanErr != nil && execution.semanticDegraded(groupCtx, plan.displayRoot, "Overlay vectors unavailable", scanErr) {
 				return nil
 			}
 			overlayHits = hits
@@ -1360,11 +1380,9 @@ func rankModelQuery(ctx context.Context, hits []nodeHit, qp queryPlan, execution
 			"empty_score", prepared.emptyScore)
 		return accepted, nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
+	if !execution.semanticDegraded(ctx, "", "Model stages failed; using strict order", err) {
+		return nil, ctx.Err()
 	}
-	slog.Debug("Model stages failed; using strict order", "provider", semanticProviderName(), "error", err)
-	execution.model.recordFault(err)
 	var strict []nodeHit
 	for _, hit := range merged {
 		if hit.strict {

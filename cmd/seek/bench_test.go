@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ func BenchmarkComputeStateHash_Small(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		computeStateHash(input)
+		newStateHash("seek-git-state-v3").add(input).hex(8)
 	}
 }
 
@@ -61,7 +62,7 @@ func BenchmarkComputeStateHash_Dirty(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		computeStateHash(input)
+		newStateHash("seek-git-state-v3").add(input).hex(8)
 	}
 }
 
@@ -1364,7 +1365,7 @@ func BenchmarkFolderCorpus_DirtyReindexPhases_1File(b *testing.B) {
 			}
 			copyBenchmarkIndexFiles(b, templatePaths, indexDir)
 			b.StartTimer()
-			if _, err := indexDeltaDocuments(indexDir, repoName, plan.root, changedDocs, indexParallelism(), changedPaths); err != nil {
+			if _, err := indexDeltaDocuments(indexDir, repoName, plan.root, changedDocs, runtime.GOMAXPROCS(0), changedPaths); err != nil {
 				b.Fatalf("index delta documents with base shard: %v", err)
 			}
 			b.StopTimer()
@@ -2301,7 +2302,7 @@ func BenchmarkGC_DryRun_Render_N20(b *testing.B) {
 		b.Fatal(err)
 	}
 	// A dry run records no size (runGCCommandCmd).
-	evict, err := planCorpusEviction(root, entries, false, nil, false)
+	evict, _, err := planCorpusEviction(root, entries, false, nil, false)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -2615,12 +2616,12 @@ func indexUncommittedForBench(ctx context.Context, repoDir string, store corpusS
 	// The bench does not write the family manifest (.family-v1) between
 	// rounds, and no other process changes the family, so it passes
 	// familyIntact as true.
-	delta, stage, prebuildErr, err := prepareUncommitted(ctx, repoDir, store, cachedState, true, state, indexParallelism())
+	delta, stage, prebuildErr, err := prepareUncommitted(ctx, repoDir, store, cachedState, true, state, runtime.GOMAXPROCS(0))
 	if err := errors.Join(prebuildErr, err); err != nil {
 		return err
 	}
 	if stage != nil {
 		defer stage.discard()
 	}
-	return indexUncommitted(ctx, repoDir, store, state, preState, indexParallelism(), stage, delta)
+	return indexUncommitted(ctx, repoDir, store, state, preState, runtime.GOMAXPROCS(0), stage, delta)
 }

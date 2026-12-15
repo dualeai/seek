@@ -1,0 +1,261 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// cacheTempInfix joins the name of a cache file and the random part of its
+// temporary file: <name>.tmp-<random> (writeCacheFileAtomic). The collector
+// reads that one shape (cacheTempBase).
+const cacheTempInfix = ".tmp-"
+
+// publishMode is how writeCacheFileAtomic puts a written file in place.
+type publishMode uint8
+
+const (
+	// publishReplace renames the file over any file at the name.
+	publishReplace publishMode = iota
+	// publishIfAbsent links the file to the name only when the name does
+	// not exist. Else the error wraps fs.ErrExist, and the file at the name
+	// stays.
+	publishIfAbsent
+)
+
+// writeCacheFileAtomic writes dir/name through a temporary file of its own,
+// dir/<name>.tmp-<random>. write fills it. Then the file gets mode perm under
+// any umask (os.CreateTemp applies the umask), closes, and mode puts it in
+// place. A failed step removes the temporary file, and publishIfAbsent
+// removes it after the link. Two writers never share a temporary file, so a
+// writer needs no lock to publish a whole file, and a reader sees the old file
+// or a whole new one.
+//
+// It does not sync. A file that a later process trusts with no check that
+// fails closed syncs in write (syncFileBarrier) before the publish. Every
+// other cache file has a check that rebuilds it.
+func writeCacheFileAtomic(dir, name string, perm os.FileMode, mode publishMode, write func(*os.File) error) error {
+	tmp, err := os.CreateTemp(dir, name+cacheTempInfix+"*")
+	if err != nil {
+		return err
+	}
+	err = errors.Join(write(tmp), tmp.Chmod(perm), tmp.Close())
+	if err == nil {
+		publish := os.Rename
+		if mode == publishIfAbsent {
+			publish = os.Link
+		}
+		err = publish(tmp.Name(), filepath.Join(dir, name))
+	}
+	if err != nil || mode == publishIfAbsent {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
+}
+
+// writeCacheFile writes value to dir/name with mode 0600 (writeCacheFileAtomic).
+// Only the cache owner reads the cache.
+func writeCacheFile(dir, name, value string) error {
+	return writeCacheFileAtomic(dir, name, 0o600, publishReplace, func(f *os.File) error {
+		_, err := f.WriteString(value)
+		return err
+	})
+}
+
+// readCacheFile reads small cached text and removes outer white space.
+func readCacheFile(dir, name string) string {
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// removeCacheFile removes dir/name (best effort). The collector removes a
+// temporary file that a killed writer left (cacheTempBase).
+func removeCacheFile(dir, name string) { _ = os.Remove(filepath.Join(dir, name)) }
+
+// cacheTempBase gives the name of the file whose temporary file is name.
+func cacheTempBase(name string) (string, bool) {
+	base, _, ok := strings.Cut(name, cacheTempInfix)
+	return base, ok
+}
+
+// touchCacheMarker sets the modification time of the empty marker at path to
+// now, the time of use that the eviction reads, and makes the marker when it
+// is missing. An empty file is whole when it exists, so it needs no temporary
+// file.
+func touchCacheMarker(path string) error {
+	now := time.Now()
+	err := os.Chtimes(path, now, now)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// mkdirCache makes dir with mode perm, and fixes the mode of a folder that
+// exists with another mode. It checks first, so a warm start writes no
+// metadata.
+func mkdirCache(dir string, perm os.FileMode) error {
+	if err := os.MkdirAll(dir, perm); err != nil {
+		return err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != perm {
+		return os.Chmod(dir, perm)
+	}
+	return nil
+}
+
+// fileStamp is a file as one stat saw it. A later stat that finds the same
+// device, inode, mtime, and ctime (and the same size, which the caller keeps)
+// sees the same file: a write, a truncate, a chmod, a link, or a rename over
+// the path changes one of them, and a user process cannot set the ctime back.
+// The semantic manifest stores it as "check": the JSON names stay.
+type fileStamp struct {
+	Device  uint64 `json:"device"`
+	Inode   uint64 `json:"inode"`
+	MtimeNs int64  `json:"mtime_ns"`
+	CtimeNs int64  `json:"ctime_ns"`
+}
+
+// fileStampOf gives the stamp of info.
+func fileStampOf(info os.FileInfo) fileStamp {
+	device, inode, mtime := fileInfoIdentity(info)
+	return fileStamp{
+		Device:  device,
+		Inode:   inode,
+		MtimeNs: mtime,
+		CtimeNs: statCtimeNano(*info.Sys().(*syscall.Stat_t)),
+	}
+}
+
+// fileStampName names a file as one stat saw it: a hash of its size and its
+// fileStamp. A cache file that trusts another file by its stat carries this
+// name (an installed asset's marker, a private Git index copy).
+func fileStampName(info os.FileInfo) string {
+	s := fileStampOf(info)
+	return newCacheKey("seek-file-stamp-v1").addUint(uint64(info.Size()), s.Device, s.Inode, uint64(s.MtimeNs), uint64(s.CtimeNs)).hex(16)
+}
+
+// lstatRegular returns the stat of path when it is a regular file; it follows
+// no symbolic link.
+func lstatRegular(path string) (os.FileInfo, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	return info, true
+}
+
+// openRegularCacheFile opens path when it is a regular file, and fails when
+// path is a symbolic link or the file changes between the check and the open.
+func openRegularCacheFile(path string) (*os.File, error) {
+	info, ok := lstatRegular(path)
+	if !ok {
+		return nil, fmt.Errorf("%s is missing or not a regular file", path)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		_ = file.Close()
+		return nil, fmt.Errorf("%s changed while opening", path)
+	}
+	return file, nil
+}
+
+// decodeStrictJSON decodes content into v and fails on an unknown field, a
+// duplicate key, or bytes after the value. A cache record that holds one entry
+// per file decodes with json.Unmarshal instead: this check is a second full
+// pass.
+func decodeStrictJSON(content []byte, v any) error {
+	if err := validateJSONFields(json.NewDecoder(bytes.NewReader(content))); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return err
+	}
+	return requireJSONEOF(decoder)
+}
+
+func validateJSONFields(decoder *json.Decoder) error {
+	if err := validateJSONValue(decoder); err != nil {
+		return err
+	}
+	return requireJSONEOF(decoder)
+}
+
+// validateJSONValue reads one JSON value and rejects an object with a
+// duplicate key. Decoder.Token returns an error for a token out of place. So a
+// value never starts with a closing delimiter, and an object key is always a
+// string. The token after the last member or element closes its object or
+// array.
+func validateJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	switch token {
+	case json.Delim('{'):
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			nameToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			name, _ := nameToken.(string)
+			if _, exists := seen[name]; exists {
+				return fmt.Errorf("duplicate JSON field %q", name)
+			}
+			seen[name] = struct{}{}
+			if err := validateJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return fmt.Errorf("JSON object is not closed")
+		}
+	case json.Delim('['):
+		for decoder.More() {
+			if err := validateJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return fmt.Errorf("JSON array is not closed")
+		}
+	}
+	return nil
+}
+
+func requireJSONEOF(decoder *json.Decoder) error {
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return fmt.Errorf("JSON has trailing data")
+		}
+		return err
+	}
+	return nil
+}

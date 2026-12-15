@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"runtime"
 	"testing"
 )
 
@@ -20,7 +21,7 @@ func TestLargeDocumentKeepsContentAndSymbolSearch(t *testing.T) {
 	documents := make(chan fileContent, 1)
 	documents <- fileContent{name: "large.go", content: content}
 	close(documents)
-	indexed, err := indexDocuments(t.Context(), indexDir, "large-quality", t.TempDir(), documents, indexParallelism())
+	indexed, err := indexDocuments(t.Context(), indexDir, "large-quality", t.TempDir(), documents, runtime.GOMAXPROCS(0))
 	if err != nil || !indexed {
 		t.Fatalf("index large document: indexed=%t error=%v", indexed, err)
 	}

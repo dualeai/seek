@@ -431,7 +431,7 @@ func TestShouldRunOpportunisticGC(t *testing.T) {
 func TestBadProviderPinOnlyStopsCommandsThatUseTheModel(t *testing.T) {
 	// A typo in SEEK_PROVIDER stops a search that would use the model, and
 	// does not stop commands that never read the setting.
-	t.Setenv(lateOnProviderEnv, "gpu")
+	t.Setenv(envProvider, "gpu")
 	// Each command also has a bad argument that fails after the provider
 	// check, so the error tells which check stopped it first.
 	for _, test := range []struct {
@@ -439,7 +439,7 @@ func TestBadProviderPinOnlyStopsCommandsThatUseTheModel(t *testing.T) {
 		args []string
 		want string
 	}{
-		{name: "search", args: []string{"-n", "-5", "needle"}, want: lateOnProviderEnv + ` is "gpu"`},
+		{name: "search", args: []string{"-n", "-5", "needle"}, want: envProvider + `="gpu"`},
 		{name: "lexical only", args: []string{"--lexical-only", "-n", "-5", "needle"}, want: "--limit must be"},
 		{name: "subcommand", args: []string{"gc", "--sort=bogus"}, want: "--sort must be"},
 	} {

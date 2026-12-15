@@ -51,7 +51,10 @@ const (
 )
 
 // shardLengthStats are the counts of one shard that Zoekt's average reads,
-// keyed by the shard file's size, mtime and inode.
+// keyed by the shard file's size, mtime and inode. The key has no ctime, so it
+// is not a fileStamp: a delta links each kept shard into its build folder and
+// the discard unlinks it, and a link or an unlink changes the ctime. A ctime
+// key would count every shard again after each delta.
 type shardLengthStats struct {
 	Size    int64  `json:"size"`
 	MtimeNS int64  `json:"mtime_ns"`
@@ -240,7 +243,7 @@ func (record *shardStatsRecord) save(live []string) {
 	}
 	data, err := json.Marshal(kept)
 	if err == nil {
-		err = writeSharedCacheFile(filepath.Dir(record.path), filepath.Base(record.path), string(data))
+		err = writeCacheFile(filepath.Dir(record.path), filepath.Base(record.path), string(data))
 	}
 	if err != nil {
 		slog.Debug("Failed to write the BM25 shard record", "path", record.path, "error", err)

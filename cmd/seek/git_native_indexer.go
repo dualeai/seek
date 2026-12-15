@@ -79,7 +79,7 @@ func streamNativeGitDocuments(
 		}
 
 		headBranch := []string{"HEAD"}
-		err = readNativeGitTree(ctx, repoDir, snapshot, func(entries []gitTreeEntry) error {
+		err = readNativeGitTree(ctx, repoDir, snapshot, false, func(entries []gitTreeEntry) error {
 			blobs := make([]gitTreeEntry, 0, len(entries))
 			for _, entry := range entries {
 				if entry.mode != "160000" {

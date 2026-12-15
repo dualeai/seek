@@ -143,7 +143,6 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 	setTestUserCache(t)
 
 	paths := fakeGitPathsForPlanTest(t, root)
-	state := repoState{HeadSHA: "abc", RawOutput: "# branch.oid abc\x00"}
 	info, err := os.Stat(root)
 	if err != nil {
 		t.Fatal(err)
@@ -158,8 +157,6 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 		t.Fatalf("plan folder corpus before upgrade: %v", err)
 	}
 	optionsBefore := indexOptionsHash()
-	gitStateBefore := gitCorpusStateHash(paths, state)
-	folderStateBefore := finishFolderStateHash(newFolderStateHasher(folderBefore))
 
 	original := zoektCompatibilityVersion
 	zoektCompatibilityVersion = original + "-upgrade-test"
@@ -182,10 +179,8 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 		{"index options hash", optionsBefore, indexOptionsHash()},
 		{"Git corpus ID", string(gitBefore.id), string(gitAfter.id)},
 		{"Git cache directory", gitBefore.cacheDir, gitAfter.cacheDir},
-		{"Git state hash", gitStateBefore, gitCorpusStateHash(paths, state)},
 		{"folder corpus ID", string(folderBefore.id), string(folderAfter.id)},
 		{"folder cache directory", folderBefore.cacheDir, folderAfter.cacheDir},
-		{"folder state hash", folderStateBefore, finishFolderStateHash(newFolderStateHasher(folderAfter))},
 	}
 	for _, check := range checks {
 		if check.before == check.after {
@@ -194,10 +189,10 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 	}
 }
 
-// TestGitCorpusFingerprint_ChangesWithGitIdentity checks that the
-// fingerprint follows the file identity of the Git common dir. Another
-// directory changes it; another path to the same directory does not.
-func TestGitCorpusFingerprint_ChangesWithGitIdentity(t *testing.T) {
+// TestGitCorpusStateHash_ChangesWithGitIdentity checks that the state hash
+// follows the file identity of the Git common dir. Another directory changes
+// it; another path to the same directory does not.
+func TestGitCorpusStateHash_ChangesWithGitIdentity(t *testing.T) {
 	root := t.TempDir()
 	state := repoState{HeadSHA: "abc", RawOutput: "# branch.oid abc\x00"}
 	paths := fakeGitPathsForPlanTest(t, root)
@@ -212,12 +207,12 @@ func TestGitCorpusFingerprint_ChangesWithGitIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := gitCorpusFingerprint(paths, state)
-	if gitCorpusFingerprint(other, state) == first {
-		t.Fatal("expected git corpus fingerprint to include the Git common dir identity")
+	first := gitCorpusStateHash(paths, state)
+	if gitCorpusStateHash(other, state) == first {
+		t.Fatal("expected the Git state hash to include the Git common dir identity")
 	}
-	if gitCorpusFingerprint(alias, state) != first {
-		t.Fatal("expected git corpus fingerprint to ignore the path to the Git common dir")
+	if gitCorpusStateHash(alias, state) != first {
+		t.Fatal("expected the Git state hash to ignore the path to the Git common dir")
 	}
 }
 
@@ -560,8 +555,7 @@ func TestPlanCorpora_GitDirectoryOperandDiscoversSubmoduleGitlink(t *testing.T) 
 	gitRunIn(t, currentRepo, "commit", "-m", "add scope")
 
 	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n")
-	gitRunIn(t, currentRepo, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, filepath.Join("scope", "sub"))
-	gitRunIn(t, currentRepo, "commit", "-m", "add submodule")
+	addTestSubmodule(t, currentRepo, subSrc, filepath.Join("scope", "sub"))
 	submoduleRoot := filepath.Join(scope, "sub")
 
 	plans, err := planCorpora(context.Background(), []string{scope})

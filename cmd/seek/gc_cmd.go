@@ -45,7 +45,7 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		if err != nil {
 			return fmt.Errorf("enumerate corpora: %w", err)
 		}
-		evict, err := planCorpusEviction(cacheRoot, entries, opts.all, nil, false)
+		evict, _, err := planCorpusEviction(cacheRoot, entries, opts.all, nil, false)
 		if err != nil {
 			return fmt.Errorf("compute the cache budget: %w", err)
 		}
@@ -63,8 +63,8 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 	}
 	if cacheOnNetworkFS() {
 		slog.Warn(
-			"seek cache on network filesystem; gc disabled. "+gcLocalCacheHint,
-			"cache_root", cacheRoot,
+			"Seek cache is on a network file system; gc disabled. "+gcLocalCacheHint,
+			"path", cacheRoot,
 		)
 		return nil
 	}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -23,14 +22,14 @@ import (
 	"github.com/sourcegraph/zoekt/index"
 )
 
-func TestComputeStateHash_DifferentInputs(t *testing.T) {
-	h1 := computeStateHash("# branch.oid abc123\n")
-	h2 := computeStateHash("# branch.oid def456\n")
+func TestStateHash_DifferentInputs(t *testing.T) {
+	h1 := stateHashOf("# branch.oid abc123\n")
+	h2 := stateHashOf("# branch.oid def456\n")
 	if h1 == h2 {
 		t.Error("expected different hashes for different HEAD SHAs")
 	}
 
-	h3 := computeStateHash("# branch.oid abc123\n1 .M N... 100644 100644 100644 abc def file.go\x00")
+	h3 := stateHashOf("# branch.oid abc123\n1 .M N... 100644 100644 100644 abc def file.go\x00")
 	if h1 == h3 {
 		t.Error("expected different hashes for different status outputs")
 	}
@@ -213,15 +212,6 @@ func TestExtractV2Path(t *testing.T) {
 	}
 }
 
-func TestIndexParallelism_IsGOMAXPROCS(t *testing.T) {
-	// Set the Go CPU limit to a known value: the index uses all of it.
-	previous := runtime.GOMAXPROCS(3)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	if p := indexParallelism(); p != 3 {
-		t.Errorf("parallelism=%d, want the Go CPU limit 3", p)
-	}
-}
-
 // --- State file tests ---
 
 func TestStateFile_Roundtrip(t *testing.T) {
@@ -249,10 +239,9 @@ func TestStateFile_WriteRemovesTmp(t *testing.T) {
 	if err := writeStateFile(dir, "test"); err != nil {
 		t.Fatalf("writeStateFile: %v", err)
 	}
-	// .state.tmp should not exist after successful atomic write (rename removes
-	// it)
-	if _, err := os.Stat(filepath.Join(dir, ".state.tmp")); !os.IsNotExist(err) {
-		t.Error("expected .state.tmp to not exist after successful write")
+	// The rename publishes the temporary file, so none stays.
+	if left, _ := filepath.Glob(filepath.Join(dir, stateFile+cacheTempInfix+"*")); len(left) != 0 {
+		t.Errorf("expected no temporary file after a successful write, got %v", left)
 	}
 	// .state should exist
 	if _, err := os.Stat(filepath.Join(dir, stateFile)); err != nil {
@@ -262,17 +251,12 @@ func TestStateFile_WriteRemovesTmp(t *testing.T) {
 
 func TestStateFile_Delete(t *testing.T) {
 	dir := t.TempDir()
-	// Write both files
 	_ = os.WriteFile(filepath.Join(dir, stateFile), []byte("x"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, ".state.tmp"), []byte("y"), 0o644)
 
 	deleteStateFiles(dir)
 
 	if _, err := os.Stat(filepath.Join(dir, stateFile)); !os.IsNotExist(err) {
 		t.Error("expected .state to be deleted")
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".state.tmp")); !os.IsNotExist(err) {
-		t.Error("expected .state.tmp to be deleted")
 	}
 }
 
@@ -712,42 +696,6 @@ func TestStateFile_ReadOnlyDir(t *testing.T) {
 	err := writeStateFile(roDir, "test")
 	if err == nil {
 		t.Error("expected error writing to read-only directory")
-	}
-}
-
-// TestWriteCacheFileFromFailedWrite checks that a failed write keeps the old
-// record and removes the temporary file.
-func TestWriteCacheFileFromFailedWrite(t *testing.T) {
-	dir := t.TempDir()
-	if err := writeStateFile(dir, "old"); err != nil {
-		t.Fatal(err)
-	}
-	failed := errors.New("write failed")
-	err := writeCacheFileFrom(dir, stateFile, func(w io.Writer) error {
-		_, _ = io.WriteString(w, "partial")
-		return failed
-	})
-	if !errors.Is(err, failed) {
-		t.Fatalf("err=%v, want the write error", err)
-	}
-	if got := readStateFile(dir); got != "old" {
-		t.Fatalf("state=%q after a failed write, want the old record", got)
-	}
-	if _, err := os.Stat(filepath.Join(dir, stateFile+cacheTmpSuffix)); !os.IsNotExist(err) {
-		t.Fatalf("the temporary file remains after a failed write: %v", err)
-	}
-}
-
-func TestComputeStateHash_VersionPrefix(t *testing.T) {
-	// Guard against an accidental stateVersion change. A new version
-	// invalidates all user caches, so the change must be intentional.
-	if stateVersion != "v6\x00" {
-		t.Errorf("stateVersion changed unexpectedly: got %q, want %q — update this test if intentional", stateVersion, "v6\x00")
-	}
-
-	h := computeStateHash("# branch.oid abc123\n")
-	if len(h) != 16 {
-		t.Errorf("expected 16-char hex hash, got %d chars: %q", len(h), h)
 	}
 }
 
@@ -1705,7 +1653,7 @@ func TestRepoStateFingerprint_ExistingFileAffectsFingerprint(t *testing.T) {
 	if fp == state.RawOutput {
 		t.Fatal("expected existing file metadata to contribute to fingerprint")
 	}
-	if computeStateHash(fp) == computeStateHash(state.RawOutput) {
+	if stateHashOf(fp) == stateHashOf(state.RawOutput) {
 		t.Fatal("expected existing file metadata to affect the state hash")
 	}
 }
@@ -1784,7 +1732,7 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 	}
 	fp := repoStateFingerprint(dir, state)
 
-	h := computeStateHash(fp)
+	h := stateHashOf(fp)
 	if len(h) != 16 {
 		t.Errorf("expected 16-char hash, got %d", len(h))
 	}
@@ -1924,17 +1872,17 @@ func TestRepoStateFingerprint_EmptyFileName(t *testing.T) {
 	if fp == "" {
 		t.Fatal("expected non-empty fingerprint")
 	}
-	h := computeStateHash(fp)
+	h := stateHashOf(fp)
 	if len(h) != 16 {
 		t.Errorf("expected 16-char hash, got %d", len(h))
 	}
 }
 
 // ---------------------------------------------------------------------------
-// computeStateHash representative-input tests
+// state hash representative-input tests
 // ---------------------------------------------------------------------------
 
-func TestComputeStateHash_RepresentativeInputs(t *testing.T) {
+func TestStateHash_RepresentativeInputs(t *testing.T) {
 	inputs := []string{
 		"",
 		"short",
@@ -1944,24 +1892,24 @@ func TestComputeStateHash_RepresentativeInputs(t *testing.T) {
 		"unicode: 日本語テスト",
 	}
 	for _, input := range inputs {
-		h := computeStateHash(input)
+		h := stateHashOf(input)
 		if len(h) != 16 {
-			t.Errorf("computeStateHash(%q): expected 16 chars, got %d", input[:min(len(input), 20)], len(h))
+			t.Errorf("stateHashOf(%q): expected 16 chars, got %d", input[:min(len(input), 20)], len(h))
 		}
 		// The same input gives the same output.
-		h2 := computeStateHash(input)
+		h2 := stateHashOf(input)
 		if h != h2 {
-			t.Errorf("computeStateHash not deterministic for input len=%d", len(input))
+			t.Errorf("stateHashOf not deterministic for input len=%d", len(input))
 		}
 	}
 }
 
-// TestComputeStateHash_NulBytesInInput verifies that NUL bytes (used as
+// TestStateHash_NulBytesInInput verifies that NUL bytes (used as
 // separators in fingerprints) don't cause truncation or corruption.
-func TestComputeStateHash_NulBytesInInput(t *testing.T) {
-	h1 := computeStateHash("before\x00after")
-	h2 := computeStateHash("before\x00different")
-	h3 := computeStateHash("before")
+func TestStateHash_NulBytesInInput(t *testing.T) {
+	h1 := stateHashOf("before\x00after")
+	h2 := stateHashOf("before\x00different")
+	h3 := stateHashOf("before")
 	if h1 == h2 {
 		t.Error("different content after NUL should produce different hash")
 	}
@@ -2452,58 +2400,6 @@ func getInode(t *testing.T, path string) uint64 {
 		t.Fatalf("fi.Sys() is not *syscall.Stat_t")
 	}
 	return stat.Ino
-}
-
-// TestWriteSharedCacheFileConcurrentWriters writes one record from 800
-// goroutines (16 values, 50 writers each), as processes with a shared lock
-// do. Every write succeeds, the record is the whole value of one writer, and
-// no temp file stays.
-func TestWriteSharedCacheFileConcurrentWriters(t *testing.T) {
-	dir := t.TempDir()
-	values := make(map[string]bool, 16)
-	var wait sync.WaitGroup
-	errs := make(chan error, 16*50)
-	for index := range 16 {
-		value := strings.Repeat(fmt.Sprint(index%10), 1+index*97)
-		values[value] = true
-		for range 50 {
-			wait.Go(func() { errs <- writeSharedCacheFile(dir, bm25StatsFile, value) })
-		}
-	}
-	wait.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("a concurrent write failed: %v", err)
-		}
-	}
-	got, err := os.ReadFile(filepath.Join(dir, bm25StatsFile))
-	if err != nil || !values[string(got)] {
-		t.Fatalf("record is not one whole value: %d bytes, err %v", len(got), err)
-	}
-	if left, _ := filepath.Glob(filepath.Join(dir, bm25StatsFile+sharedTmpInfix+"*")); len(left) != 0 {
-		t.Fatalf("temp files left: %v", left)
-	}
-}
-
-// TestWriteSharedCacheFileModeUnderNarrowUmask writes a record under a umask
-// that removes the owner write bit. The record still has mode 0600, so the
-// owner can replace it. The test is not parallel, because the umask is a
-// process setting.
-func TestWriteSharedCacheFileModeUnderNarrowUmask(t *testing.T) {
-	dir := t.TempDir()
-	old := syscall.Umask(0o277)
-	t.Cleanup(func() { syscall.Umask(old) })
-	if err := writeSharedCacheFile(dir, corpusSizeFile, "1"); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(filepath.Join(dir, corpusSizeFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("record mode %#o, want 0600", info.Mode().Perm())
-	}
 }
 
 // TestPartialPrebuildKeepsADamagedFamilyUnnamed gives a Git node a dirty file

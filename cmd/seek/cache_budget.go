@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -30,7 +29,6 @@ import (
 // evicts the unit-store segments and then the least recently used corpora that
 // it did not use, until the cache fits again.
 const (
-	envCacheBudget = "SEEK_CACHE_BUDGET"
 	// corpusSizeFile is the ledger entry of one corpus: its bytes on disk.
 	corpusSizeFile = ".size"
 	// zoektIndexRatio is the measured ratio of Zoekt index bytes to indexed
@@ -98,10 +96,10 @@ func cacheVolume(dir string) (capacity, free int64, err error) {
 // the 5 % free-space floor sets. cacheBudget calls corpora only when the volume
 // formula needs the corpora total.
 func cacheBudget(cacheRoot string, corpora func() int64) (budget int64, freeBound bool, err error) {
-	if value := os.Getenv(envCacheBudget); value != "" {
+	if value := strings.TrimSpace(os.Getenv(envCacheBudget)); value != "" {
 		budget, err := parseByteSize(value)
 		if err != nil {
-			return 0, false, fmt.Errorf("%s: %w", envCacheBudget, err)
+			return 0, false, envError(envCacheBudget, value, err)
 		}
 		return budget, false, nil
 	}
@@ -175,7 +173,7 @@ func corpusSize(dir string, record bool) int64 {
 func recordCorpusSize(dir string) int64 {
 	total := corpusDirSize(dir)
 	info, statErr := os.Stat(dir)
-	_ = writeSharedCacheFile(dir, corpusSizeFile, strconv.FormatInt(total, 10))
+	_ = writeCacheFile(dir, corpusSizeFile, strconv.FormatInt(total, 10))
 	if _, ok := readUsedAt(dir); !ok && statErr == nil {
 		_ = os.Chtimes(dir, info.ModTime(), info.ModTime())
 	}
@@ -222,20 +220,39 @@ func checkCacheBudget(ctx context.Context, plans []node, vectors bool) error {
 }
 
 // corporaBytes is the ledger total of every corpus plus the unit-store
-// segments. A corpora tree that cannot be listed counts 0.
+// segments (cacheUsage). A corpora tree that cannot be listed counts 0.
 func corporaBytes(cacheRoot string) int64 {
 	corpora, err := enumerateCorpusDirs(filepath.Join(cacheRoot, corporaDir))
 	if err != nil {
 		return 0
 	}
-	var total int64
-	for _, size := range corpusSizes(corpora, true) {
-		total += size
+	return cacheUsage(cacheRoot, corpora, true).total
+}
+
+// cacheUsageTotals are the ledger sizes of the corpora, the unit-store
+// segments with their sizes, and the total of both.
+type cacheUsageTotals struct {
+	sizes     map[corpusID]int64
+	units     []corpusDirEntry
+	unitSizes map[corpusID]int64
+	total     int64
+}
+
+// cacheUsage reads the ledger size of each corpus of entries (corpusSizes;
+// record writes a measured size into the ledger) and the size of each
+// unit-store segment. The budget total and the eviction plan both count the
+// cache with it.
+func cacheUsage(cacheRoot string, entries []corpusDirEntry, record bool) cacheUsageTotals {
+	usage := cacheUsageTotals{sizes: corpusSizes(entries, record), units: semanticUnitsSegments(cacheRoot)}
+	for _, size := range usage.sizes {
+		usage.total += size
 	}
-	for _, unit := range semanticUnitsSegments(cacheRoot) {
-		total += fileSize(unit.path)
+	usage.unitSizes = make(map[corpusID]int64, len(usage.units))
+	for _, unit := range usage.units {
+		usage.unitSizes[unit.name] = fileSize(unit.path)
+		usage.total += usage.unitSizes[unit.name]
 	}
-	return total
+	return usage
 }
 
 // fileSize returns the size of path, or 0 when its stat fails.
@@ -295,7 +312,7 @@ func plannedCacheBytes(ctx context.Context, plans []node, vectors, probe bool) (
 				}
 				// The build reports the cause; the estimate counts the node's
 				// published size only.
-				slog.Debug("cache estimate failed", "root", plan.root, "error", err)
+				slog.Debug("Cache estimate failed; counting the published size", "root", plan.displayRoot, "error", err)
 				bytes = publishedCorpusBytes(plan.cacheDir)
 			}
 			planned.Add(bytes)
@@ -312,7 +329,7 @@ func plannedCacheBytes(ctx context.Context, plans []node, vectors, probe bool) (
 // content when nothing is published, else the changed files.
 func (*folderNode) estimate(ctx context.Context, plan node, vectors, probe bool) (bytes int64, rebuild bool, err error) {
 	published := readStateFile(plan.cacheDir)
-	state, selected := plan.folder.stateHash, plan.folder.selected
+	state, selected := plan.folder.value.stateHash, plan.folder.value.selected
 	// decideFolderBuild uses the same rule. The estimate reads the semantic
 	// manifest only when the search wants vectors.
 	present := vectors && semanticManifestPresent(plan.indexDir, plan.folderSemanticSource(state))
@@ -347,7 +364,7 @@ func (*folderNode) estimate(ctx context.Context, plan node, vectors, probe bool)
 // and the dirty files.
 func (g *gitNode) estimate(ctx context.Context, plan node, vectors, probe bool) (bytes int64, rebuild bool, err error) {
 	published := readStateFile(plan.cacheDir)
-	state := plan.gitState.state
+	state := plan.gitState.value
 	current := gitCorpusStateHash(g.paths, state)
 	// The build's rules (decideGitBuild, vectorGenerationNeeded): a commit
 	// builds its base generation, and dirty files build the overlay of their
@@ -506,7 +523,7 @@ func folderContentBytes(ctx context.Context, candidates []folderCandidate, probe
 	jobs := make(chan folderCandidate)
 	var total atomic.Int64
 	var wg sync.WaitGroup
-	for range fileReadWorkerCount(indexParallelism(), len(candidates)) {
+	for range fileReadWorkerCount(runtime.GOMAXPROCS(0), len(candidates)) {
 		wg.Go(func() {
 			for candidate := range jobs {
 				if candidate.indexedBytes() > 0 && !fileIsBinary(ctx, candidate.path) {
@@ -557,35 +574,56 @@ func dirtyContentBytes(ctx context.Context, repoDir string, files []string, prob
 	return total
 }
 
-// committedContentBytes sums the committed blobs that fit a document, from one
-// git ls-tree. With probe a binary blob counts 0 (committedBlobBytes).
+// committedContentBytes sums the blobs of head that the index reads
+// (nativeGitBlobMode) and that fit a document. One git ls-tree with sizes
+// lists them, with the parser of the full build (readNativeGitTree). With
+// probe, the build's batch reads them, and a binary blob counts 0
+// (committedBlobBytes).
 func committedContentBytes(ctx context.Context, paths gitPaths, head string, probe bool) (int64, error) {
 	if normalizeCommittedTreeish(head) == gitNoHead {
 		return 0, nil
 	}
-	cmd := newGitCommand(ctx, paths.RepoDir, "ls-tree", "-r", "-l", "-z", "--full-tree", head)
-	out, err := gitOutput(ctx, cmd, "git ls-tree")
+	snapshot, err := parseGitObjectID([]byte(head))
 	if err != nil {
 		return 0, err
 	}
-	var blobs []gitSizedBlob
-	for record := range strings.SplitSeq(string(out), "\x00") {
-		// "<mode> blob <oid> <size>\t<path>"
-		meta, _, ok := strings.Cut(record, "\t")
-		fields := strings.Fields(meta)
-		if !ok || len(fields) != 4 || fields[1] != "blob" {
-			continue
-		}
-		if size, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
-			blobs = append(blobs, gitSizedBlob{oid: fields[2], size: size})
+	var batch *nativeGitBatch
+	if probe {
+		if batch, err = startNativeGitBatch(ctx, paths.RepoDir); err != nil {
+			return 0, err
 		}
 	}
-	return committedBlobBytes(ctx, paths, blobs, probe)
+	var total int64
+	// readNativeGitTree gives each chunk a new slice after consume, so the
+	// filter can reuse the chunk.
+	err = readNativeGitTree(ctx, paths.RepoDir, snapshot, !probe, func(chunk []gitTreeEntry) error {
+		blobs := slices.DeleteFunc(chunk, func(e gitTreeEntry) bool { return !nativeGitBlobMode(e.mode) })
+		if batch == nil {
+			for _, e := range blobs {
+				if documentContentFits(e.size) {
+					total += e.size
+				}
+			}
+			return nil
+		}
+		n, err := committedBlobBytes(batch, blobs, true)
+		total += n
+		return err
+	})
+	if batch != nil {
+		if err != nil {
+			batch.abort(nil)
+			return 0, err
+		}
+		err = batch.close()
+	}
+	return total, err
 }
 
-// committedDeltaBytes sums the regular-file blobs that a commit range adds or
-// changes. One git diff-tree lists them, and committedBlobBytes reads their
-// sizes.
+// committedDeltaBytes sums the blobs that a commit range adds or changes and
+// that the index reads (nativeGitBlobMode): one git diff-tree with the parser
+// of the delta build (readNativeGitDiff), then the build's batch
+// (committedBlobBytes).
 func committedDeltaBytes(ctx context.Context, paths gitPaths, from, to string, probe bool) (int64, error) {
 	// A move to no commit (an orphan branch) has no tree and adds no
 	// content. The from side is always a commit: the build records a
@@ -594,107 +632,63 @@ func committedDeltaBytes(ctx context.Context, paths gitPaths, from, to string, p
 	if normalizeCommittedTreeish(to) == gitNoHead {
 		return 0, nil
 	}
-	cmd := newGitCommand(ctx, paths.RepoDir, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", from, to)
-	out, err := gitOutput(ctx, cmd, "git diff-tree")
+	fromOID, err := parseGitObjectID([]byte(from))
 	if err != nil {
 		return 0, err
 	}
-	var blobs []gitSizedBlob
-	for record := range strings.SplitSeq(string(out), "\x00") {
-		// ":<old mode> <new mode> <old oid> <new oid> <status>", then the path.
-		fields := strings.Fields(strings.TrimPrefix(record, ":"))
-		if !strings.HasPrefix(record, ":") || len(fields) != 5 || strings.HasPrefix(fields[4], "D") ||
-			(fields[1] != "100644" && fields[1] != "100755") {
-			continue
-		}
-		blobs = append(blobs, gitSizedBlob{oid: fields[3], size: -1})
+	toOID, err := parseGitObjectID([]byte(to))
+	if err != nil {
+		return 0, err
 	}
-	return committedBlobBytes(ctx, paths, blobs, probe)
+	changes, err := readNativeGitDiff(ctx, paths.RepoDir, fromOID, toOID, math.MaxInt)
+	if err != nil {
+		return 0, err
+	}
+	var entries []gitTreeEntry
+	for _, change := range changes {
+		if nativeGitBlobMode(change.newMode) {
+			entries = append(entries, gitTreeEntry{mode: change.newMode, oid: change.newOID, path: change.path})
+		}
+	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
+	batch, err := startNativeGitBatch(ctx, paths.RepoDir)
+	if err != nil {
+		return 0, err
+	}
+	total, err := committedBlobBytes(batch, entries, probe)
+	if err != nil {
+		batch.abort(nil)
+		return 0, err
+	}
+	return total, batch.close()
 }
 
-// gitSizedBlob is one blob to count: its object ID and its size.
-type gitSizedBlob struct {
-	oid string
-	// size is -1 when the caller does not know it.
-	size int64
-}
-
-// committedBlobBytes sums the blobs that fit a document. With probe, or with
-// an unknown size, it streams the blobs through one git cat-file --batch. A
-// streamed blob with a NUL byte in its first binaryProbeBytes is indexed by
-// name only and counts 0. This is the test of the index, and Git attributes do
-// not change it. Without probe, a known size counts as it is.
-func committedBlobBytes(ctx context.Context, paths gitPaths, blobs []gitSizedBlob, probe bool) (int64, error) {
+// committedBlobBytes sums the blobs of entries that fit a document. The batch
+// reads each size from the object header (check), not the content. With
+// probe, it reads each blob as the build does (read), and a binary blob
+// counts 0. A blob that a partial clone does not have counts 0.
+func committedBlobBytes(batch *nativeGitBatch, entries []gitTreeEntry, probe bool) (int64, error) {
+	infos, err := batch.check(entries)
+	if err != nil {
+		return 0, err
+	}
 	var total int64
-	var stream []gitSizedBlob
-	for _, blob := range blobs {
-		if probe || blob.size < 0 {
-			stream = append(stream, blob)
-		} else if documentContentFits(blob.size) {
-			total += blob.size
+	if !probe {
+		for _, info := range infos {
+			if !info.nameOnly() {
+				total += info.size
+			}
 		}
-	}
-	if len(stream) == 0 {
 		return total, nil
 	}
-	cmd := newGitCommand(ctx, paths.RepoDir, "cat-file", "--batch")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return 0, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return 0, err
-	}
-	var stderr boundedGitStderr
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return 0, gitCommandError(ctx, "git cat-file", err, &stderr)
-	}
-	go func() {
-		buffered := bufio.NewWriter(stdin)
-		for _, blob := range stream {
-			_, _ = buffered.WriteString(blob.oid + "\n")
-		}
-		_ = buffered.Flush()
-		_ = stdin.Close()
-	}()
-	reader := bufio.NewReaderSize(stdout, 1<<20)
-	head := make([]byte, binaryProbeBytes)
-	var readErr error
-	for range stream {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			readErr = err
-			break
-		}
-		// "<oid> <type> <size>" or "<oid> missing"
-		fields := strings.Fields(line)
-		if len(fields) != 3 {
-			continue
-		}
-		size, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil {
-			readErr = err
-			break
-		}
-		n, err := io.ReadFull(reader, head[:min(size, int64(len(head)))])
-		if err == nil {
-			_, err = io.CopyN(io.Discard, reader, size-int64(n)+1)
-		}
-		if err != nil {
-			readErr = err
-			break
-		}
-		if fields[1] == "blob" && documentContentFits(size) && bytes.IndexByte(head[:n], 0) < 0 {
-			total += size
-		}
-	}
-	_, _ = io.Copy(io.Discard, reader)
-	if err := cmd.Wait(); err != nil {
-		return 0, gitCommandError(ctx, "git cat-file", err, &stderr)
-	}
-	return total, readErr
+	err = batch.read(infos, func(document fileContent) error {
+		total += int64(len(document.content))
+		readSemaphore.Release(document.weight)
+		return nil
+	})
+	return total, err
 }
 
 // enforceCacheBudget runs after a search. It records the ledger size of each
@@ -727,7 +721,7 @@ func enforceCacheBudget(plans []node) {
 	if err != nil {
 		return
 	}
-	evict, err := planCorpusEviction(cacheRoot, entries, false, used, true)
+	evict, units, err := planCorpusEviction(cacheRoot, entries, false, used, true)
 	if err != nil || len(evict) == 0 {
 		return
 	}
@@ -738,13 +732,14 @@ func enforceCacheBudget(plans []node) {
 	for _, entry := range entries {
 		evictIfPlanned(entry, trashDir, evict)
 	}
-	evictPlannedUnits(cacheRoot, evict)
+	evictPlannedUnits(units, evict)
 	drainTrash(trashDir)
 }
 
-// evictPlannedUnits removes the unit-store segments of an eviction plan.
-func evictPlannedUnits(cacheRoot string, evict map[corpusID]bool) {
-	for _, unit := range semanticUnitsSegments(cacheRoot) {
+// evictPlannedUnits removes the unit-store segments of units that an eviction
+// plan holds (planCorpusEviction lists them).
+func evictPlannedUnits(units []corpusDirEntry, evict map[corpusID]bool) {
+	for _, unit := range units {
 		if evict[unit.name] {
 			_ = os.Remove(unit.path)
 		}
@@ -787,10 +782,11 @@ func usedByARunningCommand(usedAt time.Time) bool {
 }
 
 // planCorpusEviction returns the corpora and the unit-store segments to
-// evict. With all, it returns all of them. Else it takes the oldest unit-store
-// segments first, then the least recently used corpora, until the total size
-// fits the budget. In that mode, it skips a corpus that keep holds or that a
-// command used since this one started. Corpus directories of other layout
+// evict, and the unit-store segments that it listed (evictPlannedUnits). With
+// all, it returns all of them. Else it takes the oldest unit-store segments
+// first, then the least recently used corpora, until the total size fits the
+// budget (cacheUsage). In that mode, it skips a corpus that keep holds or that
+// a command used since this one started. Corpus directories of other layout
 // versions reach the LRU end first unless an older binary still uses them.
 // record writes measured sizes into the ledger; a dry run passes false.
 func planCorpusEviction(
@@ -799,41 +795,37 @@ func planCorpusEviction(
 	all bool,
 	keep map[corpusID]bool,
 	record bool,
-) (map[corpusID]bool, error) {
+) (map[corpusID]bool, []corpusDirEntry, error) {
 	evict := make(map[corpusID]bool)
-	units := semanticUnitsSegments(cacheRoot)
-	if len(entries) == 0 && len(units) == 0 {
-		return evict, nil
-	}
 	if all {
-		for _, entry := range append(entries, units...) {
+		units := semanticUnitsSegments(cacheRoot)
+		for _, entry := range entries {
 			evict[entry.name] = true
 		}
-		return evict, nil
+		for _, unit := range units {
+			evict[unit.name] = true
+		}
+		return evict, units, nil
 	}
-	sizes := corpusSizes(entries, record)
-	var total int64
-	for _, size := range sizes {
-		total += size
+	usage := cacheUsage(cacheRoot, entries, record)
+	if len(entries) == 0 && len(usage.units) == 0 {
+		return evict, nil, nil
 	}
-	unitSizes := make(map[corpusID]int64, len(units))
-	for _, unit := range units {
-		unitSizes[unit.name] = fileSize(unit.path)
-		total += unitSizes[unit.name]
-	}
+	total := usage.total
 	budget, _, err := cacheBudget(cacheRoot, func() int64 { return total })
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Reachability first: no live generation references a unit-store segment,
 	// so the segments go before any corpus, oldest first.
+	units := usage.units
 	slices.SortStableFunc(units, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
 	for _, unit := range units {
 		if total <= budget {
 			break
 		}
 		evict[unit.name] = true
-		total -= unitSizes[unit.name]
+		total -= usage.unitSizes[unit.name]
 	}
 	lru := slices.Clone(entries)
 	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
@@ -845,9 +837,9 @@ func planCorpusEviction(
 			continue
 		}
 		evict[entry.name] = true
-		total -= sizes[entry.name]
+		total -= usage.sizes[entry.name]
 	}
-	return evict, nil
+	return evict, units, nil
 }
 
 // checkCacheRoot makes the corpora directory and checks that Seek can write

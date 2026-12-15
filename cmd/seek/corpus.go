@@ -34,11 +34,7 @@ const (
 	// only corpora that it built. Two binary versions also do not share one
 	// corpus directory, so one of them does not publish with no manifest on
 	// every other run.
-	seekIndexGeneration = "v3"
-	// seekCacheLayoutVersion changes, once per release, when a state-hash
-	// formula changes. A new binary then never reads a state file that an old
-	// one wrote.
-	seekCacheLayoutVersion    = "v3"
+	seekIndexGeneration       = "v3"
 	seekDocumentNamingVersion = "slash-relative-v1"
 )
 
@@ -48,6 +44,21 @@ var zoektCompatibilityVersion = fmt.Sprintf(
 	index.IndexFormatVersion,
 	index.FeatureVersion,
 )
+
+// corpusFormatParts are the format versions and the build options that every
+// corpus ID of this binary holds (newCorpusPlan). A change of one gives every
+// corpus a new folder, which a new build fills, so no state hash repeats
+// them. The tag of each state hash (gitCorpusStateHash,
+// newFolderStateHasher) changes with its formula, so a new binary never reads
+// a state file that an old formula wrote.
+func corpusFormatParts() []string {
+	return []string{
+		"index_generation", seekIndexGeneration,
+		"document_naming", seekDocumentNamingVersion,
+		"zoekt_compatibility", zoektCompatibilityVersion,
+		"index_options", indexOptionsHash(),
+	}
+}
 
 // corpusStore is the on-disk place of one corpus: cacheDir holds the state
 // files and locks; indexDir holds the published shards.
@@ -84,26 +95,28 @@ type node struct {
 	// gitState is the graph expansion's git status of a Git node. Every index
 	// preparation of the command uses it instead of a second status, until a
 	// route sees the tree change.
-	gitState *capturedGitState
+	gitState *capture[repoState]
 }
 
-// capturedGitState is the git status that the graph expansion captured. It
-// serves every preparation of the command until a route sees the tree change.
-type capturedGitState struct {
-	state repoState
+// capture is what the graph expansion read of a node. It serves every
+// preparation of the command until a route sees the tree change.
+type capture[T any] struct {
+	value T
 	stale atomic.Bool
 }
 
-// current returns the capture while no route has seen a change.
-func (c *capturedGitState) current() (repoState, bool) {
+// current returns the value while no route has seen a change; a nil capture
+// has none.
+func (c *capture[T]) current() (T, bool) {
 	if c == nil || c.stale.Load() {
-		return repoState{}, false
+		var zero T
+		return zero, false
 	}
-	return c.state, true
+	return c.value, true
 }
 
 // invalidate marks the capture stale; a nil capture does nothing.
-func (c *capturedGitState) invalidate() {
+func (c *capture[T]) invalidate() {
 	if c != nil {
 		c.stale.Store(true)
 	}
@@ -228,16 +241,11 @@ func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...st
 
 	// The root identity (dev:ino) names the corpus; the root path is for
 	// display only.
-	idParts := []string{
+	idParts := append([]string{
 		"kind", string(kind),
 		"root_type", string(rt),
 		"root_identity", rootID,
-		"index_generation", seekIndexGeneration,
-		"cache_layout", seekCacheLayoutVersion,
-		"document_naming", seekDocumentNamingVersion,
-		"zoekt_compatibility", zoektCompatibilityVersion,
-		"index_options", indexOptionsHash(),
-	}
+	}, corpusFormatParts()...)
 	idParts = append(idParts, extraIDParts...)
 	id := newCorpusID(idParts...)
 	cacheDir := filepath.Join(cacheRoot, corporaDir, string(id))
@@ -294,7 +302,7 @@ func relWithin(root, path string) (string, bool) {
 func seekUserCacheRoot() (string, error) {
 	// SEEK_CACHE_DIR overrides the default user-cache location.
 	// Benchmarks, tests, and package checks use it for an isolated cache.
-	if dir := os.Getenv("SEEK_CACHE_DIR"); dir != "" {
+	if dir := os.Getenv(envCacheDir); dir != "" {
 		return dir, nil
 	}
 	dir, err := os.UserCacheDir()

@@ -283,7 +283,7 @@ func TestGC_PlanCorpusEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	keep := map[corpusID]bool{corpusID(fakeCorpusHash(4)): true}
-	evict, err := planCorpusEviction(root, entries, false, keep, true)
+	evict, _, err := planCorpusEviction(root, entries, false, keep, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestGC_PlanCorpusEviction(t *testing.T) {
 	if !maps.Equal(evict, want) {
 		t.Fatalf("evict=%v, want %v (LRU, skip the held corpus, stop at the budget)", evict, want)
 	}
-	all, err := planCorpusEviction(root, entries, true, nil, true)
+	all, _, err := planCorpusEviction(root, entries, true, nil, true)
 	if err != nil || len(all) != len(entries) {
 		t.Fatalf("--all plan=%v err=%v, want every corpus", all, err)
 	}
@@ -342,7 +342,7 @@ func TestGC_StreamingDefault_RendersBeforeLaterCorporaProcessed(t *testing.T) {
 
 	// An orphan tmp manifest in the last corpus (hash order):
 	// sweepCorpusOrphans deletes it when runGC processes that corpus.
-	marker := filepath.Join(lastDir, folderManifestFileName+".tmp")
+	marker := filepath.Join(lastDir, folderManifestFileName+cacheTempInfix+"1")
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatalf("write marker: %v", err)
 	}

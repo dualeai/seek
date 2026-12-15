@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -36,7 +34,7 @@ var processLateOn struct {
 // processProviderPin is the provider pin of the test process, read before any
 // test sets SEEK_PROVIDER. A test that pins another provider uses its own
 // model.
-var processProviderPin = os.Getenv(lateOnProviderEnv)
+var processProviderPin = os.Getenv(envProvider)
 
 // sharedLateOnModel starts the process model on first use, so a test run that
 // does not use the model does not pay its start.
@@ -61,9 +59,9 @@ var processProviderPin = os.Getenv(lateOnProviderEnv)
 // that lists or counts the files of its cache root uses its own model or no
 // model.
 func sharedLateOnModel() (*lateOnModel, error) {
-	if pin := os.Getenv(lateOnProviderEnv); pin != processProviderPin {
+	if pin := os.Getenv(envProvider); pin != processProviderPin {
 		return nil, fmt.Errorf("%s is %q in this test and %q in the process: a test that pins a provider uses its own model",
-			lateOnProviderEnv, pin, processProviderPin)
+			envProvider, pin, processProviderPin)
 	}
 	processLateOn.mu.Lock()
 	defer processLateOn.mu.Unlock()
@@ -597,12 +595,9 @@ func seekRoot(ctx context.Context, tb testing.TB, newModel semanticModelFactory,
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		testLoggerMu.Lock()
 		defer testLoggerMu.Unlock()
-		logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
-		err := preRun(cmd, args)
-		slog.SetDefault(logger)
-		log.SetOutput(writer)
-		log.SetFlags(flags)
-		return err
+		restore := saveTestLogger()
+		defer restore()
+		return preRun(cmd, args)
 	}
 	root.SetArgs(splicePassthroughSeparator(args, root.Flags()))
 	return root.ExecuteContext(ctx)

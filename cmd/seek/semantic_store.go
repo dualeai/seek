@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -18,7 +17,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -65,16 +63,11 @@ var semanticModelCompatibility = sync.OnceValue(func() string {
 	return semanticModelCompatibilityFor(lateOnCompressedModel, lateOnCompressedTokenizer)
 })
 
+// semanticModelCompatibilityFor names the model and tokenizer bytes. Its value
+// is a field of the row-key prefix (semanticRowKeyPrefix), so its framing
+// must stay: a new value embeds every stored row again.
 func semanticModelCompatibilityFor(model, tokenizer []byte) string {
-	hash := sha256.New()
-	for _, field := range [][]byte{
-		[]byte(semanticModelAlgorithmRevision),
-		model,
-		tokenizer,
-	} {
-		writeSemanticHashField(hash, field)
-	}
-	return semanticModelAlgorithmRevision + "-" + hex.EncodeToString(hash.Sum(nil)[:16])
+	return semanticModelAlgorithmRevision + "-" + newCacheKey(semanticModelAlgorithmRevision).addBytes(model, tokenizer).hex(16)
 }
 
 // semanticRepresentationCompatibility names the stored representation in the
@@ -117,17 +110,7 @@ type semanticUSearchShard struct {
 	ID    string `json:"id"`
 	semanticArtifact
 	// Check is the shard file as the full check at build saw it.
-	Check semanticRowsCheck `json:"check"`
-}
-
-// semanticRowsCheck records a file as the full check at build saw it. A later
-// open that finds the same length, device, inode, mtime, and ctime trusts the
-// file. Any other value runs the full check again.
-type semanticRowsCheck struct {
-	Device  uint64 `json:"device"`
-	Inode   uint64 `json:"inode"`
-	MtimeNs int64  `json:"mtime_ns"`
-	CtimeNs int64  `json:"ctime_ns"`
+	Check fileStamp `json:"check"`
 }
 
 // semanticManifest binds the semantic artifacts to their exact formats.
@@ -151,7 +134,7 @@ type semanticManifest struct {
 	Dimensions       uint32                 `json:"dimensions"`
 	Rows             uint64                 `json:"rows"`
 	RowsFile         semanticArtifact       `json:"rows_file"`
-	RowsCheck        semanticRowsCheck      `json:"rows_check"`
+	RowsCheck        fileStamp              `json:"rows_check"`
 	VectorsFile      semanticSizedArtifact  `json:"vectors_file"`
 	CoarseFile       semanticSizedArtifact  `json:"coarse_file"`
 	USearchShardRows uint64                 `json:"usearch_shard_rows"`
@@ -208,9 +191,7 @@ var semanticInferenceRuntime = sync.OnceValue(func() string {
 })
 
 func semanticGenerationKey(source string) string {
-	hash := sha256.New()
-	hash.Write([]byte("seek-semantic-generation-v1\x00"))
-	for _, field := range []string{
+	return newCacheKey("seek-semantic-generation-v2").add(
 		source,
 		semanticModelCompatibility(),
 		semanticExtractorID,
@@ -220,10 +201,7 @@ func semanticGenerationKey(source string) string {
 		semanticUSearchAssetKey(),
 		semanticInferenceRuntime(),
 		fmt.Sprint(semanticFormatVersion),
-	} {
-		writeSemanticHashField(hash, []byte(field))
-	}
-	return hex.EncodeToString(hash.Sum(nil)[:16])
+	).hex(16)
 }
 
 func semanticGenerationDir(indexDir, source string) string {
@@ -231,11 +209,8 @@ func semanticGenerationDir(indexDir, source string) string {
 }
 
 func prepareSemanticGenerationDirectory(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirCache(dir, 0o700); err != nil {
 		return fmt.Errorf("create semantic staging directory: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("set semantic staging permissions: %w", err)
 	}
 	return nil
 }
@@ -303,7 +278,7 @@ func writeSemanticGenerationFromParts(
 		Dimensions:       semanticEmbeddingDimensions,
 		Rows:             uint64(len(units)),
 		RowsFile:         rowsArtifact,
-		RowsCheck:        semanticRowsCheckOf(rowsInfo),
+		RowsCheck:        fileStampOf(rowsInfo),
 		VectorsFile:      vectorsArtifact,
 		CoarseFile:       coarseArtifact,
 		USearchShardRows: usearchShardRows,
@@ -374,19 +349,28 @@ func writeSemanticArtifact(path string, write func(io.Writer) error) (semanticAr
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return semanticArtifact{}, err
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	info, ok := lstatRegular(path)
+	if !ok {
 		return semanticArtifact{}, fmt.Errorf("semantic artifact is not a regular file")
 	}
 	return semanticArtifact{Bytes: uint64(info.Size()), SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
 }
 
-func writeSemanticManifest(path string, manifest semanticManifest) error {
+// semanticManifestBytes is the content of a manifest file: its JSON and a
+// line end.
+func semanticManifestBytes(manifest semanticManifest) ([]byte, error) {
 	content, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, err
+	}
+	return append(content, '\n'), nil
+}
+
+func writeSemanticManifest(path string, manifest semanticManifest) error {
+	content, err := semanticManifestBytes(manifest)
 	if err != nil {
 		return err
 	}
-	content = append(content, '\n')
 	if _, err := writeSemanticArtifact(path, func(writer io.Writer) error {
 		_, err := writer.Write(content)
 		return err
@@ -400,7 +384,7 @@ func writeSemanticManifest(path string, manifest semanticManifest) error {
 // file at path. The length is the count of bytes that the hash read, so both
 // describe the same bytes, and the read needs no stat.
 func inspectSemanticArtifact(path string) (semanticArtifact, error) {
-	file, err := openRegularSemanticFile(path)
+	file, err := openRegularCacheFile(path)
 	if err != nil {
 		return semanticArtifact{}, err
 	}
@@ -477,8 +461,8 @@ func (generation *semanticGeneration) validateUSearchShard(index int) error {
 		shard := generation.manifest.USearchFiles[index]
 		// The check trusts a shard that the check at build saw, as it trusts
 		// rows.bin. Any other file gets a full hash.
-		if info, err := os.Lstat(generation.usearch[index]); err == nil && info.Mode().IsRegular() &&
-			uint64(info.Size()) == shard.Bytes && semanticRowsCheckOf(info) == shard.Check {
+		if info, ok := lstatRegular(generation.usearch[index]); ok &&
+			uint64(info.Size()) == shard.Bytes && fileStampOf(info) == shard.Check {
 			return
 		}
 		semanticShardsHashed.Add(1)
@@ -526,7 +510,7 @@ func readSemanticManifestChecked(dir, source string, graph bool) (semanticManife
 // rows-only open, as in openGenerationAt, does not check the USearch shard
 // list.
 func readSemanticManifestUnchecked(dir string) (semanticManifest, error) {
-	file, err := openRegularSemanticFile(filepath.Join(dir, semanticManifestFile))
+	file, err := openRegularCacheFile(filepath.Join(dir, semanticManifestFile))
 	if err != nil {
 		return semanticManifest{}, err
 	}
@@ -560,80 +544,11 @@ func (generation *semanticGeneration) Close() error {
 }
 
 func decodeSemanticManifest(content []byte) (semanticManifest, error) {
-	if err := validateJSONFields(json.NewDecoder(bytes.NewReader(content))); err != nil {
-		return semanticManifest{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(content))
-	decoder.DisallowUnknownFields()
 	var manifest semanticManifest
-	if err := decoder.Decode(&manifest); err != nil {
-		return semanticManifest{}, err
-	}
-	if err := requireJSONEOF(decoder); err != nil {
+	if err := decodeStrictJSON(content, &manifest); err != nil {
 		return semanticManifest{}, err
 	}
 	return manifest, nil
-}
-
-func validateJSONFields(decoder *json.Decoder) error {
-	if err := validateJSONValue(decoder); err != nil {
-		return err
-	}
-	return requireJSONEOF(decoder)
-}
-
-// validateJSONValue reads one JSON value and rejects an object with a
-// duplicate key. Decoder.Token returns an error for a token out of place. So a
-// value never starts with a closing delimiter, and an object key is always a
-// string. The token after the last member or element closes its object or
-// array.
-func validateJSONValue(decoder *json.Decoder) error {
-	token, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	switch token {
-	case json.Delim('{'):
-		seen := make(map[string]struct{})
-		for decoder.More() {
-			nameToken, err := decoder.Token()
-			if err != nil {
-				return err
-			}
-			name, _ := nameToken.(string)
-			if _, exists := seen[name]; exists {
-				return fmt.Errorf("duplicate JSON field %q", name)
-			}
-			seen[name] = struct{}{}
-			if err := validateJSONValue(decoder); err != nil {
-				return err
-			}
-		}
-		if _, err := decoder.Token(); err != nil {
-			return fmt.Errorf("JSON object is not closed")
-		}
-	case json.Delim('['):
-		for decoder.More() {
-			if err := validateJSONValue(decoder); err != nil {
-				return err
-			}
-		}
-		if _, err := decoder.Token(); err != nil {
-			return fmt.Errorf("JSON array is not closed")
-		}
-	}
-	return nil
-}
-
-func requireJSONEOF(decoder *json.Decoder) error {
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return fmt.Errorf("JSON has trailing data")
-		}
-		return err
-	}
-	return nil
 }
 
 func validateSemanticManifest(manifest semanticManifest, source string) error {
@@ -744,29 +659,6 @@ func validSHA256Hex(value string) bool {
 	return err == nil && len(digest) == sha256.Size
 }
 
-// openRegularSemanticFile opens path when it is a regular file. It fails when
-// path is a symbolic link, or when the file changes between the check and the
-// open.
-func openRegularSemanticFile(path string) (*os.File, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("semantic artifact is not a regular file")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		_ = file.Close()
-		return nil, fmt.Errorf("semantic artifact changed while opening")
-	}
-	return file, nil
-}
-
 func validateSemanticArtifact(path string, want semanticArtifact) error {
 	got, err := inspectSemanticArtifact(path)
 	if err != nil {
@@ -783,7 +675,7 @@ func validateSemanticArtifact(path string, want semanticArtifact) error {
 // inode, mtime, or ctime differs, it hashes the file and compares the hash with
 // the manifest.
 func readCheckedSemanticRows(dir string, manifest semanticManifest) ([]semanticUnit, error) {
-	file, err := openRegularSemanticFile(filepath.Join(dir, semanticRowsFile))
+	file, err := openRegularCacheFile(filepath.Join(dir, semanticRowsFile))
 	if err != nil {
 		return nil, err
 	}
@@ -792,21 +684,21 @@ func readCheckedSemanticRows(dir string, manifest semanticManifest) ([]semanticU
 	if err != nil || uint64(info.Size()) != manifest.RowsFile.Bytes {
 		return nil, fmt.Errorf("semantic artifact length mismatch")
 	}
-	if semanticRowsCheckOf(info) == manifest.RowsCheck {
+	if fileStampOf(info) == manifest.RowsCheck {
 		return readSemanticRowsFrom(file, manifest.Rows, false)
 	}
 	rows, err := readVerifiedSemanticRows(file, manifest.RowsFile.SHA256, manifest.Rows)
 	if err == nil {
 		// The full check passed: record the file as it is now, so later
 		// searches trust it again.
-		refreshSemanticRowsCheck(dir, semanticRowsCheckOf(info))
+		refreshSemanticRowsCheck(dir, fileStampOf(info))
 	}
 	return rows, err
 }
 
 // refreshSemanticRowsCheck rewrites a generation's manifest with a new rows
 // check. A failure keeps the old check: the next open checks again.
-func refreshSemanticRowsCheck(dir string, check semanticRowsCheck) {
+func refreshSemanticRowsCheck(dir string, check fileStamp) {
 	rewriteSemanticManifest(dir, func(manifest *semanticManifest) bool {
 		manifest.RowsCheck = check
 		return true
@@ -814,32 +706,22 @@ func refreshSemanticRowsCheck(dir string, check semanticRowsCheck) {
 }
 
 // rewriteSemanticManifest reads the manifest of dir and lets update change it.
-// When update returns true, it writes a temporary file and renames it over the
-// manifest. So a reader sees the old manifest or the new one.
+// When update returns true, it writes the new manifest in place
+// (writeCacheFileAtomic). So a reader sees the old manifest or the new one. A
+// failure keeps the old manifest.
 func rewriteSemanticManifest(dir string, update func(*semanticManifest) bool) {
 	manifest, err := readSemanticManifestUnchecked(dir)
 	if err != nil || !update(&manifest) {
 		return
 	}
-	temp := filepath.Join(dir, fmt.Sprintf(".%s.%d", semanticManifestFile, os.Getpid()))
-	_ = os.Remove(temp)
-	if err := writeSemanticManifest(temp, manifest); err != nil {
-		_ = os.Remove(temp)
+	content, err := semanticManifestBytes(manifest)
+	if err != nil {
 		return
 	}
-	if err := os.Rename(temp, filepath.Join(dir, semanticManifestFile)); err != nil {
-		_ = os.Remove(temp)
-	}
-}
-
-func semanticRowsCheckOf(info os.FileInfo) semanticRowsCheck {
-	device, inode, mtime := fileInfoIdentity(info)
-	return semanticRowsCheck{
-		Device:  device,
-		Inode:   inode,
-		MtimeNs: mtime,
-		CtimeNs: statCtimeNano(*info.Sys().(*syscall.Stat_t)),
-	}
+	_ = writeCacheFileAtomic(dir, semanticManifestFile, 0o600, publishReplace, func(f *os.File) error {
+		_, err := f.Write(content)
+		return err
+	})
 }
 
 // readVerifiedSemanticRows is the full check of rows.bin. It parses count
@@ -958,7 +840,7 @@ func internSemanticRowLanguage(interned map[string]string, raw []byte) string {
 // scorer (exactSemanticRange) and a copy (semanticRowVectorsValid) check each
 // vector before they use it.
 func mapSemanticRows[T any](path string, count uint64) ([]T, []byte, error) {
-	file, err := openRegularSemanticFile(path)
+	file, err := openRegularCacheFile(path)
 	if err != nil {
 		return nil, nil, err
 	}

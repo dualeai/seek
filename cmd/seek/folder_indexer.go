@@ -13,11 +13,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"syscall"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/query"
@@ -114,7 +112,7 @@ func ensureFolderCorpusFreshWithExecution(
 	// changed family members.
 	warmScan, warmScanErr := scanFamilyOptional(plan.indexDir)
 	if warmScanErr != nil {
-		return corpusSearchable, folderCorpusError(plan, warmScanErr)
+		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, warmScanErr)
 	}
 	hasShards := warmScan.familyComplete()
 
@@ -131,14 +129,14 @@ func ensureFolderCorpusFreshWithExecution(
 
 	// The graph expansion's walk serves every preparation of the command: its
 	// state and its files. After a route sees a change, the node walks again.
-	if hash, captured, ok := plan.folder.current(); ok {
-		stateHash, selected, selectedCount = hash, captured, len(captured)
+	if walk, ok := plan.folder.current(); ok {
+		stateHash, selected, selectedCount = walk.stateHash, walk.selected, len(walk.selected)
 		stateReady, selectedLoaded = true, true
 	} else if cachedState != "" && !swapPending {
 		var err error
 		stateHash, selectedCount, err = folderCorpusFingerprint(ctx, plan)
 		if err != nil {
-			return corpusSearchable, folderCorpusError(plan, err)
+			return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
 		}
 		stateReady = true
 	}
@@ -154,12 +152,12 @@ func ensureFolderCorpusFreshWithExecution(
 	}
 
 	if err := os.MkdirAll(plan.indexDir, 0o755); err != nil {
-		return corpusSearchable, folderCorpusError(plan, fmt.Errorf("create folder index directory: %w", err))
+		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, fmt.Errorf("create folder index directory: %w", err))
 	}
 
 	unlock, ctx, acquired, err := plan.lockBuild(ctx)
 	if err != nil {
-		return corpusSearchable, folderCorpusError(plan, err)
+		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
 	}
 	if !acquired {
 		// A peer builds and shards exist: serve the last complete index
@@ -194,7 +192,7 @@ func ensureFolderCorpusFreshWithExecution(
 		stateHash, selected, err = folderCorpusState(ctx, plan)
 		if err != nil {
 			deleteStateFiles(plan.cacheDir)
-			return corpusSearchable, folderCorpusError(plan, err)
+			return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
 		}
 		selectedCount = len(selected)
 	}
@@ -214,7 +212,7 @@ func ensureFolderCorpusFreshWithExecution(
 	// directory.
 	sc, scErr := scanFamily(plan.indexDir)
 	if scErr != nil {
-		return corpusSearchable, folderCorpusError(plan, scErr)
+		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, scErr)
 	}
 	in := folderBuildInputs{
 		stateHash:    stateHash,
@@ -229,7 +227,7 @@ func ensureFolderCorpusFreshWithExecution(
 	build := decideFolderBuild(in)
 	if build.tornWarn {
 		slog.Warn("Folder shard family does not match its manifest; rebuilding it in full",
-			"index_dir", plan.indexDir)
+			"path", plan.indexDir)
 	}
 	// The published family is the one this scan describes. Every failure below
 	// happens before the publish at the end of this function, so a failure
@@ -254,7 +252,7 @@ func ensureFolderCorpusFreshWithExecution(
 	if build.lexical || build.semantic {
 		buildDir, err = newBuildDir(plan.indexDir)
 		if err != nil {
-			return corpusSearchable, folderCorpusError(plan, err)
+			return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
 		}
 		defer discardBuildDir(buildDir)
 	}
@@ -268,7 +266,7 @@ func ensureFolderCorpusFreshWithExecution(
 	if (build.lexical || build.semantic) && selectedCount > 0 {
 		if err := checkCtagsCached(); err != nil {
 			dropStateUnlessPublished()
-			return corpusSearchable, folderCorpusError(plan, err)
+			return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
 		}
 	}
 	var lexicalBuild func()
@@ -322,13 +320,11 @@ func ensureFolderCorpusFreshWithExecution(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			lexicalErr = ctxErr
 		}
-		return corpusSearchable, folderCorpusError(plan, lexicalErr)
+		return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, lexicalErr)
 	}
-	if semanticErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return corpusSearchable, ctxErr
-		}
-		semanticBuildFailed(execution.model, "Semantic folder index build failed; keeping lexical search", semanticErr)
+	if semanticErr != nil &&
+		!execution.semanticDegraded(ctx, plan.displayRoot, "Semantic folder index build failed; keeping lexical search", semanticErr) {
+		return corpusSearchable, ctx.Err()
 	}
 
 	// The index holds the bytes that each file had when the build read it,
@@ -372,7 +368,7 @@ func ensureFolderCorpusFreshWithExecution(
 			if errors.Is(err, errCorpusEvicted) {
 				return corpusSearchable, nil
 			}
-			return corpusSearchable, folderCorpusError(plan, err)
+			return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err)
 		}
 	} else if semanticRequired && (build.semantic || !plan.joinedGenerationsMatch(stateHash, semanticSource, "")) {
 		pub, _, publishErr := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
@@ -380,7 +376,7 @@ func ensureFolderCorpusFreshWithExecution(
 			if errors.Is(publishErr, errCorpusEvicted) {
 				return corpusSearchable, nil
 			}
-			return corpusSearchable, folderCorpusError(plan, publishErr)
+			return corpusSearchable, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, publishErr)
 		}
 		if readStateFile(plan.cacheDir) == stateHash && folderFamilyUsable(plan.indexDir) {
 			activateSemantic()
@@ -405,38 +401,6 @@ func ensureFolderCorpusFreshWithExecution(
 		return corpusKnownEmpty, nil
 	}
 	return corpusSearchable, nil
-}
-
-// folderCorpusContextError is a folder corpus failure with the root, cache,
-// and index directories of the corpus.
-type folderCorpusContextError struct {
-	root     string
-	cacheDir string
-	indexDir string
-	cause    error
-}
-
-func (e *folderCorpusContextError) Error() string {
-	return fmt.Sprintf(
-		"folder corpus root=%q cache=%q index=%q: %v",
-		e.root,
-		e.cacheDir,
-		e.indexDir,
-		e.cause,
-	)
-}
-
-func (e *folderCorpusContextError) Unwrap() error {
-	return e.cause
-}
-
-func folderCorpusError(plan node, err error) error {
-	return &folderCorpusContextError{
-		root:     plan.root,
-		cacheDir: plan.cacheDir,
-		indexDir: plan.indexDir,
-		cause:    err,
-	}
 }
 
 // indexFolderDocuments indexes selected into dir, the build directory. It makes
@@ -488,12 +452,12 @@ func indexFolderDocuments(
 			slog.Debug("Folder delta shard limit reached, falling back to full rebuild", "shards", shardCount, "base_shards", base)
 		}
 	}
-	readCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	read, done := newReadStop(ctx)
+	defer done()
 	markers := make([]int64, len(selected))
-	fileCh := streamFolderFilesWithMarkers(readCtx, selected, parallelism, cancel, markers)
-	indexed, err := indexDocuments(readCtx, dir, repoName, plan.root, fileCh, parallelism)
-	if readErr, ok := errors.AsType[*folderReadError](context.Cause(readCtx)); ok {
+	fileCh := streamFolderFilesWithMarkers(read.ctx, selected, parallelism, read.stop, markers)
+	indexed, err := indexDocuments(read.ctx, dir, repoName, plan.root, fileCh, parallelism)
+	if readErr := read.err(); readErr != nil {
 		return false, 0, nil, 0, readErr
 	}
 	if err != nil {
@@ -671,11 +635,7 @@ func enumerateIndexedFolderChecksums(ctx context.Context, indexDir, repoName str
 	if err != nil {
 		return nil, 0, err
 	}
-	defer func() {
-		for _, s := range searchers {
-			s.Close()
-		}
-	}()
+	defer closeShards(searchers)
 
 	// Every document: 0 would become Zoekt's default of 100,000 (SetDefaults).
 	opts := zoekt.SearchOptions{ShardMaxMatchCount: math.MaxInt}
@@ -848,8 +808,8 @@ func writeFolderManifest(cacheDir, state string, selected []folderCandidate, dea
 		}
 	}
 	// The encoder writes the encoded manifest to the file in one write.
-	return writeCacheFileFrom(cacheDir, folderManifestFileName, func(w io.Writer) error {
-		return json.NewEncoder(w).Encode(manifest)
+	return writeCacheFileAtomic(cacheDir, folderManifestFileName, 0o600, publishReplace, func(f *os.File) error {
+		return json.NewEncoder(f).Encode(manifest)
 	})
 }
 
@@ -943,60 +903,29 @@ func fileInfoIdentity(info os.FileInfo) (uint64, uint64, int64) {
 	return uint64(st.Dev), st.Ino, statMtimeNano(*st)
 }
 
-// newFolderStateHasher starts the state hash of a folder node with the format
-// versions, the index options, the root type, and the root identity. So a
-// change of any of them changes the state.
-func newFolderStateHasher(plan node) *xxhash.Digest {
-	h := xxhash.New()
-	_, _ = h.WriteString(stateVersion)
-
-	appendFolderFingerprintPart(h, "folder-state-v4")
-	appendFolderFingerprintPart(h, "index_generation")
-	appendFolderFingerprintPart(h, seekIndexGeneration)
-	appendFolderFingerprintPart(h, "cache_layout")
-	appendFolderFingerprintPart(h, seekCacheLayoutVersion)
-	appendFolderFingerprintPart(h, "document_naming")
-	appendFolderFingerprintPart(h, seekDocumentNamingVersion)
-	appendFolderFingerprintPart(h, "zoekt_compatibility")
-	appendFolderFingerprintPart(h, zoektCompatibilityVersion)
-	appendFolderFingerprintPart(h, "index_options")
-	appendFolderFingerprintPart(h, indexOptionsHash())
-	appendFolderFingerprintPart(h, "root_type")
-	appendFolderFingerprintPart(h, string(plan.rootType))
-
+// newFolderStateHasher starts the state hash of a folder node with the root
+// type and the root identity. The format versions and build options are in
+// the corpus ID (corpusFormatParts).
+func newFolderStateHasher(plan node) *keyHash {
+	h := newStateHash("seek-folder-state-v5").add(string(plan.rootType))
 	if id, err := filesystemIdentity(plan.root); err == nil {
-		appendFolderFingerprintPart(h, "root_identity")
-		appendFolderFingerprintPart(h, id)
+		h.add("root_identity", id)
 	}
 	return h
 }
 
-func appendFolderCandidateHash(h *xxhash.Digest, c folderCandidate) {
-	var numBuf [20]byte
-	appendFolderFingerprintPart(h, "file")
-	appendFolderFingerprintPart(h, c.name)
-	appendFolderFingerprintBytes(h, strconv.AppendUint(numBuf[:0], uint64(c.mode), 10))
-	appendFolderFingerprintBytes(h, strconv.AppendInt(numBuf[:0], c.size, 10))
-	appendFolderFingerprintBytes(h, strconv.AppendInt(numBuf[:0], c.mtime, 10))
-	appendFolderFingerprintBytes(h, strconv.AppendInt(numBuf[:0], c.ctime, 10))
-	appendFolderFingerprintBytes(h, strconv.AppendUint(numBuf[:0], c.dev, 10))
-	appendFolderFingerprintBytes(h, strconv.AppendUint(numBuf[:0], c.ino, 10))
-	appendFolderFingerprintBytes(h, strconv.AppendBool(numBuf[:0], c.dataless))
+// appendFolderCandidateHash adds one file: its name, then its mode, size,
+// mtime, ctime, device, inode, and dataless mark as numbers, with no text
+// form.
+func appendFolderCandidateHash(h *keyHash, c folderCandidate) {
+	dataless := uint64(0)
+	if c.dataless {
+		dataless = 1
+	}
+	h.add("file", c.name).addUint(uint64(c.mode), uint64(c.size), uint64(c.mtime), uint64(c.ctime), c.dev, c.ino, dataless)
 }
 
-func finishFolderStateHash(h *xxhash.Digest) string {
-	return formatHex16(h.Sum64())
-}
-
-func appendFolderFingerprintPart(h *xxhash.Digest, part string) {
-	_, _ = h.WriteString("\x00")
-	_, _ = h.WriteString(part)
-}
-
-func appendFolderFingerprintBytes(h *xxhash.Digest, part []byte) {
-	_, _ = h.WriteString("\x00")
-	_, _ = h.Write(part)
-}
+func finishFolderStateHash(h *keyHash) string { return h.hex(8) }
 
 // streamFolderFilesWithMarkers returns a channel that yields file contents for
 // each folder candidate. The output channel has no buffer. Two limits bound
@@ -1248,6 +1177,28 @@ type folderReadError struct {
 
 func (e *folderReadError) Error() string { return fmt.Sprintf("read %s: %v", e.path, e.err) }
 func (e *folderReadError) Unwrap() error { return e.err }
+
+// readStop is a read context that a reader cancels with a *folderReadError.
+type readStop struct {
+	ctx  context.Context
+	stop context.CancelCauseFunc
+}
+
+// newReadStop gives a read context of ctx. The returned func ends it with no
+// cause (stop(nil)).
+func newReadStop(ctx context.Context) (readStop, func()) {
+	readCtx, stop := context.WithCancelCause(ctx)
+	return readStop{ctx: readCtx, stop: stop}, func() { stop(nil) }
+}
+
+// err gives the *folderReadError that ended the read, or nil: a cancel with
+// no cause (a window that is full) is no read error.
+func (r readStop) err() error {
+	if readErr, ok := errors.AsType[*folderReadError](context.Cause(r.ctx)); ok {
+		return readErr
+	}
+	return nil
+}
 
 // folderReadIsLasting reports a read error that a retry in the same build
 // would see again: the file stays searchable by name. The fix of each error

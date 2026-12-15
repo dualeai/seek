@@ -345,21 +345,15 @@ func TestStateFile_CorruptContent(t *testing.T) {
 func TestStateFile_PartialWrite(t *testing.T) {
 	dir := t.TempDir()
 
-	// Write only the tmp file (simulating crash before rename)
-	if err := os.WriteFile(filepath.Join(dir, ".state.tmp"), []byte("partial"), 0o644); err != nil {
+	// Write only the temporary file (a crash before the rename).
+	if err := os.WriteFile(filepath.Join(dir, stateFile+cacheTempInfix+"1"), []byte("partial"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// readStateFile should return empty (only reads .state, not .state.tmp)
+	// readStateFile reads only .state, not its temporary file.
 	cached := readStateFile(dir)
 	if cached != "" {
 		t.Errorf("expected empty state when only tmp file exists, got %q", cached)
-	}
-
-	// deleteStateFiles should clean up the orphan
-	deleteStateFiles(dir)
-	if _, err := os.Stat(filepath.Join(dir, ".state.tmp")); !os.IsNotExist(err) {
-		t.Error("expected .state.tmp to be deleted")
 	}
 }
 
@@ -607,8 +601,7 @@ func TestIntegration_SubmoduleDirtySkipped(t *testing.T) {
 	gitRunIn(t, subSrc, "commit", "-m", "sub initial")
 
 	// Allow local file transport and add submodule
-	gitRunIn(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "mysub")
-	gitRunIn(t, dir, "commit", "-m", "add submodule")
+	addTestSubmodule(t, dir, subSrc, "mysub")
 
 	// Make the submodule dirty
 	if err := os.WriteFile(filepath.Join(dir, "mysub", "dirty.go"), []byte("package sub\n// dirty\n"), 0o644); err != nil {
@@ -682,14 +675,14 @@ func TestRepoStateFingerprint_ManyDeletedFiles(t *testing.T) {
 	}
 }
 
-// TestComputeStateHash_CollisionResistance verifies that 10,000 similar inputs
+// TestStateHash_CollisionResistance verifies that 10,000 similar inputs
 // give 10,000 different hashes. This is a basic check, not a cryptographic
 // guarantee.
-func TestComputeStateHash_CollisionResistance(t *testing.T) {
+func TestStateHash_CollisionResistance(t *testing.T) {
 	hashes := make(map[string]string)
 	for i := range 10_000 {
 		input := fmt.Sprintf("# branch.oid %040d\x00", i)
-		h := computeStateHash(input)
+		h := stateHashOf(input)
 		if prev, ok := hashes[h]; ok {
 			t.Fatalf("collision: %q and %q both hash to %s", prev, input, h)
 		}

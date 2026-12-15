@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"testing/synctest"
 )
@@ -55,7 +56,7 @@ func TestIndexDeltaDocuments_LargeBatchHoldsBudget(t *testing.T) {
 		changed[i] = name
 	}
 
-	if _, err := indexDeltaDocuments(indexDir, "delta_large_repo", source, docs, indexParallelism(), changed); err != nil {
+	if _, err := indexDeltaDocuments(indexDir, "delta_large_repo", source, docs, runtime.GOMAXPROCS(0), changed); err != nil {
 		t.Fatalf("indexDeltaDocuments: %v", err)
 	}
 	if got := availableWeight(readSemaphore); got != testBudget {
@@ -122,7 +123,7 @@ func TestIndexDeltaDocuments_BlocksConcurrentReader(t *testing.T) {
 		// semaphore queue.
 		synctest.Wait()
 
-		if _, err := indexDeltaDocuments(indexDir, "delta_pressure_repo", source, docs, indexParallelism(), changed); err != nil {
+		if _, err := indexDeltaDocuments(indexDir, "delta_pressure_repo", source, docs, runtime.GOMAXPROCS(0), changed); err != nil {
 			t.Fatalf("indexDeltaDocuments: %v", err)
 		}
 		if shards := <-shardsAtAcquire; shards <= seedShards {
@@ -161,7 +162,7 @@ func TestIndexDeltaDocuments_ReleasesOnBuilderError(t *testing.T) {
 				makeFileContent(t, "ctrl1.go", []byte("package x\n")),
 				makeFileContent(t, "ctrl2.go", []byte("package y\n")),
 			}
-			opened, err := indexDeltaDocuments(tc.indexDir, tc.repoName, t.TempDir(), docs, indexParallelism(), []string{"ctrl1.go", "ctrl2.go"})
+			opened, err := indexDeltaDocuments(tc.indexDir, tc.repoName, t.TempDir(), docs, runtime.GOMAXPROCS(0), []string{"ctrl1.go", "ctrl2.go"})
 			if err == nil || opened != tc.wantOpened {
 				t.Fatalf("indexDeltaDocuments opened=%t error=%v, want opened=%t and an error", opened, err, tc.wantOpened)
 			}

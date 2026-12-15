@@ -332,8 +332,7 @@ func TestDeltaCommitted_SubmoduleHostStaysSearchable(t *testing.T) {
 	gitRunIn(t, subSrc, "add", ".")
 	gitRunIn(t, subSrc, "commit", "-m", "sub initial")
 
-	gitRunIn(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "mysub")
-	gitRunIn(t, dir, "commit", "-m", "add submodule")
+	addTestSubmodule(t, dir, subSrc, "mysub")
 
 	ctx := context.Background()
 	paths, plan := planGitTestCorpus(t, dir)

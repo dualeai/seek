@@ -43,6 +43,16 @@ func reportCLIError(w io.Writer, err error, verbose bool) {
 // newCLILogger writes text records to w from the Warn level, or from the
 // Debug level with verbose. Its handler promotes Zoekt index-damage notices
 // (zoektWarningHandler).
+//
+// Log records use these keys for these values:
+//
+//	root    the display root of a node (plan.displayRoot)
+//	path    any file or folder path; a lock path uses lock (the lock module)
+//	error   an error value
+//	reason  a short text that says why (Debug)
+//	cause   the user text of a cause (Warn only)
+//
+// A message starts with a capital letter and has no final period.
 func newCLILogger(w io.Writer, verbose bool) *slog.Logger {
 	level := slog.LevelWarn
 	if verbose {
@@ -144,8 +154,8 @@ func formatCLIError(err error) string {
 	if pathErr, ok := errors.AsType[*pathOperandError](err); ok {
 		return formatPathOperandError(pathErr)
 	}
-	if folderErr, ok := errors.AsType[*folderCorpusContextError](err); ok && errors.Is(err, fs.ErrNotExist) {
-		return fmt.Sprintf("seek: path does not exist: %q", folderErr.root)
+	if corpusErr, ok := errors.AsType[*corpusError](err); ok && errors.Is(err, fs.ErrNotExist) {
+		return fmt.Sprintf("seek: path does not exist: %q", corpusErr.root)
 	}
 	if _, ok := errors.AsType[*gitUnavailableError](err); ok {
 		return "seek: Git is required but was not found\n" +

@@ -562,7 +562,7 @@ func TestLateOnInferenceMatchesReferenceScores(t *testing.T) {
 		lateOnReferenceScoreCheck(t, sharedModel(t), sharedModelProvider, true)
 	})
 	t.Run(lateOnCPUProviderName, func(t *testing.T) {
-		t.Setenv(lateOnProviderEnv, lateOnCPUProviderName)
+		t.Setenv(envProvider, lateOnCPUProviderName)
 		lateOnReferenceScoreCheck(t, newPinnedLateOnModel(t), semanticProviderName, true)
 	})
 	if lateOnAcceleratedProviderName == lateOnCPUProviderName {
@@ -573,7 +573,7 @@ func TestLateOnInferenceMatchesReferenceScores(t *testing.T) {
 	// wrong, the check demotes it, so the automatic case above still passes.
 	// The scores logged here show how wrong the provider is.
 	t.Run(lateOnAcceleratedProviderName, func(t *testing.T) {
-		t.Setenv(lateOnProviderEnv, lateOnAcceleratedProviderName)
+		t.Setenv(envProvider, lateOnAcceleratedProviderName)
 		lateOnReferenceScoreCheck(t, newPinnedLateOnModel(t), semanticProviderName, false)
 	})
 }
@@ -994,27 +994,27 @@ func TestLateOnRowUsableTokenScansEveryMaskedToken(t *testing.T) {
 }
 
 func TestLateOnForcedProviderParsesEnvironment(t *testing.T) {
-	t.Setenv(lateOnProviderEnv, "")
+	t.Setenv(envProvider, "")
 	if forced, err := lateOnForcedProvider(); forced != "" || err != nil {
 		t.Fatalf("empty=%q err=%v, want automatic", forced, err)
 	}
-	t.Setenv(lateOnProviderEnv, "auto")
+	t.Setenv(envProvider, "auto")
 	if forced, err := lateOnForcedProvider(); forced != "" || err != nil {
 		t.Fatalf("auto=%q err=%v, want automatic", forced, err)
 	}
-	t.Setenv(lateOnProviderEnv, " "+lateOnCPUProviderName+" ")
+	t.Setenv(envProvider, " "+lateOnCPUProviderName+" ")
 	if forced, err := lateOnForcedProvider(); forced != lateOnCPUProviderName || err != nil {
 		t.Fatalf("cpu=%q err=%v", forced, err)
 	}
-	t.Setenv(lateOnProviderEnv, lateOnAcceleratedProviderName)
+	t.Setenv(envProvider, lateOnAcceleratedProviderName)
 	if forced, err := lateOnForcedProvider(); forced != lateOnAcceleratedProviderName || err != nil {
 		t.Fatalf("accelerated=%q err=%v", forced, err)
 	}
-	t.Setenv(lateOnProviderEnv, "CPU")
+	t.Setenv(envProvider, "CPU")
 	if forced, err := lateOnForcedProvider(); forced != lateOnCPUProviderName || err != nil {
 		t.Fatalf("mixed case=%q err=%v", forced, err)
 	}
-	t.Setenv(lateOnProviderEnv, "gpu")
+	t.Setenv(envProvider, "gpu")
 	err := func() error { _, err := lateOnForcedProvider(); return err }()
 	if err == nil {
 		t.Fatal("unknown provider did not fail")
@@ -1243,8 +1243,9 @@ func newTestLateOnModel(t *testing.T) *lateOnModel {
 
 // heldBuildContext is the context of an encoder build that a test holds.
 // newLateOnRowEncoder and newLateOnCPUBuildEncoder read the context error
-// first, in the sync.Once of the model. The first Err call closes started and
-// waits until release closes. So the build stays in its Once for that time.
+// first, in the build of the model's lazy encoder. The first Err call closes
+// started and waits until release closes. So the build stays running for that
+// time.
 type heldBuildContext struct {
 	context.Context
 	once    sync.Once
@@ -1261,16 +1262,27 @@ func (c *heldBuildContext) Err() error {
 }
 
 // closeDuringBuild starts a call of model that builds an encoder for the
-// index build, and holds the build at its start (heldBuildContext). It starts
-// Close while it holds the build, then lets the build go on. The call passed
-// the closed check before Close, so it must get its encoder. Close must wait
-// for the build and close what it made.
+// index build, and holds the build at its start (heldBuildContext). The
+// encoder builds with the model's context (lazy), so the test gives the held
+// context to the encoder that the call builds: the first one, or the build
+// session when the first one is built. It starts Close while it holds the
+// build, then lets the build go on. The call passed the closed check before
+// Close, so it must get its encoder. Close must wait for the build and close
+// what it made.
 func closeDuringBuild(t *testing.T, model *lateOnModel) {
 	t.Helper()
 	ctx := &heldBuildContext{Context: t.Context(), started: make(chan struct{}), release: make(chan struct{})}
+	target := model.first
+	select {
+	case <-model.first.ready:
+		target = model.build
+	default:
+	}
+	// No build of target started, so no goroutine reads its owner yet.
+	target.owner = ctx
 	built := make(chan error, 1)
 	go func() {
-		encoder, err := model.semanticRowEncoder(ctx, false)
+		encoder, err := model.semanticRowEncoder(t.Context(), false)
 		if err == nil && encoder == nil {
 			err = errors.New("no encoder and no error")
 		}
@@ -1283,9 +1295,9 @@ func closeDuringBuild(t *testing.T, model *lateOnModel) {
 	}
 	closed := make(chan error, 1)
 	go func() { closed <- model.Close() }()
-	// Close sets closed first. Wait for it, so Close starts before the build
-	// goes on.
-	for !model.closed.Load() {
+	// Close marks the encoder closed first. Wait for it, so Close starts
+	// before the build goes on.
+	for !target.shut.Load() {
 		runtime.Gosched()
 	}
 	close(ctx.release)
@@ -1332,24 +1344,43 @@ func TestLateOnModelCloseAtEachStage(t *testing.T) {
 	t.Run("close during the first build", func(t *testing.T) {
 		model := newTestLateOnModel(t)
 		closeDuringBuild(t, model)
-		if model.encoder == nil || model.encoder.session != nil {
+		if model.first.value == nil || model.first.value.session != nil {
 			t.Fatal("Close did not close the encoder of the build in flight")
 		}
 	})
 	t.Run("close during the build session", func(t *testing.T) {
-		t.Setenv(lateOnProviderEnv, lateOnCPUProviderName)
+		t.Setenv(envProvider, lateOnCPUProviderName)
 		model := newTestLateOnModel(t)
 		if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
 			t.Fatal(err)
 		}
-		if !model.encoder.interactive {
+		if !model.first.value.interactive {
 			t.Fatal("the first CPU session is not sized for one call")
 		}
 		closeDuringBuild(t, model)
-		if model.build == nil || model.build.session != nil {
+		if model.build.value == nil || model.build.value.session != nil {
 			t.Fatal("Close did not close the build session in flight")
 		}
 	})
+}
+
+// TestLateOnModelFirstEncoderOutlivesACanceledCaller makes the first encoder
+// request with a canceled context. That caller gets its cancel, and the next
+// caller still gets the encoder: the build runs with the model's context, so
+// the cancel of the first caller is not kept as the encoder error.
+func TestLateOnModelFirstEncoderOutlivesACanceledCaller(t *testing.T) {
+	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
+	model := newTestLateOnModel(t)
+	t.Cleanup(func() { _ = model.Close() })
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := model.semanticRowEncoder(canceled, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first call with a canceled context: err=%v, want context.Canceled", err)
+	}
+	encoder, err := model.semanticRowEncoder(t.Context(), true)
+	if err != nil || encoder == nil {
+		t.Fatalf("call after a canceled first call: encoder=%v err=%v, want an encoder", encoder, err)
+	}
 }
 
 // TestLateOnSessionThreadsFollowTheFirstUse pins the CPU provider. A model
@@ -1362,7 +1393,7 @@ func TestLateOnModelCloseAtEachStage(t *testing.T) {
 // round(8*2/3) = 5, on each host.
 func TestLateOnSessionThreadsFollowTheFirstUse(t *testing.T) {
 	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
-	t.Setenv(lateOnProviderEnv, lateOnCPUProviderName)
+	t.Setenv(envProvider, lateOnCPUProviderName)
 	previous := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	const build, interactive = 2, 5
@@ -1380,7 +1411,7 @@ func TestLateOnSessionThreadsFollowTheFirstUse(t *testing.T) {
 		if _, err := model.PrepareSemanticQuery(t.Context(), "parse the request"); err != nil {
 			t.Fatal(err)
 		}
-		if model.build != nil {
+		if model.build.value != nil {
 			t.Fatal("a query after the build made a second session")
 		}
 	})
@@ -1389,20 +1420,20 @@ func TestLateOnSessionThreadsFollowTheFirstUse(t *testing.T) {
 		if _, err := model.PrepareSemanticQuery(t.Context(), "parse the request"); err != nil {
 			t.Fatal(err)
 		}
-		if model.encoder.callCPUs != interactive {
-			t.Fatalf("query session threads=%d, want %d", model.encoder.callCPUs, interactive)
+		if model.first.value.callCPUs != interactive {
+			t.Fatalf("query session threads=%d, want %d", model.first.value.callCPUs, interactive)
 		}
 		// Scoring is one call too: it uses the query session.
 		if _, err := scoreWithTestSemanticEmbedder(t.Context(), model, "parse the request", lateOnBenchmarkDocuments(4)); err != nil {
 			t.Fatal(err)
 		}
-		if model.build != nil {
+		if model.build.value != nil {
 			t.Fatal("a scoring call made the build session")
 		}
 		if got := model.SemanticCallCPUs(t.Context()); got != build {
 			t.Fatalf("build call CPUs after a query=%d, want %d (a session of its own)", got, build)
 		}
-		if model.build == nil || model.build == model.encoder {
+		if model.build.value == nil || model.build.value == model.first.value {
 			t.Fatal("the build did not get a session of its own")
 		}
 	})

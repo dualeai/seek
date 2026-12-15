@@ -3,14 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -197,10 +195,11 @@ func TestFix_ConcurrentSearchDuringReindex_Stress(t *testing.T) {
 // runs and the new commit is searchable. The other TestFix_* tests only edit
 // the working tree (HEAD stays), so they never test this path.
 //
-// The publish must also keep its lock through the swap. Two FIFOs stop it
-// under that lock: the .swapping marker before the first move, and the family
-// manifest after the last move. When the read of the first FIFO ends, the
-// publish runs between the two FIFOs, so a shared lock must fail.
+// The publish must also hold its lock when it starts the swap. The lock
+// module writes the end line of the wait in the publisher's goroutine after
+// it took the lock, and the probe runs there: a shared lock must fail. The
+// probe runs when the publish takes the lock; the publish keeps the hold to
+// its return, so the swap runs under it.
 func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "stable.go", "package main\n// always_committed_marker\n")
@@ -208,14 +207,25 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	paths, plan := planGitTestCorpus(t, dir)
 
 	reindexGit(t, ctx, paths, plan)
-	markerFIFO := filepath.Join(plan.cacheDir, swappingMarkerFile+".tmp")
-	manifestFIFO := filepath.Join(plan.indexDir, familyManifestFile+".tmp")
-	for _, fifo := range []string{markerFIFO, manifestFIFO} {
-		if err := syscall.Mkfifo(fifo, 0o644); err != nil {
-			t.Fatal(err)
-		}
+	lockPath := corpusLock.path(plan.cacheDir)
+	waiting := make(chan struct{}, 1)
+	var probe struct {
+		held bool
+		err  error
 	}
-	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockExclusive)
+	installTestLogHandler(t, &testLogHandler{
+		recorder: &testLogRecorder{}, minLevel: slog.LevelWarn,
+		signal: corpusLock.waitLine(lockExclusive), signalLock: lockPath, signaled: waiting,
+		action: "Waited for the lock", actionLock: lockPath,
+		act: sync.OnceFunc(func() {
+			// The publisher holds the publish lock now, before its swap.
+			hold, ok, err := corpusLock.try(plan.cacheDir, lockShared)
+			if ok {
+				hold.release()
+			}
+			probe.held, probe.err = !ok, err
+		}),
+	})
 	read, readCtx, err := openNodeRead(ctx, plan, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -241,70 +251,15 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("the held read lost the committed marker while the publish waited: files=%d err=%v", len(files), err)
 	}
-	if label := readPublishFIFO(t, markerFIFO, built); label != familyCommitted.label() {
-		t.Fatalf(".swapping=%q, want %q", label, familyCommitted.label())
-	}
-	probe, probeOK, probeErr := corpusLock.try(plan.cacheDir, lockShared)
-	probe.release()
-	readPublishFIFO(t, manifestFIFO, built)
 	if err := <-built; err != nil {
 		t.Fatalf("build after the read: %v", err)
 	}
-	if probeErr != nil || probeOK {
-		t.Fatalf("a shared lock during the swap: ok=%v err=%v, want held: the publish freed its lock before the swap", probeOK, probeErr)
+	if probe.err != nil || !probe.held {
+		t.Fatalf("a shared lock when the publish took its lock: held=%v err=%v, want held", probe.held, probe.err)
 	}
 	if files, err := searchPlannedCorpusForTest(ctx, plan, "new_commit_marker"); err != nil || len(files) == 0 {
 		t.Fatalf("the new commit is not searchable after the publish: files=%d err=%v", len(files), err)
 	}
-}
-
-// readPublishFIFO opens the FIFO at path and reads it to its end. A build
-// writes the file at path with writeCacheFile, so its open of the FIFO waits
-// for this open: the build stops there. When the read ends, the build has
-// written the file. A build that ends while the FIFO is still at path did not
-// write the file, and the test fails with the build's result. When the build
-// ended after its write, its result goes back on built. A build that skips
-// the write and stops at a later FIFO makes the test wait until the go test
-// timeout.
-func readPublishFIFO(t *testing.T, path string, built chan error) string {
-	t.Helper()
-	type result struct {
-		data []byte
-		err  error
-	}
-	read := make(chan result, 1)
-	go func() {
-		fifo, err := os.Open(path)
-		if err != nil {
-			read <- result{err: err}
-			return
-		}
-		data, err := io.ReadAll(fifo)
-		_ = fifo.Close()
-		read <- result{data: data, err: err}
-	}()
-	var got result
-	select {
-	case got = <-read:
-	case err := <-built:
-		// A build that opened the FIFO renamed it before it ended.
-		if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
-			// An open to write ends the open of the read goroutine.
-			go func() {
-				if fifo, openErr := os.OpenFile(path, os.O_WRONLY, 0); openErr == nil {
-					_ = fifo.Close()
-				}
-			}()
-			<-read
-			t.Fatalf("the build ended before it wrote %s: %v", filepath.Base(path), err)
-		}
-		built <- err
-		got = <-read
-	}
-	if got.err != nil {
-		t.Fatalf("read %s: %v", filepath.Base(path), got.err)
-	}
-	return string(got.data)
 }
 
 // TestDescriptionReadDuringRepublish_Stress runs description reads in 8

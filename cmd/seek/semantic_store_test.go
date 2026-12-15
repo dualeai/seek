@@ -208,7 +208,7 @@ func writeTestUSearchShard(dir string, rows int) ([]semanticUSearchShard, error)
 		}
 		id := sha256.Sum256(fmt.Appendf(nil, "%s %d %d", name, start, count))
 		shards = append(shards, semanticUSearchShard{
-			Check:            semanticRowsCheckOf(info),
+			Check:            fileStampOf(info),
 			Name:             name,
 			Start:            uint64(start),
 			Rows:             uint64(count),
@@ -1113,7 +1113,7 @@ func TestFullCheckRejectsRowWithWrongID(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest.RowsFile = artifact
-	manifest.RowsCheck = semanticRowsCheck{}
+	manifest.RowsCheck = fileStamp{}
 	if err := os.Remove(filepath.Join(dir, semanticManifestFile)); err != nil {
 		t.Fatal(err)
 	}

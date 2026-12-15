@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -104,16 +102,8 @@ func lateOnCoreMLCacheDirectoryForKey(key string) (string, error) {
 		return "", err
 	}
 	directory := filepath.Join(providerArtifactRoot(cacheRoot), "mlprogram-static", key)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	if err := mkdirCache(directory, 0o700); err != nil {
 		return "", fmt.Errorf("create Core ML model cache: %w", err)
-	}
-	// MkdirAll creates with the right mode, so only an older or tampered
-	// directory needs fixing. Checking first keeps a metadata write off every
-	// process start.
-	if info, err := os.Stat(directory); err == nil && info.Mode().Perm() != 0o700 {
-		if err := os.Chmod(directory, 0o700); err != nil {
-			return "", fmt.Errorf("set Core ML model cache permissions: %w", err)
-		}
 	}
 	touchProviderArtifactUse(directory)
 	return directory, nil
@@ -134,17 +124,15 @@ func lateOnHostOSBuild() string {
 	return product + "-" + build
 }
 
+// lateOnCoreMLCacheKey names the compiled model of one runtime, host OS
+// build, provider option set, and model. The option count comes before the
+// options, so the option list and the model field cannot trade bytes.
 func lateOnCoreMLCacheKey(model []byte, runtimeVersion string, providerOptions map[string]string) string {
-	hash := sha256.New()
-	hash.Write([]byte("seek-coreml-cache-v2\x00"))
-	writeSemanticHashField(hash, []byte(runtimeVersion))
-	writeSemanticHashField(hash, []byte(lateOnHostOSBuild()))
+	k := newCacheKey("seek-coreml-cache-v3").add(runtimeVersion, lateOnHostOSBuild()).addUint(uint64(len(providerOptions)))
 	for _, key := range slices.Sorted(maps.Keys(providerOptions)) {
-		writeSemanticHashField(hash, []byte(key))
-		writeSemanticHashField(hash, []byte(providerOptions[key]))
+		k.add(key, providerOptions[key])
 	}
-	writeSemanticHashField(hash, model)
-	return hex.EncodeToString(hash.Sum(nil)[:16])
+	return k.addBytes(model).hex(16)
 }
 
 // lateOnProbeSession runs the fixed probe batch through one session and hands
@@ -230,15 +218,7 @@ func touchProviderArtifactUse(directory string) {
 	if readLateOnProviderRecord(verdict).verdict == lateOnVerdictRejected {
 		return
 	}
-	file, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	if err := file.Close(); err != nil {
-		return
-	}
-	now := time.Now()
-	_ = os.Chtimes(marker, now, now)
+	_ = touchCacheMarker(marker)
 }
 
 // lateOnVerdictRecheck, lateOnVerdictFaultsBeforeRejection and
@@ -541,10 +521,10 @@ func lateOnProbeVerdict(
 
 // writeLateOnProviderVerdict stores the verdict beside the compiled model.
 // Processes write it with no lock, so each write has its own temporary file
-// (writeSharedCacheFile). A write failure only costs the next process another
+// (writeCacheFile). A write failure only costs the next process another
 // probe, so it never fails the search.
 func writeLateOnProviderVerdict(path string, verdict string) {
-	if err := writeSharedCacheFile(filepath.Dir(path), filepath.Base(path), verdict+"\n"); err != nil {
+	if err := writeCacheFile(filepath.Dir(path), filepath.Base(path), verdict+"\n"); err != nil {
 		slog.Debug("Could not record the semantic provider verdict", "error", err)
 	}
 }

@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"log/slog"
 	"os"
 	"path"
@@ -31,17 +30,12 @@ type semanticRowKey [sha256.Size]byte
 // row's vectors: the model and tokenizer, the representation, the codec, and
 // the inference runtime.
 var semanticRowKeyPrefix = sync.OnceValue(func() []byte {
-	hash := sha256.New()
-	for _, field := range []string{
-		"seek-semantic-row-key-v1",
+	return newCacheKey("seek-semantic-row-key-v1").add(
 		semanticModelCompatibility(),
 		semanticRepresentationCompatibility(),
 		semanticVectorCodec,
 		semanticInferenceRuntime(),
-	} {
-		writeSemanticHashField(hash, []byte(field))
-	}
-	return hash.Sum(nil)
+	).sum()
 })
 
 // makeSemanticRowKey hashes the row key prefix (semanticRowKeyPrefix) and the
@@ -138,8 +132,7 @@ func (plan node) folderSemanticSource(state string) string {
 	if state == "" {
 		return ""
 	}
-	base := sha256.Sum256([]byte(plan.modelPathBase()))
-	return state + "-" + hex.EncodeToString(base[:8])
+	return state + "-" + newCacheKey("seek-folder-model-base-v1").add(plan.modelPathBase()).hex(8)
 }
 
 // modelPathBase is the slash path that the model reads a node's file paths
@@ -258,19 +251,15 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 		dirs = append(dirs, stagedBase)
 		holder = append(holder, false)
 	}
-	generations := make([]*semanticGeneration, len(dirs))
-	var wait sync.WaitGroup
-	for index, dir := range dirs {
-		wait.Go(func() {
-			generation, err := openGenerationAt(dir)
-			if err != nil {
-				slog.Debug("semantic generation not reused", "dir", dir, "error", err)
-				return
-			}
-			generations[index] = generation
-		})
+	generations, errs := openEach(len(dirs), func(index int) (*semanticGeneration, error) {
+		return openGenerationAt(dirs[index])
+	})
+	for index, err := range errs {
+		if err != nil {
+			// A failed generation stays nil.
+			slog.Debug("Semantic generation not reused", "path", dirs[index], "error", err)
+		}
 	}
-	wait.Wait()
 	// A holder generation takes the tail rule (add) when two sets cover at
 	// most half of its files (semanticGenerationShape). The sets are the
 	// names, and the files whose tail is not plain, which add keeps too. The

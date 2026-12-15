@@ -64,7 +64,7 @@ func scoreWithTestSemanticEmbedder(
 // once.
 func TestSemanticModelFutureReusesOneQueryForRetrievalAndRerank(t *testing.T) {
 	scorer := observeModel(&hybridTestScorer{})
-	future := newSemanticModelFuture(scorer.factory())
+	future := newSemanticModelFuture(t.Context(), scorer.factory())
 
 	const callers = 8
 	prepared := make([]*semanticQueryEmbedding, callers)
@@ -130,7 +130,7 @@ func (scorer *waitingQueryScorer) PrepareSemanticQuery(
 // TestSemanticModelFutureCloseWaitsForStartedQuery starts a query and closes
 // the future before the query ends: on success, on a query failure, and on a
 // cancelled context. Close waits for the query, then closes the model once.
-// A later caller gets the stored query result.
+// A later caller gets the closed error.
 func TestSemanticModelFutureCloseWaitsForStartedQuery(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -154,10 +154,10 @@ func TestSemanticModelFutureCloseWaitsForStartedQuery(t *testing.T) {
 					}
 				}()
 				scorer := observeModel(&waitingQueryScorer{release: release, err: test.err})
-				future := newSemanticModelFuture(scorer.factory())
+				future := newSemanticModelFuture(ctx, scorer.factory())
 				// Close right after startQuery: it must already see the query
 				// as started and wait for it.
-				future.startQuery(ctx, "find request handler")
+				future.startQuery("find request handler")
 				closed := make(chan error, 1)
 				go func() { closed <- future.Close() }()
 				synctest.Wait()
@@ -176,9 +176,10 @@ func TestSemanticModelFutureCloseWaitsForStartedQuery(t *testing.T) {
 				if scorer.prepares.Load() != 1 || scorer.closes.Load() != 1 {
 					t.Fatalf("calls prepare=%d close=%d", scorer.prepares.Load(), scorer.closes.Load())
 				}
-				// A later caller gets the stored query result.
-				if _, _, err := future.prepareQuery(t.Context(), "find request handler"); !errors.Is(err, test.err) {
-					t.Fatalf("query error=%v, want %v", err, test.err)
+				// A caller after Close gets the closed error: Close closed
+				// the model of the stored query.
+				if _, _, err := future.prepareQuery(t.Context(), "find request handler"); !errors.Is(err, errSemanticModelClosed) {
+					t.Fatalf("query error after Close=%v, want %v", err, errSemanticModelClosed)
 				}
 			})
 		})
@@ -187,10 +188,10 @@ func TestSemanticModelFutureCloseWaitsForStartedQuery(t *testing.T) {
 
 func TestSemanticModelFutureCloseAfterFactoryFailure(t *testing.T) {
 	want := errors.New("model setup failed")
-	future := newSemanticModelFuture(func(context.Context) (semanticModel, error) {
+	future := newSemanticModelFuture(t.Context(), func(context.Context) (semanticModel, error) {
 		return nil, want
 	})
-	future.startQuery(t.Context(), "find request handler")
+	future.startQuery("find request handler")
 	if _, _, err := future.prepareQuery(t.Context(), "find request handler"); !errors.Is(err, want) {
 		t.Fatalf("query error=%v, want %v", err, want)
 	}

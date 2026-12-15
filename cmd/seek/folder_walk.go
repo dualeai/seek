@@ -6,13 +6,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
-	"github.com/cespare/xxhash/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,38 +24,39 @@ const gitEntryName = ".git"
 // sees the tree change. The skip set serves every walk of the node. The graph
 // expansion warns about the unreadable folders of a kept node only.
 type folderCapture struct {
-	folderWalk
-	stale atomic.Bool
+	capture[folderWalk]
 	// skipDirs are the directories below the root that hold no content of
 	// this node. They are Git nodes, failed nodes, bare repositories, and
-	// directories that the walk could not read (recordUnreadable).
+	// directories that the walk could not read (recordUnreadable). They are
+	// never stale.
 	skipDirs map[string]struct{}
 }
 
-// current returns the captured state and files while no route has seen a
-// change.
-func (c *folderCapture) current() (string, []folderCandidate, bool) {
-	if c == nil || c.stale.Load() {
-		return "", nil, false
+// current returns the captured walk while no route has seen a change; a nil
+// capture has none.
+func (c *folderCapture) current() (folderWalk, bool) {
+	if c == nil {
+		return folderWalk{}, false
 	}
-	return c.stateHash, c.selected, true
+	return c.capture.current()
 }
 
-// invalidate marks the capture stale once a route sees the tree change.
+// invalidate marks the capture stale once a route sees the tree change; a nil
+// capture does nothing.
 func (c *folderCapture) invalidate() {
 	if c != nil {
-		c.stale.Store(true)
+		c.capture.invalidate()
 	}
 }
 
 // warnUnreadableFolders writes the one unreadable-folder warning of a kept
 // folder node.
 func warnUnreadableFolders(plan node) {
-	if plan.folder == nil || plan.folder.unreadable == 0 {
+	if plan.folder == nil || plan.folder.value.unreadable == 0 {
 		return
 	}
 	slog.Warn("Some folders could not be read; their files are not searched",
-		"root", plan.root, "folders", plan.folder.unreadable, "first", plan.folder.firstUnreadable)
+		"root", plan.displayRoot, "folders", plan.folder.value.unreadable, "first", plan.folder.value.firstUnreadable)
 }
 
 // captureFolderNode walks a folder node once for the graph expansion. It
@@ -68,7 +67,7 @@ func captureFolderNode(ctx context.Context, plan node) (*folderCapture, []gitPat
 	if err != nil {
 		return nil, nil, err
 	}
-	return &folderCapture{folderWalk: walk, skipDirs: found.skipDirs}, found.gitRoots, nil
+	return &folderCapture{capture: capture[folderWalk]{value: walk}, skipDirs: found.skipDirs}, found.gitRoots, nil
 }
 
 // folderSkipDirs returns the directories that the walk of plan does not enter.
@@ -147,7 +146,7 @@ func walkFolderNode(ctx context.Context, plan node, collect bool, found *folderB
 	w.cond = sync.NewCond(&w.mu)
 	w.push(plan.root, "")
 	var workers sync.WaitGroup
-	for range indexParallelism() {
+	for range runtime.GOMAXPROCS(0) {
 		workers.Go(w.work)
 	}
 	workers.Wait()
@@ -324,7 +323,7 @@ func (w *folderWalker) visit(job folderDirJob) error {
 		return nil
 	}
 	result := folderDirResult{rel: job.rel, identity: id}
-	h := xxhash.New()
+	h := newStateHash("seek-folder-dir-v1")
 	dirFD := int(dirFile.Fd())
 	for _, entry := range entries {
 		name := entry.Name()
@@ -353,7 +352,7 @@ func (w *folderWalker) visit(job folderDirJob) error {
 			result.candidates = append(result.candidates, candidate)
 		}
 	}
-	result.digest = h.Sum64()
+	result.digest = h.sum64()
 	w.mu.Lock()
 	w.dirs = append(w.dirs, result)
 	w.mu.Unlock()
@@ -389,14 +388,11 @@ func (w *folderWalker) result(plan node) folderWalk {
 		unreadable:      w.unreadable,
 		firstUnreadable: w.firstUnreadable,
 	}
-	var numBuf [20]byte
 	for _, dir := range dirs {
 		if dir.files == 0 {
 			continue
 		}
-		appendFolderFingerprintPart(h, "dir")
-		appendFolderFingerprintPart(h, dir.rel)
-		appendFolderFingerprintBytes(h, strconv.AppendUint(numBuf[:0], dir.digest, 10))
+		h.add("dir", dir.rel).addUint(dir.digest)
 		walk.selectedCount += dir.files
 		if w.collect {
 			walk.selected = append(walk.selected, dir.candidates...)

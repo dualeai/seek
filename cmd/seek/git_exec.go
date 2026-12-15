@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // gitHardeningArgs keep repository configuration from running programs. Seek
@@ -120,7 +122,38 @@ func gitHonorsNoLazyFetch(out []byte) bool {
 
 // gitVersions holds the `git version` output of each Git executable path that
 // this command ran.
-var gitVersions sync.Map
+var gitVersions commandMemo[[]byte]
+
+// commandMemo keeps one value per key for the command (one command is one
+// process). Concurrent first calls of a key share one run (singleflight). A
+// failed run is not kept. A caller whose context is alive runs again when the
+// shared run ended by another caller's cancel.
+type commandMemo[V any] struct {
+	done   sync.Map
+	flight singleflight.Group
+}
+
+func (m *commandMemo[V]) get(ctx context.Context, key string, load func(context.Context) (V, error)) (V, error) {
+	for {
+		if v, ok := m.done.Load(key); ok {
+			return v.(V), nil
+		}
+		v, err, _ := m.flight.Do(key, func() (any, error) {
+			v, err := load(ctx)
+			if err == nil {
+				m.done.Store(key, v)
+			}
+			return v, err
+		})
+		if err == nil {
+			return v.(V), nil
+		}
+		if ctx.Err() != nil || !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			var zero V
+			return zero, err
+		}
+	}
+}
 
 // requireNoLazyFetch fails a partial clone's Git commands when the installed
 // Git ignores GIT_NO_LAZY_FETCH. Such a Git would fetch missing blobs from the
@@ -144,15 +177,9 @@ func gitVersion(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, &gitUnavailableError{cause: err}
 	}
-	if out, cached := gitVersions.Load(gitPath); cached {
-		return out.([]byte), nil
-	}
-	version, err := gitOutput(ctx, gitCommand(ctx, "", []string{"version"}), "git version")
-	if err != nil {
-		return nil, err
-	}
-	out, _ := gitVersions.LoadOrStore(gitPath, version)
-	return out.([]byte), nil
+	return gitVersions.get(ctx, gitPath, func(ctx context.Context) ([]byte, error) {
+		return gitOutput(ctx, gitCommand(ctx, "", []string{"version"}), "git version")
+	})
 }
 
 // gitCommand creates a Git command with gitHardeningArgs and a sanitized
@@ -261,10 +288,9 @@ type repoGitConfig struct {
 	partialClone bool
 }
 
-// repoConfigCache holds one repoGitConfig per repository directory. One search
-// command is one process, so an entry lives for one command. It keeps no
-// failed read.
-var repoConfigCache sync.Map
+// repoConfigs holds one repoGitConfig per repository directory for the
+// command (commandMemo). It keeps no failed read.
+var repoConfigs commandMemo[repoGitConfig]
 
 // repoIsPartialClone reports a promisor remote. A config that Seek cannot read
 // reports false: every Git command of that repository fails anyway.
@@ -274,28 +300,25 @@ func repoIsPartialClone(ctx context.Context, repoDir string) bool {
 }
 
 // readRepoGitConfig reads the filter drivers and the partial-clone mark of
-// repoDir, once per command.
+// repoDir, once per command: concurrent first reads share one Git child.
 func readRepoGitConfig(ctx context.Context, repoDir string) (repoGitConfig, error) {
-	if cached, ok := repoConfigCache.Load(repoDir); ok {
-		return cached.(repoGitConfig), nil
-	}
-	// Git config runs no driver, so this read needs no overrides.
-	cmd := gitCommand(ctx, repoDir, []string{
-		"config", "--show-scope", "--includes", "--null", "--get-regexp",
-		`^(filter\..*\.(clean|smudge|process|required)|extensions\.partialclone|remote\..*\.promisor)$`,
+	return repoConfigs.get(ctx, repoDir, func(ctx context.Context) (repoGitConfig, error) {
+		// Git config runs no driver, so this read needs no overrides.
+		cmd := gitCommand(ctx, repoDir, []string{
+			"config", "--show-scope", "--includes", "--null", "--get-regexp",
+			`^(filter\..*\.(clean|smudge|process|required)|extensions\.partialclone|remote\..*\.promisor)$`,
+		})
+		out, err := gitOutput(ctx, cmd, "git config")
+		// Exit 1 with no output means no key matched. A directory outside any
+		// repository reads only the global and system config.
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 && len(out) == 0 {
+			err = nil
+		}
+		if err != nil {
+			return repoGitConfig{}, err
+		}
+		return parseRepoGitConfig(out), nil
 	})
-	out, err := gitOutput(ctx, cmd, "git config")
-	// Exit 1 with no output means no key matched. A directory outside any
-	// repository reads only the global and system config.
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 && len(out) == 0 {
-		err = nil
-	}
-	if err != nil {
-		return repoGitConfig{}, err
-	}
-	config := parseRepoGitConfig(out)
-	repoConfigCache.Store(repoDir, config)
-	return config, nil
 }
 
 // parseRepoGitConfig parses `git config --show-scope --null` records: scope

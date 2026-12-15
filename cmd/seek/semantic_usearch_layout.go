@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"hash"
 	"io"
@@ -256,18 +255,12 @@ func semanticUSearchShardID(
 	plan semanticUSearchShardPlan,
 	coarse semanticCoarseSet,
 ) string {
-	hash := sha256.New()
-	writeSemanticHashField(hash, []byte("seek-usearch-shard-v1"))
-	writeSemanticHashField(hash, []byte(compatibility))
-	writeSemanticHashField(hash, plan.digest[:])
-	var count [8]byte
-	binary.LittleEndian.PutUint64(count[:], plan.rows)
-	_, _ = hash.Write(count[:])
+	k := newCacheKey("seek-usearch-shard-v1").add(compatibility).addBytes(plan.digest[:]).addUint(plan.rows)
 	for row := range coarse.Len() {
 		vectors := coarse.At(row)
-		_, _ = hash.Write(unsafe.Slice((*byte)(unsafe.Pointer(vectors)), unsafe.Sizeof(*vectors)))
+		k.addRaw(unsafe.Slice((*byte)(unsafe.Pointer(vectors)), unsafe.Sizeof(*vectors)))
 	}
-	return hex.EncodeToString(hash.Sum(nil))
+	return k.hex(sha256.Size)
 }
 
 // semanticUSearchShardSource is a graph shard of a published generation that
@@ -316,14 +309,11 @@ type semanticUSearchShardReuse struct {
 // recorded length. A file that its recorded check does not match must hash to
 // its recorded SHA-256, or the build makes the shard again.
 func verifySemanticUSearchShardSource(source semanticUSearchShardSource) (semanticUSearchShardReuse, error) {
-	info, err := os.Lstat(source.path)
-	if err != nil {
-		return semanticUSearchShardReuse{}, err
-	}
-	if !info.Mode().IsRegular() || uint64(info.Size()) != source.shard.Bytes {
+	info, ok := lstatRegular(source.path)
+	if !ok || uint64(info.Size()) != source.shard.Bytes {
 		return semanticUSearchShardReuse{}, fmt.Errorf("USearch shard %s is not its recorded file", source.path)
 	}
-	if semanticRowsCheckOf(info) != source.shard.Check {
+	if fileStampOf(info) != source.shard.Check {
 		semanticShardsHashed.Add(1)
 		if err := validateSemanticArtifact(source.path, source.shard.semanticArtifact); err != nil {
 			return semanticUSearchShardReuse{}, err
@@ -336,15 +326,15 @@ func verifySemanticUSearchShardSource(source semanticUSearchShardSource) (semant
 // new file. A link must give the verified file, with no change since the
 // check. Otherwise, or when the file system refuses the link, a copy hashes
 // the bytes that it copies.
-func (reuse semanticUSearchShardReuse) place(path string) (semanticRowsCheck, error) {
+func (reuse semanticUSearchShardReuse) place(path string) (fileStamp, error) {
 	source := reuse.source
 	if source.link {
 		info, err := os.Lstat(source.path)
 		if err == nil && os.SameFile(info, reuse.verified) &&
-			semanticRowsCheckOf(info) == semanticRowsCheckOf(reuse.verified) && os.Link(source.path, path) == nil {
+			fileStampOf(info) == fileStampOf(reuse.verified) && os.Link(source.path, path) == nil {
 			linked, err := os.Lstat(path)
 			if err == nil && os.SameFile(reuse.verified, linked) {
-				return semanticRowsCheckOf(linked), nil
+				return fileStampOf(linked), nil
 			}
 			_ = os.Remove(path)
 		}
@@ -355,10 +345,10 @@ func (reuse semanticUSearchShardReuse) place(path string) (semanticRowsCheck, er
 // copySemanticUSearchShard copies the graph file of source to path. The bytes
 // that it copies must hash to the recorded SHA-256. A copy does not change the
 // source file, so a build can make it as soon as it decides.
-func copySemanticUSearchShard(source semanticUSearchShardSource, path string) (semanticRowsCheck, error) {
-	input, err := openRegularSemanticFile(source.path)
+func copySemanticUSearchShard(source semanticUSearchShardSource, path string) (fileStamp, error) {
+	input, err := openRegularCacheFile(source.path)
 	if err != nil {
-		return semanticRowsCheck{}, err
+		return fileStamp{}, err
 	}
 	defer func() { _ = input.Close() }()
 	copied, err := writeSemanticArtifact(path, func(writer io.Writer) error {
@@ -374,9 +364,9 @@ func copySemanticUSearchShard(source semanticUSearchShardSource, path string) (s
 	}
 	if err != nil {
 		_ = os.Remove(path)
-		return semanticRowsCheck{}, err
+		return fileStamp{}, err
 	}
-	return semanticRowsCheckOf(info), nil
+	return fileStampOf(info), nil
 }
 
 // refreshSemanticUSearchChecks records a new check for each graph shard of
@@ -391,16 +381,15 @@ func refreshSemanticUSearchChecks(dir string) {
 	if err != nil || len(manifest.USearchFiles) == 0 {
 		return
 	}
-	checks := make([]semanticRowsCheck, len(manifest.USearchFiles))
+	checks := make([]fileStamp, len(manifest.USearchFiles))
 	refreshed := make([]bool, len(manifest.USearchFiles))
 	var hashes errgroup.Group
 	hashes.SetLimit(runtime.GOMAXPROCS(0))
 	for index, shard := range manifest.USearchFiles {
 		hashes.Go(func() error {
 			path := filepath.Join(dir, shard.Name)
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() || uint64(info.Size()) != shard.Bytes ||
-				semanticRowsCheckOf(info) == shard.Check {
+			info, ok := lstatRegular(path)
+			if !ok || uint64(info.Size()) != shard.Bytes || fileStampOf(info) == shard.Check {
 				return nil
 			}
 			semanticShardsHashed.Add(1)
@@ -409,8 +398,8 @@ func refreshSemanticUSearchChecks(dir string) {
 			}
 			// The file must be the one that the hash read.
 			if after, err := os.Lstat(path); err == nil && os.SameFile(info, after) &&
-				semanticRowsCheckOf(after) == semanticRowsCheckOf(info) {
-				checks[index], refreshed[index] = semanticRowsCheckOf(info), true
+				fileStampOf(after) == fileStampOf(info) {
+				checks[index], refreshed[index] = fileStampOf(info), true
 			}
 			return nil
 		})

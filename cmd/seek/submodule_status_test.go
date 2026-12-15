@@ -17,8 +17,7 @@ func TestRun_GitlinkReplacedByFileIsSearched(t *testing.T) {
 	f := newGraphFixture(t)
 	sub := f.GitRepo("sub", "s.txt", "submodule content\n")
 	parent := f.GitRepo("parent", "p.txt", "parent content\n")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", sub, "mysub")
-	gitRunIn(t, parent, "commit", "-m", "add submodule")
+	addTestSubmodule(t, parent, sub, "mysub")
 	if err := os.RemoveAll(filepath.Join(parent, "mysub")); err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +56,7 @@ func TestGitlinkSymlinkIsNoEdge(t *testing.T) {
 			f := newGraphFixture(t)
 			sub := f.GitRepo("sub", "s.txt", "submodule content\n")
 			parent := f.graphRepo("parent", "p.txt", marker)
-			gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mysub")
-			gitRunIn(t, parent, "commit", "-q", "-m", "add submodule")
+			addTestSubmodule(t, parent, sub, "mysub")
 			if err := os.RemoveAll(filepath.Join(parent, "mysub")); err != nil {
 				t.Fatal(err)
 			}

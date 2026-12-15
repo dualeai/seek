@@ -332,7 +332,7 @@ func semanticUSearchLayout() string {
 // semanticUSearchAssetKey is the digest of the bundled library (70 to 90 KB
 // compressed, so the hash costs about 30 us).
 func semanticUSearchAssetKey() string {
-	return semanticRuntimeAssetKey(semanticUSearchCompressedRuntime)
+	return contentKey(semanticUSearchCompressedRuntime)
 }
 
 func extractSemanticUSearchRuntime() (string, error) {
@@ -585,7 +585,7 @@ func prepareSemanticUSearchShard(
 		return shard, nil, err
 	}
 	semanticUSearchShardsBuilt.Add(1)
-	shard.semanticArtifact, shard.Check = artifact, semanticRowsCheckOf(info)
+	shard.semanticArtifact, shard.Check = artifact, fileStampOf(info)
 	return shard, nil, nil
 }
 

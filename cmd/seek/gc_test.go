@@ -1668,16 +1668,17 @@ func plantProviderArtifact(tb testing.TB, cacheRoot, key string, age time.Durati
 }
 
 // TestOrphanManifestTmpNames checks temp names that the orphan sweep removes:
-// the fixed .tmp name of the family manifest and the temp files of
-// writeSharedCacheFile (.bm25-v2, .size). The records and .state stay.
+// the temporary files of the family manifest and of the .bm25-v2 and .size
+// records (cacheTempBase). The records, .state, and its temporary file stay.
 func TestOrphanManifestTmpNames(t *testing.T) {
 	for name, want := range map[string]bool{
-		familyManifestFile + ".tmp":           true,
-		bm25StatsFile + sharedTmpInfix + "1":  true,
-		corpusSizeFile + sharedTmpInfix + "2": true,
-		bm25StatsFile:                         false,
-		corpusSizeFile:                        false,
-		stateFile:                             false,
+		familyManifestFile + cacheTempInfix + "1": true,
+		bm25StatsFile + cacheTempInfix + "1":      true,
+		corpusSizeFile + cacheTempInfix + "2":     true,
+		bm25StatsFile:                             false,
+		corpusSizeFile:                            false,
+		stateFile:                                 false,
+		stateFile + cacheTempInfix + "3":          false,
 	} {
 		if got := isOrphanManifestTmpName(name); got != want {
 			t.Errorf("isOrphanManifestTmpName(%q) = %t, want %t", name, got, want)
@@ -1703,8 +1704,8 @@ func TestSweepCorpusOrphansRemovesOldSharedTmpFiles(t *testing.T) {
 		}
 		return path
 	}
-	gone := []string{write(bm25StatsFile+sharedTmpInfix+"1", old), write(corpusSizeFile+sharedTmpInfix+"2", old)}
-	kept := []string{write(bm25StatsFile+sharedTmpInfix+"3", now), write(bm25StatsFile, old), write(corpusSizeFile, old)}
+	gone := []string{write(bm25StatsFile+cacheTempInfix+"1", old), write(corpusSizeFile+cacheTempInfix+"2", old)}
+	kept := []string{write(bm25StatsFile+cacheTempInfix+"3", now), write(bm25StatsFile, old), write(corpusSizeFile, old)}
 	sweepCorpusOrphans(corpusDirEntry{name: "c", path: dir}, now)
 	for _, path := range gone {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {

@@ -98,14 +98,11 @@ type semanticDocumentSource func(context.Context) (<-chan fileContent, func() er
 // *folderReadError ends the read context, the finish function returns it.
 func folderReadSource(stream func(context.Context, context.CancelCauseFunc) <-chan fileContent) semanticDocumentSource {
 	return func(streamCtx context.Context) (<-chan fileContent, func() error) {
-		readCtx, cancel := context.WithCancelCause(streamCtx)
-		documents := stream(readCtx, cancel)
+		read, done := newReadStop(streamCtx)
+		documents := stream(read.ctx, read.stop)
 		return documents, func() error {
-			defer cancel(nil)
-			if readErr, ok := errors.AsType[*folderReadError](context.Cause(readCtx)); ok {
-				return readErr
-			}
-			return nil
+			defer done()
+			return read.err()
 		}
 	}
 }
@@ -709,27 +706,13 @@ func buildSemanticGeneration(
 // starts in series took 170 ms, and at the same time 37 ms. A failed start
 // closes the parsers that started and returns the error of the first worker.
 func startSemanticCtagsParsers(count int) ([]ctags.Parser, error) {
-	parsers := make([]ctags.Parser, count)
-	errs := make([]error, count)
-	var wait sync.WaitGroup
-	for index := range parsers {
-		wait.Go(func() {
-			// TODO(https://github.com/sourcegraph/go-ctags/issues/27): go-ctags
-			// drops a tag whose reply line has 4,096 bytes or more, with no
-			// error. Such a symbol then gets no unit of its own.
-			parsers[index], errs[index] = ctags.New(ctags.Options{Bin: os.Getenv(envCtagsCommand)})
-		})
-	}
-	wait.Wait()
-	for _, err := range errs {
-		if err == nil {
-			continue
-		}
-		for _, parser := range parsers {
-			if parser != nil {
-				parser.Close()
-			}
-		}
+	parsers, err := openAll(count, func(int) (ctags.Parser, error) {
+		// TODO(https://github.com/sourcegraph/go-ctags/issues/27): go-ctags
+		// drops a tag whose reply line has 4,096 bytes or more, with no
+		// error. Such a symbol then gets no unit of its own.
+		return ctags.New(ctags.Options{Bin: os.Getenv(envCtagsCommand)})
+	}, ctags.Parser.Close)
+	if err != nil {
 		return nil, fmt.Errorf("start semantic ctags worker: %w", err)
 	}
 	return parsers, nil
@@ -738,19 +721,10 @@ func startSemanticCtagsParsers(count int) ([]ctags.Parser, error) {
 // takeSemanticWindowTokenizers takes one tokenizer per extraction worker for
 // the window split, building the missing ones at the same time.
 func takeSemanticWindowTokenizers(ctx context.Context, count int) ([]*lateOnTokenizer, error) {
-	tokenizers := make([]*lateOnTokenizer, count)
-	errs := make([]error, count)
-	var wait sync.WaitGroup
-	for index := range tokenizers {
-		wait.Go(func() {
-			tokenizers[index], errs[index] = lateOnTokenizers.take(ctx)
-		})
-	}
-	wait.Wait()
-	if err := errors.Join(errs...); err != nil {
-		for _, tokenizer := range tokenizers {
-			lateOnTokenizers.release(tokenizer)
-		}
+	tokenizers, err := openAll(count, func(int) (*lateOnTokenizer, error) {
+		return lateOnTokenizers.take(ctx)
+	}, lateOnTokenizers.release)
+	if err != nil {
 		return nil, fmt.Errorf("start semantic window tokenizer: %w", err)
 	}
 	return tokenizers, nil
@@ -1234,6 +1208,14 @@ func (w *semanticRowWriter) finish(ok bool) (uint64, semanticSizedArtifact, sema
 	}
 	if ok && err == nil {
 		err = errors.Join(w.fine.Truncate(int64(fineBytes)), w.coarse.Truncate(int64(coarseBytes)))
+	}
+	if ok && err == nil {
+		// The fine and coarse vector files are trusted by their length only
+		// (semanticSizedArtifact). After a power cut, a published generation
+		// could keep a file whose data the disk lost, and searches would
+		// trust it and drop semantic results with no error. So the data
+		// reaches the disk before the folder is published.
+		err = errors.Join(syncFileData(w.coarse), syncFileBarrier(w.fine))
 	}
 	err = errors.Join(err, w.fine.Close(), w.coarse.Close())
 	return w.rows, semanticSizedArtifact{Bytes: fineBytes}, semanticSizedArtifact{Bytes: coarseBytes}, err

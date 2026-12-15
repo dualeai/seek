@@ -20,7 +20,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/daulet/tokenizers"
 	"github.com/klauspost/compress/zstd"
@@ -69,17 +68,12 @@ type lateOnRuntimeBundle struct {
 // closes the model only after all borrowers have finished.
 type lateOnModel struct {
 	punctuation map[int]struct{}
-	encoderOnce sync.Once
-	encoder     *lateOnStaticRowEncoder
-	encoderErr  error
-	// buildOnce and build are a second CPU session for the index build, made
-	// only when the first one is sized for one call (semanticRowEncoder).
-	buildOnce sync.Once
-	build     *lateOnStaticRowEncoder
-	buildErr  error
-	// closed makes every encoder request (semanticRowEncoder) after Close
-	// return errLateOnModelClosed.
-	closed atomic.Bool
+	// first is the encoder of the first call. build is a second CPU session
+	// for the index build, made only when the first one is sized for one
+	// call (semanticRowEncoder). After Close, each returns
+	// errLateOnModelClosed.
+	first *lazy[*lateOnStaticRowEncoder]
+	build *lazy[*lateOnStaticRowEncoder]
 }
 
 // lateOnTokenizerJSON is the decoded tokenizer asset, read once per process.
@@ -225,13 +219,10 @@ func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	go func() { _, _ = lateOnModelBytes() }()
 	var runtimePath string
 	var runtimeErr error
-	installed := make(chan struct{})
-	go func() {
-		runtimePath, runtimeErr = ensureLateOnRuntime(bundle)
-		close(installed)
-	}()
+	var installs sync.WaitGroup
+	installs.Go(func() { runtimePath, runtimeErr = ensureLateOnRuntime(bundle) })
 	punctuation, punctuationErr := lateOnTokenizers.punctuationIDs(ctx)
-	<-installed
+	installs.Wait()
 	if runtimeErr != nil {
 		return nil, fmt.Errorf("prepare ONNX Runtime: %w", runtimeErr)
 	}
@@ -241,7 +232,11 @@ func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	if err := ensureLateOnEnvironment(runtimePath); err != nil {
 		return nil, err
 	}
-	return &lateOnModel{punctuation: punctuation}, nil
+	return &lateOnModel{
+		punctuation: punctuation,
+		first:       newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
+		build:       newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
+	}, nil
 }
 
 func newLateOnSessionOptions() (*ort.SessionOptions, error) {
@@ -258,7 +253,8 @@ func newLateOnSessionOptions() (*ort.SessionOptions, error) {
 
 // ensureLateOnEnvironment loads the ONNX Runtime library at runtimePath and
 // turns off its telemetry, once per process. Each later call returns the
-// result of the first.
+// result of the first. It is a process-wide memo with no context whose first
+// argument wins, so it is a sync.Once with its error, not a lazy value.
 func ensureLateOnEnvironment(runtimePath string) error {
 	lateOnEnvironmentOnce.Do(func() {
 		ort.SetSharedLibraryPath(runtimePath)
@@ -542,47 +538,40 @@ func (s *lateOnModel) scoreDocumentBatch(
 // On 18 CPUs, one call at a time on 12 threads encodes about 245 rows/s
 // (523 ms per 128 rows). The build's calls, 3 threads each, encode about
 // 650 rows/s in total (the 100k-row pass took 153.9 s).
+// Both encoders build with the model's context (lazy), so a canceled node
+// cannot become the encoder error of the command.
 func (s *lateOnModel) semanticRowEncoder(ctx context.Context, interactive bool) (*lateOnStaticRowEncoder, error) {
-	if s.closed.Load() {
-		return nil, errLateOnModelClosed
-	}
-	s.encoderOnce.Do(func() {
-		s.encoder, s.encoderErr = newLateOnRowEncoder(ctx, interactive)
+	first, err := s.first.get(ctx, func(owner context.Context) (*lateOnStaticRowEncoder, error) {
+		return newLateOnRowEncoder(owner, interactive)
 	})
-	if interactive || s.encoderErr != nil || !s.encoder.interactive {
-		return s.encoder, s.encoderErr
+	if interactive || err != nil || !first.interactive {
+		return first, err
 	}
-	s.buildOnce.Do(func() {
-		s.build, s.buildErr = newLateOnCPUBuildEncoder(ctx)
-	})
-	if s.buildErr != nil {
+	build, err := s.build.get(ctx, newLateOnCPUBuildEncoder)
+	if errors.Is(err, errLateOnModelClosed) || ctx.Err() != nil {
+		return nil, err
+	}
+	if err != nil {
 		// The first session still works, with fewer calls at a time.
-		slog.Debug("Index build session unavailable; using the query session", "error", s.buildErr)
-		return s.encoder, nil
+		slog.Debug("Index build session unavailable; using the query session", "error", err)
+		return first, nil
 	}
-	return s.build, nil
+	return build, nil
 }
 
 // errLateOnModelClosed is the error of every encoder request
 // (semanticRowEncoder) after Close.
 var errLateOnModelClosed = errors.New("the semantic model is closed")
 
+// Close waits for each encoder build that runs now, stops later ones, and
+// closes each built encoder. It writes neither encoder, because a call that
+// passed the closed check can still read both (lazy.close).
 func (s *lateOnModel) Close() error {
-	s.closed.Store(true)
-	// Each Once waits for a construction that runs now. With none, it stops a
-	// later call from building one. So Close reads the encoder fields after
-	// their write. Close writes neither encoder pointer, because a call that
-	// passed the closed check can still read both.
-	s.encoderOnce.Do(func() { s.encoderErr = errLateOnModelClosed })
-	s.buildOnce.Do(func() { s.buildErr = errLateOnModelClosed })
-	var closeErr error
-	for _, encoder := range []*lateOnStaticRowEncoder{s.encoder, s.build} {
-		closeErr = errors.Join(closeErr, encoder.Close())
-	}
+	release := func(encoder *lateOnStaticRowEncoder) error { return encoder.Close() }
 	// Keep the process-wide tokenizers and the shared environment loaded for
 	// the process lifetime. Unloading the ONNX library after inference can
 	// race with its native thread cleanup.
-	return closeErr
+	return errors.Join(s.build.close(release), s.first.close(release))
 }
 
 // newLateOnTokenizer parses the tokenizer asset and checks the IDs of its
@@ -1096,7 +1085,6 @@ func ensureLateOnRuntime(bundle lateOnRuntimeBundle) (string, error) {
 	return installPrivateAsset(
 		directory,
 		bundle.FileName,
-		".onnxruntime-*.tmp",
 		bundle.Bytes,
 		bundle.SHA256,
 		func(writer io.Writer) error {

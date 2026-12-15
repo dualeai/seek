@@ -1330,3 +1330,32 @@ func TestChangedFolderCandidatesSkipsRemovedFiles(t *testing.T) {
 		t.Fatalf("changed files %v, want [d f]", changed)
 	}
 }
+
+// TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes adds a symbolic link in
+// a commit. The index reads a link blob (its target), so the estimate of the
+// commit range counts its 37 bytes, with and without the probe. The estimate
+// of the whole commit counts the link and the file the same way, from the
+// sizes of git ls-tree -l and from the probe reads.
+func TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes(t *testing.T) {
+	requireGit(t)
+	const content = "package main\n"
+	dir := initGitRepoNoRemote(t, "a.go", content)
+	from := gitOutputIn(t, dir, "rev-parse", "HEAD")
+	target := strings.Repeat("t", 37)
+	if err := os.Symlink(target, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	gitRunIn(t, dir, "add", "link")
+	gitRunIn(t, dir, "commit", "-q", "-m", "add a link")
+	to := gitOutputIn(t, dir, "rev-parse", "HEAD")
+	paths := gitPaths{RepoDir: dir}
+	for _, probe := range []bool{false, true} {
+		if got, err := committedDeltaBytes(t.Context(), paths, from, to, probe); err != nil || got != int64(len(target)) {
+			t.Errorf("committedDeltaBytes(probe=%t) = %d, %v; want %d", probe, got, err, len(target))
+		}
+		want := int64(len(content) + len(target))
+		if got, err := committedContentBytes(t.Context(), paths, to, probe); err != nil || got != want {
+			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
+		}
+	}
+}

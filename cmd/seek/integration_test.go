@@ -1277,8 +1277,7 @@ func TestRun_GitDirectoryOperandDiscoversNestedSubmoduleRecursively(t *testing.T
 
 	grandSrc := initGitRepoNoRemote(t, "grand.go", "package grand\n// recursive_submodule_marker\n")
 	nestedSrc := initGitRepoNoRemote(t, "nested.go", "package nested\n")
-	gitRunIn(t, nestedSrc, "-c", "protocol.file.allow=always", "submodule", "add", grandSrc, "grand")
-	gitRunIn(t, nestedSrc, "commit", "-m", "add grand submodule")
+	addTestSubmodule(t, nestedSrc, grandSrc, "grand")
 
 	parent := initGitRepo(t, "app.go", "package main\n")
 	scope := filepath.Join(parent, "scope")
@@ -1290,8 +1289,7 @@ func TestRun_GitDirectoryOperandDiscoversNestedSubmoduleRecursively(t *testing.T
 	}
 	gitRunIn(t, parent, "add", "scope")
 	gitRunIn(t, parent, "commit", "-m", "add scope")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", nestedSrc, filepath.Join("scope", "nested"))
-	gitRunIn(t, parent, "commit", "-m", "add nested submodule")
+	addTestSubmodule(t, parent, nestedSrc, filepath.Join("scope", "nested"))
 	gitRunIn(t, filepath.Join(parent, "scope", "nested"), "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
 
 	setTestUserCache(t)
@@ -1315,8 +1313,7 @@ func TestRun_FolderOperandDiscoversNestedSubmoduleRecursively(t *testing.T) {
 	grandSrc := initGitRepoNoRemote(t, "grand.go", "package grand\n// folder_recursive_submodule_marker\n")
 	parent := t.TempDir()
 	nested := initGitRepoNoRemoteAt(t, filepath.Join(parent, "nested"), "nested.go", "package nested\n")
-	gitRunIn(t, nested, "-c", "protocol.file.allow=always", "submodule", "add", grandSrc, "grand")
-	gitRunIn(t, nested, "commit", "-m", "add grand submodule")
+	addTestSubmodule(t, nested, grandSrc, "grand")
 	gitRunIn(t, nested, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
 
 	setTestUserCache(t)
@@ -1452,8 +1449,7 @@ func TestRun_GitDirectoryOperandDiscoversSubmoduleGitlink(t *testing.T) {
 	gitRunIn(t, parent, "commit", "-m", "add scope")
 
 	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n// submodule_scope_marker\n")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, filepath.Join("scope", "sub"))
-	gitRunIn(t, parent, "commit", "-m", "add submodule")
+	addTestSubmodule(t, parent, subSrc, filepath.Join("scope", "sub"))
 
 	setTestUserCache(t)
 	t.Chdir(parent)
@@ -1573,8 +1569,7 @@ func TestRun_GitRootOperandDiscoversSubmoduleGitlink(t *testing.T) {
 
 	parent := initGitRepo(t, "app.go", "package main\n// parent_visible_marker\n")
 	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n// root_submodule_marker\n")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "sub")
-	gitRunIn(t, parent, "commit", "-m", "add submodule")
+	addTestSubmodule(t, parent, subSrc, "sub")
 
 	setTestUserCache(t)
 	t.Chdir(t.TempDir())

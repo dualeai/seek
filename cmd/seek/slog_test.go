@@ -42,21 +42,24 @@ func captureTestLogsWithAction(t *testing.T, minLevel slog.Level, message string
 	return installTestLogHandler(t, handler)
 }
 
-// installTestLogHandler makes handler the default logger until the test ends.
-// At cleanup it also restores the output and flags of the log package, which
-// slog.SetDefault changes.
+// installTestLogHandler makes handler the default logger until the test ends
+// (saveTestLogger).
 func installTestLogHandler(t *testing.T, handler *testLogHandler) *testLogRecorder {
 	t.Helper()
-	oldLogger := slog.Default()
-	oldLogWriter := log.Writer()
-	oldLogFlags := log.Flags()
+	t.Cleanup(saveTestLogger())
 	slog.SetDefault(slog.New(handler))
-	t.Cleanup(func() {
-		slog.SetDefault(oldLogger)
-		log.SetOutput(oldLogWriter)
-		log.SetFlags(oldLogFlags)
-	})
 	return handler.recorder
+}
+
+// saveTestLogger saves the default slog logger and the output and flags of
+// the log package, which slog.SetDefault changes. restore puts all back.
+func saveTestLogger() (restore func()) {
+	logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	return func() {
+		slog.SetDefault(logger)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	}
 }
 
 func (r *testLogRecorder) Records() []slog.Record {
@@ -73,7 +76,7 @@ func (r *testLogRecorder) Records() []slog.Record {
 // channel or an act function, it also reads the records below minLevel. It
 // sends on signaled for each record whose message is signal and whose "lock"
 // attribute is signalLock. It calls act for each record whose message is
-// action.
+// action and, when actionLock is set, whose "lock" attribute is actionLock.
 type testLogHandler struct {
 	recorder   *testLogRecorder
 	minLevel   slog.Level
@@ -81,6 +84,7 @@ type testLogHandler struct {
 	signalLock string
 	signaled   chan struct{}
 	action     string
+	actionLock string
 	act        func()
 }
 
@@ -89,7 +93,7 @@ func (h *testLogHandler) Enabled(_ context.Context, level slog.Level) bool {
 }
 
 func (h *testLogHandler) Handle(_ context.Context, record slog.Record) error {
-	if h.act != nil && record.Message == h.action {
+	if h.act != nil && record.Message == h.action && (h.actionLock == "" || testLogAttrs(record)["lock"] == h.actionLock) {
 		h.act()
 	}
 	if h.signaled != nil && record.Message == h.signal && testLogAttrs(record)["lock"] == h.signalLock {

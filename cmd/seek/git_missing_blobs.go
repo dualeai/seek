@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -141,29 +139,28 @@ func gitObjectStoreFingerprint(ctx context.Context, repoDir string) (string, err
 // mtime of each fan-out directory (a new loose object). It is also the name,
 // size, and mtime of each pack file.
 func objectDirectoryFingerprint(dir string) (string, error) {
-	hash := sha256.New()
 	info, err := os.Stat(dir)
 	if err != nil {
 		return "", err
 	}
-	_, _ = fmt.Fprintf(hash, "%d\n", info.ModTime().UnixNano())
 	packs, err := os.ReadDir(filepath.Join(dir, "pack"))
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
+	k := newCacheKey("seek-git-object-store-v2").addUint(uint64(info.ModTime().UnixNano()), uint64(len(packs)))
 	for _, pack := range packs {
 		info, err := pack.Info()
 		if err != nil {
 			return "", err
 		}
-		_, _ = fmt.Fprintf(hash, "%s %d %d\n", pack.Name(), info.Size(), info.ModTime().UnixNano())
+		k.add(pack.Name()).addUint(uint64(info.Size()), uint64(info.ModTime().UnixNano()))
 	}
 	for fanOut := range 256 {
 		if info, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%02x", fanOut))); err == nil {
-			_, _ = fmt.Fprintf(hash, "%02x %d\n", fanOut, info.ModTime().UnixNano())
+			k.addUint(uint64(fanOut), uint64(info.ModTime().UnixNano()))
 		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)[:12]), nil
+	return k.hex(12), nil
 }
 
 // buildObjectStoreFingerprint returns the fingerprint that a build records. It

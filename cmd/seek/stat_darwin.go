@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -24,4 +25,17 @@ const sfDataless = 0x40000000
 // SF_DATALESS.
 func statDataless(st *unix.Stat_t) bool {
 	return st.Flags&sfDataless != 0
+}
+
+// syncFileData writes the data of f to the drive (fsync(2)). On macOS it does
+// not flush the drive cache: syncFileBarrier orders the writes.
+func syncFileData(f *os.File) error { return unix.Fsync(int(f.Fd())) }
+
+// syncFileBarrier writes the data of f to the drive and puts a barrier after
+// it (fcntl F_BARRIERFSYNC), so a later write, such as the rename that
+// publishes the file or its folder, reaches the disk after it. It costs about
+// 0.7 ms against about 4 ms for F_FULLFSYNC (File.Sync).
+func syncFileBarrier(f *os.File) error {
+	_, err := unix.FcntlInt(f.Fd(), unix.F_BARRIERFSYNC, 0)
+	return err
 }

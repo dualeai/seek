@@ -601,7 +601,7 @@ func (store corpusStore) recoverIncompleteSwap(ctx context.Context) error {
 	torn, err := familyShardFiles(store.indexDir, shardFamilyFromLabel(marker))
 	if err != nil {
 		// Best-effort recovery: clearing state below still forces a rebuild.
-		slog.Warn("Cannot enumerate torn shard family", "index_dir", store.indexDir, "error", err)
+		slog.Warn("Cannot enumerate torn shard family", "path", store.indexDir, "error", err)
 	}
 	for _, f := range torn {
 		_ = os.Remove(f)

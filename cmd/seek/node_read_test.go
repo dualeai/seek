@@ -31,8 +31,8 @@ func TestNodeReadSharesOneLoad(t *testing.T) {
 		}}
 	}
 	first, second := shard("a.go"), shard("b.go")
-	read.load.Do(func() {
-		read.loaded = nodeShards{searchers: []zoekt.Searcher{first, second}, paths: []string{"a.zoekt", "b.zoekt"}}
+	read.load.start(func(context.Context) (nodeShards, error) {
+		return nodeShards{searchers: []zoekt.Searcher{first, second}, paths: []string{"a.zoekt", "b.zoekt"}}, nil
 	})
 	for range 2 {
 		files, err := read.search(readCtx, &query.Const{Value: true}, defaultSearchConfig())

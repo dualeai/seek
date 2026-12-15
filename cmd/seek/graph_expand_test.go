@@ -117,8 +117,7 @@ func TestGraphParentStateStableWhenChildChanges(t *testing.T) {
 	f := newGraphFixture(t)
 	child := f.graphRepo("source", "c.txt", marker)
 	parent := f.graphRepo("parent", "p.txt", marker)
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", child, "sub")
-	gitRunIn(t, parent, "commit", "-m", "add submodule")
+	addTestSubmodule(t, parent, child, "sub")
 	nested := f.graphRepo("parent/nested", "n.txt", marker)
 	setTestUserCache(t)
 
@@ -213,8 +212,7 @@ func TestGraphAmbiguousBoundaryAsksGit(t *testing.T) {
 		writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "ign.txt\n")
 		gitRunIn(t, repo, "add", "s.txt", ".gitignore")
 		gitRunIn(t, repo, "commit", "-m", "content")
-		gitRunIn(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", child, "sub")
-		gitRunIn(t, repo, "commit", "-m", "add submodule")
+		addTestSubmodule(t, repo, child, "sub")
 		f.graphFile("work/sep/ign.txt", marker)
 		setTestUserCache(t)
 
@@ -236,8 +234,7 @@ func TestGraphAmbiguousBoundaryAsksGit(t *testing.T) {
 		f := newGraphFixture(t)
 		child := f.graphRepo("source", "private.txt", marker)
 		victim := f.graphRepo("victim", "v.txt", marker)
-		gitRunIn(t, victim, "-c", "protocol.file.allow=always", "submodule", "add", child, "sec")
-		gitRunIn(t, victim, "commit", "-m", "add submodule")
+		addTestSubmodule(t, victim, child, "sec")
 		evil := f.path("dl/evil")
 		writeFixtureFile(t, filepath.Join(evil, ".git"), "gitdir: "+filepath.Join(victim, ".git", "modules", "sec")+"\n")
 		f.graphFile("dl/evil/local.txt", marker)
@@ -441,8 +438,7 @@ func TestGraphAmbiguousBoundaryAsksGit(t *testing.T) {
 		f := newGraphFixture(t)
 		child := f.graphRepo("source", "c.txt", marker)
 		parent := f.graphRepo("work/parent", "p.txt", marker)
-		gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", child, "sub")
-		gitRunIn(t, parent, "commit", "-m", "add submodule")
+		addTestSubmodule(t, parent, child, "sub")
 		worktree := f.path("work/wt")
 		gitRunIn(t, parent, "worktree", "add", "-q", "-b", "wt", worktree)
 		gitRunIn(t, worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
@@ -473,8 +469,7 @@ func TestGraphGitProcessCount(t *testing.T) {
 		f.graphRepo("folder/"+rel, "x.txt", marker)
 	}
 	parent := f.graphRepo("folder/parent", "p.txt", marker)
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "sub")
-	gitRunIn(t, parent, "commit", "-q", "-m", "add submodule")
+	addTestSubmodule(t, parent, child, "sub")
 	setTestUserCache(t)
 	const nodes = 4 // a, b, parent, parent/sub
 	if got := graphSearch(t, marker, f.path("folder")); len(got) != nodes {
@@ -575,8 +570,8 @@ func TestCapturedStateLastsUntilAChange(t *testing.T) {
 		if err != nil || slices.Contains(state.Files, "b.txt") {
 			t.Fatalf("files=%q err=%v, want the capture", state.Files, err)
 		}
-		if _, selected, ok := folderPlan.folder.current(); !ok || len(selected) != 1 {
-			t.Fatalf("folder capture ok=%t selected=%d, want the capture", ok, len(selected))
+		if walk, ok := folderPlan.folder.current(); !ok || len(walk.selected) != 1 {
+			t.Fatalf("folder capture ok=%t selected=%d, want the capture", ok, len(walk.selected))
 		}
 	}
 	if !errors.Is(treeChanged(gitPlan), errGitIndexStateChanged) || !errors.Is(treeChanged(folderPlan), errGitIndexStateChanged) {
@@ -586,7 +581,7 @@ func TestCapturedStateLastsUntilAChange(t *testing.T) {
 	if err != nil || !slices.Contains(state.Files, "b.txt") {
 		t.Fatalf("files=%q err=%v, want a fresh status", state.Files, err)
 	}
-	if _, _, ok := folderPlan.folder.current(); ok {
+	if _, ok := folderPlan.folder.current(); ok {
 		t.Fatal("the folder capture survived a detected change")
 	}
 }
@@ -622,8 +617,7 @@ func TestGraphFailedChildWarnsOnce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(parent, "libs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "libs/sub")
-	gitRunIn(t, parent, "commit", "-q", "-m", "add submodule")
+	addTestSubmodule(t, parent, child, "libs/sub")
 	sub := filepath.Join(parent, "libs", "sub")
 	writeFixtureFile(t, filepath.Join(sub, ".git"), "gitdir: ../../missing\n")
 	setTestUserCache(t)

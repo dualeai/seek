@@ -56,15 +56,6 @@ const (
 // Seek falls back to.
 const lateOnCPUProviderName = "cpu"
 
-// lateOnProviderEnv pins the semantic provider. It exists so a bug report can
-// name one provider instead of whichever one this host selected. An empty
-// value, or "auto", keeps the automatic choice.
-//
-// A name that this build cannot use stops a search. It does not stop seek gc
-// or a --lexical-only search. They do not load the model, so they do not read
-// the setting, and a typo in it must not stop them.
-const lateOnProviderEnv = "SEEK_PROVIDER"
-
 // lateOnForcedProvider returns the pinned provider name, or an empty string for
 // the automatic choice. An unknown value is an error: a silent fallback would
 // defeat the reason the operator pinned it.
@@ -72,7 +63,7 @@ func lateOnForcedProvider() (string, error) {
 	// A list of accepted names, not a switch. On targets without an
 	// accelerator, both provider names hold the same value, and a switch
 	// rejects that as a duplicate case.
-	value := strings.ToLower(strings.TrimSpace(os.Getenv(lateOnProviderEnv)))
+	value := strings.ToLower(strings.TrimSpace(os.Getenv(envProvider)))
 	if value == "" || value == "auto" {
 		return "", nil
 	}
@@ -88,12 +79,7 @@ func lateOnForcedProvider() (string, error) {
 		quoted = append(quoted, strconv.Quote(name))
 	}
 	quoted = append(quoted, strconv.Quote("auto"))
-	return "", fmt.Errorf(
-		"%s is %q; this build accepts %s",
-		lateOnProviderEnv,
-		value,
-		strings.Join(quoted, ", "),
-	)
+	return "", envError(envProvider, value, fmt.Errorf("this build accepts %s", strings.Join(quoted, ", ")))
 }
 
 // semanticProviderName reports the provider in use. After an encoder chose a
@@ -322,7 +308,7 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 		if providerErr != nil {
 			return nil, fmt.Errorf("create LateOn CPU session: %w", providerErr)
 		}
-		cpuReason := "pinned by " + lateOnProviderEnv
+		cpuReason := "pinned by " + envProvider
 		if forced == "" {
 			cpuReason = "rejected by a cached provider check"
 		}
@@ -416,7 +402,7 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 		reason = "only provider"
 	}
 	if forced != "" {
-		reason = "pinned by " + lateOnProviderEnv
+		reason = "pinned by " + envProvider
 	}
 	lateOnSelectedProvider.Store(selected)
 	slog.Debug(

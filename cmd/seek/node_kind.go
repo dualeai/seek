@@ -25,7 +25,7 @@ type folderNode struct{}
 func (g *gitNode) prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error) {
 	state, err := gitNodeState(ctx, plan, g.paths)
 	if err != nil {
-		return openedNode{}, gitCorpusError(g.paths.RepoDir, plan.indexDir, err)
+		return openedNode{}, newCorpusError(corpusKindGit, g.paths.RepoDir, plan.indexDir, err)
 	}
 	// One combined whole-repo index serves both scoped and unscoped
 	// searches; the scope applies at search time.
@@ -63,7 +63,7 @@ func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecu
 		}
 		indexState = corpusStale
 	}
-	capture := plan.folder
+	captured := plan.folder
 	// After a tree change, the shared capture is stale, and this prepare
 	// walked the folder again. The index's state file then holds the state
 	// that it built or checked. Without this state, a node read again after a
@@ -79,8 +79,8 @@ func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecu
 		// (folderSemanticSource). The read checks the state under the lock
 		// (readStateFile in readNodeEvidence).
 		version: func() (string, string, bool) {
-			if state, _, ok := capture.current(); ok {
-				return state, plan.folderSemanticSource(state), true
+			if walk, ok := captured.current(); ok {
+				return walk.stateHash, plan.folderSemanticSource(walk.stateHash), true
 			}
 			return built, plan.folderSemanticSource(built), built != ""
 		},

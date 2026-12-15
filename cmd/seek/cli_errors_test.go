@@ -36,7 +36,7 @@ func TestFormatCLIError(t *testing.T) {
 		},
 		{
 			name: "folder root removed during the search",
-			err:  folderCorpusError(plan, fmt.Errorf("read folder root: %w", fs.ErrNotExist)),
+			err:  newCorpusError(corpusKindFolder, plan.root, plan.indexDir, fmt.Errorf("read folder root: %w", fs.ErrNotExist)),
 			want: "seek: path does not exist: \"/work/src\"",
 		},
 		{
@@ -51,7 +51,7 @@ func TestFormatCLIError(t *testing.T) {
 		},
 		{
 			name: "git not found",
-			err:  gitCorpusError("/work/repo", "/cache/index", &gitUnavailableError{cause: errors.New("not found")}),
+			err:  newCorpusError(corpusKindGit, "/work/repo", "/cache/index", &gitUnavailableError{cause: errors.New("not found")}),
 			want: "seek: Git is required but was not found\n" +
 				"hint: install Git and ensure git is on PATH",
 		},
@@ -100,7 +100,8 @@ func TestReportCLIError_VerboseKeepsUserMessageAndAddsDetail(t *testing.T) {
 	logs := captureTestLogs(t, slog.LevelDebug)
 
 	var out bytes.Buffer
-	err := gitCorpusError(
+	err := newCorpusError(
+		corpusKindGit,
 		"/work/repo",
 		"/cache/index",
 		&gitUnavailableError{cause: errors.New("technical detail")},
@@ -137,7 +138,8 @@ func TestReportCLIError_VerboseNoMatchIsSilent(t *testing.T) {
 func TestReportStaleIndexWarning_CtagsHidesTechnicalContextAtWarn(t *testing.T) {
 	logs := captureTestLogs(t, slog.LevelDebug)
 
-	err := gitCorpusError(
+	err := newCorpusError(
+		corpusKindGit,
 		"/secret/repo",
 		"/secret/cache/index",
 		&ctagsUnavailableError{command: "/configured/ctags", cause: fs.ErrPermission},
@@ -181,7 +183,8 @@ func TestReportStaleIndexWarning_CtagsHidesTechnicalContextAtWarn(t *testing.T) 
 func TestReportStaleIndexWarning_GenericHidesTechnicalContextAtWarn(t *testing.T) {
 	logs := captureTestLogs(t, slog.LevelDebug)
 
-	err := gitCorpusError(
+	err := newCorpusError(
+		corpusKindGit,
 		"/secret/repo",
 		"/secret/cache/index",
 		errors.New("private backend detail"),
@@ -212,7 +215,7 @@ func TestReportStaleIndexWarning_CancellationDoesNotWarn(t *testing.T) {
 		t.Run(cause.Error(), func(t *testing.T) {
 			logs := captureTestLogs(t, slog.LevelWarn)
 
-			reportStaleIndexWarning(gitCorpusError("/repo", "/cache/index", cause))
+			reportStaleIndexWarning(newCorpusError(corpusKindGit, "/repo", "/cache/index", cause))
 			if records := logs.Records(); len(records) != 0 {
 				t.Fatalf("cancellation records=%+v, want none", records)
 			}
@@ -225,7 +228,7 @@ func TestReportStaleIndexWarning_CancellationDoesNotWarn(t *testing.T) {
 // the path.
 func TestKeptFilesWarningNamesTheFile(t *testing.T) {
 	recorder := captureTestLogs(t, slog.LevelWarn)
-	reportStaleIndexWarning(gitCorpusError("/repo", "/index", &dirtyFilesKept{files: []string{"b.txt", "c.txt"}, cause: fmt.Errorf("read /repo/b.txt: %w", &fs.PathError{Op: "open", Path: "/repo/b.txt", Err: syscall.EIO})}))
+	reportStaleIndexWarning(newCorpusError(corpusKindGit, "/repo", "/index", &dirtyFilesKept{files: []string{"b.txt", "c.txt"}, cause: fmt.Errorf("read /repo/b.txt: %w", &fs.PathError{Op: "open", Path: "/repo/b.txt", Err: syscall.EIO})}))
 	records := recorder.Records()
 	if len(records) != 1 || !strings.Contains(records[0].Message, "by name only") {
 		t.Fatalf("records=%v", records)

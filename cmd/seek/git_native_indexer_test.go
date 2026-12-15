@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -133,7 +134,7 @@ func TestNativeGitSHA256FullAndDelta(t *testing.T) {
 		t.Fatalf("prepare SHA-256 delta: eligible=%t error=%v", delta != nil, err)
 	}
 	deltaDir := t.TempDir()
-	if err := indexNativeGitDelta(t.Context(), paths.RepoDir, deltaDir, scan.paths(familyCommitted), delta, indexParallelism()); err != nil {
+	if err := indexNativeGitDelta(t.Context(), paths.RepoDir, deltaDir, scan.paths(familyCommitted), delta, runtime.GOMAXPROCS(0)); err != nil {
 		t.Fatalf("build SHA-256 delta: %v", err)
 	}
 	fullDir := t.TempDir()
@@ -196,7 +197,7 @@ func TestReadNativeGitTreeEmptyAndRepeatedBlob(t *testing.T) {
 	gitRunIn(t, repoDir, "commit", "--allow-empty", "-m", "empty")
 	empty := captureHeadForTest(t, repoDir)
 	count := 0
-	if err := readNativeGitTree(t.Context(), repoDir, empty, func(entries []gitTreeEntry) error {
+	if err := readNativeGitTree(t.Context(), repoDir, empty, false, func(entries []gitTreeEntry) error {
 		count += len(entries)
 		return nil
 	}); err != nil || count != 0 {
@@ -217,7 +218,7 @@ func TestReadNativeGitTreeEmptyAndRepeatedBlob(t *testing.T) {
 	gitRunIn(t, repoDir, "commit", "-m", "repeated blob")
 	snapshot := captureHeadForTest(t, repoDir)
 	var entries []gitTreeEntry
-	if err := readNativeGitTree(t.Context(), repoDir, snapshot, func(chunk []gitTreeEntry) error {
+	if err := readNativeGitTree(t.Context(), repoDir, snapshot, false, func(chunk []gitTreeEntry) error {
 		entries = append(entries, chunk...)
 		return nil
 	}); err != nil {

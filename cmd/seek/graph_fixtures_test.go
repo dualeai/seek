@@ -167,8 +167,7 @@ func (f *graphFixture) HostileRepo(rel string, vector hostileVector, marker stri
 		source := f.t.TempDir()
 		initGitRepoNoRemoteAt(f.t, source, file, marker+"\n")
 		f.commitAttributes(source, "*.txt filter=subpwn\n")
-		gitRunIn(f.t, dir, "-c", "protocol.file.allow=always", "submodule", "add", source, "sub")
-		gitRunIn(f.t, dir, "commit", "-m", "add submodule")
+		addTestSubmodule(f.t, dir, source, "sub")
 		sub := filepath.Join(dir, "sub")
 		gitRunIn(f.t, sub, "config", "filter.subpwn.clean", script)
 		f.makeStatDirty(sub, file)
@@ -359,6 +358,14 @@ for arg do
   esac
 done
 `
+
+// addTestSubmodule adds the repository source as a submodule at rel in parent
+// and commits it.
+func addTestSubmodule(t testing.TB, parent, source, rel string) {
+	t.Helper()
+	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, rel)
+	gitRunIn(t, parent, "commit", "-q", "-m", "add submodule "+rel)
+}
 
 // installGitShim puts a git script first on PATH until the test ends. The
 // script runs gitShimSubcommand, then body. SEEK_TEST_REAL_GIT names the real

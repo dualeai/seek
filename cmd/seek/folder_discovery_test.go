@@ -22,7 +22,7 @@ func scanFolderForTest(t *testing.T, root string) (string, []gitPaths) {
 	if err != nil {
 		t.Fatalf("captureFolderNode: %v", err)
 	}
-	return capture.stateHash, gitRoots
+	return capture.value.stateHash, gitRoots
 }
 
 // TestFolderWalkerDiscoversNestedGit checks that the walk of a folder with one

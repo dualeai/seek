@@ -21,7 +21,7 @@ func testLexicalSearchExecution() searchExecution {
 // a whole search must not use this.
 func testSemanticSearchExecution(tb testing.TB, factory semanticModelFactory) searchExecution {
 	tb.Helper()
-	future := newSemanticModelFuture(factory)
+	future := newSemanticModelFuture(tb.Context(), factory)
 	tb.Cleanup(func() { _ = future.Close() })
 	return searchExecution{
 		policy: semanticSearch,

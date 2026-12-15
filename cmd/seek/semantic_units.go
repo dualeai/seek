@@ -86,7 +86,7 @@ func openSemanticUnits(cacheRoot string) []*semanticUnitSegment {
 // mapSemanticUnitSegment maps one segment file and checks its length and its
 // header (magic and record count).
 func mapSemanticUnitSegment(path string) (*semanticUnitSegment, error) {
-	file, err := openRegularSemanticFile(path)
+	file, err := openRegularCacheFile(path)
 	if err != nil {
 		return nil, err
 	}

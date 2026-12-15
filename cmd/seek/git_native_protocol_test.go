@@ -28,7 +28,7 @@ var (
 func TestNativeGitRecordParserAllocations(t *testing.T) {
 	treeRecord := []byte("100644 blob " + nativeTestOID + "\tpath/to/file.go\x00")
 	if allocs := testing.AllocsPerRun(1000, func() {
-		entry, err := parseNativeGitTreeRecord(treeRecord)
+		entry, err := parseNativeGitTreeRecord(treeRecord, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,7 +389,7 @@ func TestParseNativeGitTreeRecordModesAndBytePaths(t *testing.T) {
 		{"160000", "commit", "submodule"},
 	} {
 		record := []byte(test.mode + " " + test.object + " " + nativeTestOID + "\t" + test.path + "\x00")
-		entry, err := parseNativeGitTreeRecord(record)
+		entry, err := parseNativeGitTreeRecord(record, false)
 		if err != nil {
 			t.Fatalf("parse %q: %v", record, err)
 		}
@@ -409,7 +409,7 @@ func TestParseNativeGitTreeRecordRejectsMalformedInput(t *testing.T) {
 		[]byte("100644 blob " + strings.ToUpper(nativeTestOID) + "\tfile.go\x00"),
 		[]byte("100644 blob " + nativeTestOID + "\t\x00"),
 	} {
-		if _, err := parseNativeGitTreeRecord(record); err == nil {
+		if _, err := parseNativeGitTreeRecord(record, false); err == nil {
 			t.Fatalf("parse %q succeeded", record)
 		}
 	}
@@ -455,7 +455,7 @@ func TestBoundedGitStderrKeepsStartAndEnd(t *testing.T) {
 
 func TestNativeGitTreeStartFailure(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 	if err == nil || !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("error=%v, want Git executable failure", err)
 	}
@@ -465,7 +465,7 @@ func TestNativeGitTreeChecksLateExitAndBoundedStderr(t *testing.T) {
 	installFakeGit(t)
 	t.Setenv("FAKE_GIT_MODE", "valid_then_fail")
 	seen := 0
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func(entries []gitTreeEntry) error {
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func(entries []gitTreeEntry) error {
 		seen += len(entries)
 		return nil
 	})
@@ -482,7 +482,7 @@ func TestNativeGitTreeChecksLateExitAndBoundedStderr(t *testing.T) {
 func TestNativeGitTreeRejectsEarlyEOF(t *testing.T) {
 	installFakeGit(t)
 	t.Setenv("FAKE_GIT_MODE", "truncated")
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "truncated Git tree record") {
 		t.Fatalf("error=%v", err)
 	}
@@ -493,7 +493,7 @@ func TestNativeGitTreeParseFailureKillsAndJoinsChild(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	t.Setenv("FAKE_GIT_PID_FILE", pidFile)
 	t.Setenv("FAKE_GIT_MODE", "malformed_then_hang")
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 	if err == nil {
 		t.Fatal("malformed tree succeeded")
 	}
@@ -532,7 +532,7 @@ func TestNativeGitTreeCancellationAndDeadline(t *testing.T) {
 			ctx, end := test.context()
 			defer end()
 			pidLine := stopWhenFakeGitStarts(t, pidFile, end)
-			err := readNativeGitTree(ctx, t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+			err := readNativeGitTree(ctx, t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 			if !errors.Is(err, test.want) {
 				t.Fatalf("error=%v, want %v", err, test.want)
 			}
@@ -689,7 +689,7 @@ func TestNativeGitBatchCheckReplyFailures(t *testing.T) {
 			}
 			// Wait sets ProcessState: a nil value is a child that no call
 			// joined.
-			if batch.execCmd.ProcessState == nil {
+			if batch.stream.cmd.ProcessState == nil {
 				t.Fatal("the failed batch did not join its child")
 			}
 			// A missing blob in a repository that is not a partial clone is
