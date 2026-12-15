@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"golang.org/x/sync/semaphore"
@@ -39,8 +40,9 @@ const (
 	// the order.
 	rankTryOnly lockRank = iota
 	// rankWalk: the walk lock of a cold Git index copy, taken with no other
-	// lock held. Its holder waits only for the corpus lock (shared) and for
-	// its Git process, so its waiters delay no publish and no GC.
+	// lock held. Its holder waits only for the corpus lock (shared), for a
+	// lease on the index file (rankLease), and for its Git process. So its
+	// waiters delay no publish and no GC.
 	rankWalk
 	// rankBuild: the build lock, for the whole build (lockBuild).
 	rankBuild
@@ -153,6 +155,25 @@ func (l *fileLock) holdsFile(folder lockFolder, name string) bool {
 func (*gateLock) holdsFile(lockFolder, string) bool  { return false }
 func (*retryWait) holdsFile(lockFolder, string) bool { return false }
 
+// keyedLock declares a lock file per key: the name is the key and suffix, and
+// every key starts with prefix. key gives the fileLock of one key.
+type keyedLock struct {
+	prefix, suffix string
+	lock           fileLock // every field but name
+}
+
+func (k *keyedLock) holdsFile(folder lockFolder, name string) bool {
+	return k.lock.folder == folder && len(name) > len(k.prefix)+len(k.suffix) &&
+		strings.HasPrefix(name, k.prefix) && strings.HasSuffix(name, k.suffix)
+}
+
+// key returns the lock of the key name, which starts with k.prefix.
+func (k *keyedLock) key(name string) *fileLock {
+	l := k.lock
+	l.name = name + k.suffix
+	return &l
+}
+
 // lockDecls are the rows. declareLock adds a row where it is declared, as
 // flag.String adds a flag, so no second list can miss one.
 var lockDecls []lockDecl
@@ -206,6 +227,17 @@ const (
 )
 
 var (
+	// walkLock stops duplicate work. A git status on a cold index copy opens
+	// every folder of the work tree. Only the process that locks the copy
+	// saves the result (lockIndexWalk). The holder walks and saves; the others
+	// wait, then check the copy again and walk the saved copy. lockIndexWalk
+	// takes it with no other lock held. Two holders walk twice, and Git's own
+	// lock of the copy lets one of them save.
+	walkLock = declareLock(&keyedLock{prefix: gitIndexCopyPrefix, suffix: gitIndexWalkSuffix, lock: fileLock{
+		folder: inCorpus, rank: rankWalk,
+		waitEX: "Waiting for another git status of the node", poll: readLockPollMax,
+	}})
+
 	// buildLock stops duplicate builds: one process builds a node, and the
 	// others serve its current shards or wait (lockBuild). Each build writes a
 	// folder of its own (newBuildDir) and publishes it under corpusLock, so
@@ -225,10 +257,12 @@ var (
 	})
 
 	// corpusLock keeps the output correct and fails closed. Shared: a node
-	// read (openNodeRead). Exclusive: a publish, the swap repair
-	// (recoverIncompleteSwap), the vector and family repairs, and an
-	// eviction. GC moves a corpus folder to its trash under it, so each
-	// acquire checks the path: a lost file is an evicted corpus.
+	// read (openNodeRead), and a git status on the private index copy of a
+	// Git node (gitRepoStateOnCopy), which gives its hold to Git (passTo).
+	// Exclusive: a publish, the swap repair (recoverIncompleteSwap), the
+	// vector and family repairs, an eviction, and the prune of old index
+	// copies (pruneIndexCopies). GC moves a corpus folder to its trash under
+	// it, so each acquire checks the path: a lost file is an evicted corpus.
 	corpusLock = declareLock(&fileLock{
 		name: lockFile, folder: inCorpus, rank: rankCorpus,
 		waitSH: "Waiting for a publish of the node", waitEX: "Waiting for the readers of the node",

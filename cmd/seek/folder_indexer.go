@@ -261,7 +261,7 @@ func ensureFolderCorpusFreshWithExecution(
 	}
 	indexedAny := !build.lexical && selectedCount > 0
 	semanticBuilt := false
-	semanticStaging := filepath.Join(buildDir, semanticStagingDir)
+	semanticStaging := semanticStagingDirOf(buildDir)
 	var lexicalErr, semanticErr error
 	if (build.lexical || build.semantic) && selectedCount > 0 {
 		if err := checkCtagsCached(); err != nil {

@@ -33,8 +33,8 @@ const maxGitFileBytes = 64 << 10
 // detectGitBoundary classifies a directory as a Git repository boundary. It
 // uses only file system calls and starts no process. So the graph walk can
 // call it for each directory that holds a `.git` entry (classifyGitDir). A
-// confirmed boundary comes with the Git paths of its node: absDir and the
-// common Git directory.
+// confirmed boundary comes with the Git paths of its node: absDir, the common
+// Git directory, and the index (<gitdir>/index).
 //
 // Algorithm:
 //
@@ -70,7 +70,7 @@ func detectGitBoundary(absDir string) (gitPaths, detectStatus) {
 			// The objects and refs live elsewhere: Git decides.
 			return gitPaths{}, ambiguous
 		}
-		return gitPaths{RepoDir: absDir, CommonDir: gitPath}, boundaryConfirmed
+		return gitPaths{RepoDir: absDir, CommonDir: gitPath, IndexFile: filepath.Join(gitPath, "index")}, boundaryConfirmed
 	case mode.IsRegular():
 		return detectGitFileBoundary(absDir, gitPath)
 	default:
@@ -97,13 +97,13 @@ func detectGitFileBoundary(absDir, gitFile string) (gitPaths, detectStatus) {
 		if !hasLinkedWorktreeBackref(resolvedReal, commonDir, gitFile) || !hasGitTriad(resolvedReal, commonDir) {
 			return gitPaths{}, ambiguous
 		}
-		return gitPaths{RepoDir: absDir, CommonDir: commonDir}, boundaryConfirmed
+		return gitPaths{RepoDir: absDir, CommonDir: commonDir, IndexFile: filepath.Join(resolved, "index")}, boundaryConfirmed
 	}
 	inTree := pathWithin(canonicalCorpusPath(absDir), resolvedReal)
 	if (!inTree && !moduleWorktreeIs(resolvedReal, absDir)) || !hasGitTriad(resolvedReal, resolvedReal) {
 		return gitPaths{}, ambiguous
 	}
-	return gitPaths{RepoDir: absDir, CommonDir: resolved}, boundaryConfirmed
+	return gitPaths{RepoDir: absDir, CommonDir: resolved, IndexFile: filepath.Join(resolved, "index")}, boundaryConfirmed
 }
 
 // moduleWorktreeIs reports a Git directory whose core.worktree names dir. Git

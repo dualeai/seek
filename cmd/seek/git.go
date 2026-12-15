@@ -30,16 +30,23 @@ type repoState struct {
 type gitPaths struct {
 	RepoDir   string
 	CommonDir string
+	// IndexFile is the index of the work tree: <gitdir>/index, where Git keeps
+	// it when GIT_INDEX_FILE is not set. A linked worktree keeps its index in
+	// its own Git directory, not in CommonDir. Empty means not known; the git
+	// status of the node then reads the index of the work tree (gitRepoState).
+	IndexFile string
 }
 
-// resolveGitPaths asks Git for the work tree root and the common Git
-// directory of the repository that holds dir.
+// resolveGitPaths asks Git for the work tree root, the common Git directory,
+// and the index of the repository that holds dir. Git prints one line per
+// option, in the order of the options.
 func resolveGitPaths(ctx context.Context, dir string) (gitPaths, error) {
 	cmd := newGitCommand(ctx, dir,
 		"rev-parse",
 		"--path-format=absolute",
 		"--show-toplevel",
 		"--git-common-dir",
+		"--git-path", "index",
 	)
 	out, err := gitOutput(ctx, cmd, "git rev-parse")
 	if err != nil {
@@ -47,22 +54,36 @@ func resolveGitPaths(ctx context.Context, dir string) (gitPaths, error) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) != 2 {
+	if len(lines) != 3 {
 		return gitPaths{}, fmt.Errorf("unexpected git rev-parse output: got %d lines", len(lines))
 	}
 
 	paths := gitPaths{
 		RepoDir:   strings.TrimSpace(lines[0]),
 		CommonDir: strings.TrimSpace(lines[1]),
+		IndexFile: strings.TrimSpace(lines[2]),
 	}
 	return paths, nil
 }
 
-// gitRepoStateIn runs one git status in dir and returns the repository state.
-// It drops the untracked files of an untracked bare repository.
+// gitStatusArgs are the arguments of each git status. The status on the
+// private index copy (gitRepoStateOnCopy) and the status on the index of the
+// work tree (gitRepoStateIn) share them. So both give the same output.
+var gitStatusArgs = []string{"status", "--porcelain=v2", "--branch", "--no-renames", "--no-ahead-behind",
+	"--untracked-files=all", "--ignore-submodules=dirty", "-z"}
+
+// gitRepoStateIn runs one git status in dir on the index of the work tree.
+// Git takes no index.lock and writes no index: sanitizedGitEnv sets
+// GIT_OPTIONAL_LOCKS=0. gitRepoState runs it when the private index copy
+// cannot serve.
 func gitRepoStateIn(ctx context.Context, dir string) (repoState, error) {
-	cmd := newGitCommand(ctx, dir, "status", "--porcelain=v2", "--branch", "--no-renames", "--no-ahead-behind",
-		"--untracked-files=all", "--ignore-submodules=dirty", "-z")
+	return runGitStatus(ctx, dir, newGitCommand(ctx, dir, gitStatusArgs...))
+}
+
+// runGitStatus runs cmd, a git status with gitStatusArgs in dir, and returns
+// the repository state. It drops the untracked files of an untracked bare
+// repository.
+func runGitStatus(ctx context.Context, dir string, cmd *exec.Cmd) (repoState, error) {
 	out, err := gitOutput(ctx, cmd, "git status")
 	if err != nil {
 		return repoState{}, err

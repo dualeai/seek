@@ -102,6 +102,12 @@ func lateOnCoreMLKeyDir(cacheRoot, key string) string {
 	return filepath.Join(cacheRoot, rerankerDir, lateOnCoreMLDir, lateOnCoreMLFormatDir, key)
 }
 
+// lateOnCoreMLCompiledPath is the published compile in the key folder keyDir
+// (lateOnCoreMLCompiledDir).
+func lateOnCoreMLCompiledPath(keyDir string) string {
+	return filepath.Join(keyDir, lateOnCoreMLCompiledDir)
+}
+
 // coreMLCacheNode is the allow-list entry of the compiled Core ML model of this
 // binary on this host: coreml/mlprogram-static/<lateOnCoreMLKey>. The key
 // folder holds the verdict, compileLock (isLockFile), and the published compile
@@ -168,7 +174,7 @@ type lateOnCompileTurn struct {
 // When the key folder holds a published compile, it returns that with no lock.
 // Else it waits for compileLock, so one process on the host compiles and checks
 // the provider while the others wait. It looks again after the wait: a peer can
-// publish during it. The holder compiles in a new folder of its own, and end
+// publish, or reject the provider, during it. The holder compiles in a new folder of its own, and end
 // publishes it. Before, each process that started on a new key compiled and
 // probed: tens of processes during one compile on a loaded host.
 //
@@ -193,7 +199,9 @@ func beginLateOnCompile(ctx context.Context) (*lateOnCompileTurn, error) {
 		return nil, err
 	}
 	defer hold.release()
-	if turn.published() {
+	// A peer can publish, or reject the provider, during the wait. After a
+	// rejection the caller reads the verdict and takes the CPU provider.
+	if turn.published() || cachedLateOnProviderVerdict() == lateOnVerdictRejected {
 		return turn, nil
 	}
 	private, err := os.MkdirTemp(key, lateOnCoreMLCompiledDir+cacheTempInfix+"*")
@@ -207,7 +215,7 @@ func beginLateOnCompile(ctx context.Context) (*lateOnCompileTurn, error) {
 
 // published reports whether the key folder holds a published compile.
 func (turn *lateOnCompileTurn) published() bool {
-	info, err := os.Lstat(filepath.Join(turn.key, lateOnCoreMLCompiledDir))
+	info, err := os.Lstat(lateOnCoreMLCompiledPath(turn.key))
 	return err == nil && info.IsDir()
 }
 
@@ -217,44 +225,55 @@ func (turn *lateOnCompileTurn) directory() string {
 	if turn.private != "" {
 		return turn.private
 	}
-	return filepath.Join(turn.key, lateOnCoreMLCompiledDir)
+	return lateOnCoreMLCompiledPath(turn.key)
 }
 
-// end ends the turn of the lock holder. For a turn with no lock, and on a
-// second call, it does nothing. With publish, it syncs the compile folder and
-// renames it to compiled. The caller sets publish when the accelerated session
-// was built, also when the provider check then rejected it. The waiters then
-// read the verdict and do not compile again. Else it removes the folder. It
-// also removes the folder when a step fails: the rename of a second holder
-// fails because compiled is not empty. Then it releases compileLock.
-//
-// The caller calls end after the provider check, so the verdict is on disk
-// before the compile is published. A process that sees the published compile
-// runs no second provider check. The session of this process keeps working
-// after the rename or the removal. ONNX Runtime opens no cache path after the
-// session exists (model/model.mm in ONNX Runtime 1.30.0).
-// TestFirstCoreMLCompileWaitsAndPublishesWhole checks that Core ML does not
-// either.
+// end ends the turn of the lock holder: publish, then release. For a turn
+// with no lock, and on a second call, it does nothing.
 func (turn *lateOnCompileTurn) end(publish bool) {
-	if turn == nil || turn.hold == nil {
-		return
+	turn.publish(publish)
+	turn.release()
+}
+
+// publish ends the compile of the lock holder and keeps compileLock. With
+// publish, it syncs the compile folder and renames it to compiled. The caller
+// sets publish only when the provider check kept the accelerated session, so
+// no process builds a session that a check rejected. Else, or when a step
+// fails, it removes the folder. The rename of a second holder fails, because
+// compiled is not empty. It reports whether this turn published. After it,
+// directory names the published compile.
+//
+// The caller publishes after the provider check, so the verdict is on disk
+// first. A waiter runs no second check when the holder wrote "trusted" or
+// "rejected". A pinned holder, a check that did not finish, or a "recheck"
+// verdict writes neither, and each waiter then checks the provider.
+func (turn *lateOnCompileTurn) publish(publish bool) bool {
+	if turn == nil || turn.hold == nil || turn.private == "" {
+		return false
 	}
-	target := filepath.Join(turn.key, lateOnCoreMLCompiledDir)
+	target := lateOnCoreMLCompiledPath(turn.key)
 	var err error
 	if publish {
 		if err = syncLateOnCompile(turn.private); err == nil {
 			err = os.Rename(turn.private, target)
 		}
 	}
-	switch {
-	case publish && err == nil:
+	published := publish && err == nil
+	if published {
 		slog.Debug("Published the Core ML model", "path", target)
-	case err != nil:
+	} else {
 		_ = os.RemoveAll(turn.private)
 		slog.Debug("Removed the private Core ML compile", "path", turn.private, "error", err)
-	default:
-		_ = os.RemoveAll(turn.private)
-		slog.Debug("Removed the private Core ML compile", "path", turn.private)
+	}
+	turn.private = ""
+	return published
+}
+
+// release releases compileLock of the holder. For a turn with no lock it does
+// nothing.
+func (turn *lateOnCompileTurn) release() {
+	if turn == nil || turn.hold == nil {
+		return
 	}
 	turn.hold.release()
 	turn.hold = nil
@@ -409,9 +428,6 @@ func lateOnRunProbe(
 // probe and fails on real work would alternate between the two records
 // forever, and never get a demotion. The continuous guards would then report
 // the same fault on every build, and nothing would change.
-//
-// Keep the spelling stable, the way the shared verdicts are kept: a machine
-// that upgrades Seek keeps the record its previous version wrote.
 const lateOnVerdictRecheck = "recheck"
 
 // lateOnVerdictFaultsBeforeRejection is how many recorded faults stop this

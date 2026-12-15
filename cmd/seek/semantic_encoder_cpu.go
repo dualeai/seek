@@ -36,6 +36,8 @@ type lateOnCompileTurn struct{}
 func beginLateOnCompile(context.Context) (*lateOnCompileTurn, error) { return nil, nil }
 func (*lateOnCompileTurn) directory() string                         { return "" }
 func (*lateOnCompileTurn) end(bool)                                  {}
+func (*lateOnCompileTurn) publish(bool) bool                         { return false }
+func (*lateOnCompileTurn) release()                                  {}
 
 // coreMLCacheNode names no folder: these targets compile no Core ML model, so
 // the GC removes a reranker/coreml folder.

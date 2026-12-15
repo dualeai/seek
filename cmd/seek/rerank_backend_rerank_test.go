@@ -1421,10 +1421,10 @@ func (c *heldBuildContext) Err() error {
 // closeDuringBuild starts a call of model that builds an encoder for the index
 // build, and holds the build at its start (heldBuildContext). The encoder
 // builds with the model's context (lazy). So the test gives the held context to
-// the encoder that the call builds: the first one, or the build session when
-// the first one is built. It starts Close while it holds the build, then lets
-// the build go on. The call passed the closed check before Close, so it must
-// get its encoder. Close must wait for the build and close what it made.
+// the encoder that the call builds. That is the first one, or the build session
+// when the first one is built. It starts Close while it holds the build, then
+// lets the build go on. The call passed the closed check before Close, so it
+// must get its encoder. Close must wait for the build and close what it made.
 func closeDuringBuild(t *testing.T, model *lateOnModel) {
 	t.Helper()
 	ctx := &heldBuildContext{Context: t.Context(), started: make(chan struct{}), release: make(chan struct{})}

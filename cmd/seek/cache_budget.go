@@ -857,15 +857,25 @@ func planCorpusEviction(cacheRoot string, entries []corpusDirEntry, plan evictio
 		return evict, nil, nil
 	}
 	total := usage.total
+	current := corpusLayouts()
+	if plan.mode == evictForGC {
+		// The GC evicts every corpus of another layout, also when it cannot
+		// compute the budget: this binary never opens one.
+		for _, entry := range entries {
+			if !current(entry.name) {
+				evict[entry.name] = true
+				total -= usage.sizes[entry.name]
+			}
+		}
+	}
 	// The bytes that the removal of the unused paths frees count as free
 	// space: budgetFromVolume adds the corpora total and the free bytes.
-	budget, _, err := cacheBudget(cacheRoot, func() int64 { return total + plan.unusedBytes })
+	budget, _, err := cacheBudget(cacheRoot, func() int64 { return usage.total + plan.unusedBytes })
 	if err != nil {
-		return nil, nil, err
+		return evict, nil, err
 	}
 	lru := slices.Clone(entries)
 	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
-	current := corpusLayouts()
 	take := func(entry corpusDirEntry) bool {
 		if total <= budget || plan.keep[entry.name] || usedByARunningCommand(entry.usedAt) {
 			return false
@@ -874,20 +884,26 @@ func planCorpusEviction(cacheRoot string, entries []corpusDirEntry, plan evictio
 		total -= usage.sizes[entry.name]
 		return true
 	}
-	for _, entry := range lru {
-		if current(entry.name) {
-			continue
+	if plan.mode == evictForBudget {
+		for _, entry := range lru {
+			if !current(entry.name) {
+				take(entry)
+			}
 		}
-		if plan.mode == evictForGC {
-			evict[entry.name] = true
-			total -= usage.sizes[entry.name]
-			continue
-		}
-		take(entry)
 	}
 	// No live generation references a unit-store segment, so the segments
-	// go before any corpus of this layout, oldest first.
-	slices.SortStableFunc(units, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
+	// go before any corpus of this layout. A segment of another row-key
+	// prefix goes first: this binary never reads it. Then the oldest go.
+	store := filepath.Base(semanticUnitsDirFor(cacheRoot))
+	slices.SortStableFunc(units, func(a, b corpusDirEntry) int {
+		if ao, bo := filepath.Base(filepath.Dir(a.path)) != store, filepath.Base(filepath.Dir(b.path)) != store; ao != bo {
+			if ao {
+				return -1
+			}
+			return 1
+		}
+		return a.usedAt.Compare(b.usedAt)
+	})
 	for _, unit := range units {
 		if total <= budget {
 			break

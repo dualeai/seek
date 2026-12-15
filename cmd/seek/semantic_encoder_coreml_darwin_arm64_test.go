@@ -299,7 +299,12 @@ func TestFirstCoreMLCompileWaitsAndPublishesWhole(t *testing.T) {
 	for _, record := range records.Records() {
 		counts[record.Message]++
 	}
-	for _, message := range []string{"Compiling the Core ML model", "Published the Core ML model", compileLock.waitEX} {
+	// The holder builds its session again on the published path: Core ML
+	// keys its compiled-program cache by that path.
+	for _, message := range []string{
+		"Compiling the Core ML model", "Published the Core ML model", compileLock.waitEX,
+		"Built the session again on the published Core ML model",
+	} {
 		if counts[message] != 1 {
 			t.Errorf("%q was logged %d times, want once", message, counts[message])
 		}
@@ -345,6 +350,44 @@ func TestFirstCoreMLCompileWaitsAndPublishesWhole(t *testing.T) {
 		if agree, difference := lateOnOutputsAgree(got, want); !agree {
 			t.Errorf("the %s Core ML session does not agree with the CPU provider: %s", name, difference)
 		}
+	}
+}
+
+// TestRejectionDuringTheCompileWaitTakesTheCPU holds compileLock as a peer
+// that checks the provider. During the wait the peer writes "rejected" and
+// releases the lock. The waiter reads the verdict again: it takes the CPU
+// provider, builds no accelerated session, and compiles nothing.
+func TestRejectionDuringTheCompileWaitTakesTheCPU(t *testing.T) {
+	t.Setenv(envProvider, "")
+	t.Setenv(envCacheDir, t.TempDir())
+	key, err := lateOnRunCoreMLCacheDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, waiting := signalLockWait(t, slog.LevelDebug, compileLock, key, lockExclusive)
+	release := holdLock(t, compileLock, key, lockExclusive)
+	verdict := filepath.Join(key, lateOnProviderVerdictFile)
+	acted := onLockWait(t, waiting, func() error { return os.WriteFile(verdict, []byte("rejected\n"), 0o600) }, release)
+	model := newTestLateOnModel(t)
+	t.Cleanup(func() { _ = model.Close() })
+	if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	lockWaitActed(t, acted)
+	reason := ""
+	for _, record := range records.Records() {
+		switch record.Message {
+		case "Selected semantic provider":
+			reason = fmt.Sprint(testLogAttrs(record)["reason"])
+		case "Compiling the Core ML model", "Accelerated session unusable":
+			t.Errorf("after a rejection during the wait: %q", record.Message)
+		}
+	}
+	if reason != "rejected by a cached provider check" {
+		t.Fatalf("selected provider reason = %q, want the cached rejection", reason)
+	}
+	if _, err := os.Lstat(lateOnCoreMLCompiledPath(key)); err == nil {
+		t.Fatal("a compile was published after the rejection")
 	}
 }
 
@@ -530,7 +573,8 @@ func TestLateOnProbeVerdict(t *testing.T) {
 	// A provider that agrees on the fixed probe batch but fails on real work
 	// must still be demoted. If a passing probe cleared the count, the two
 	// records would alternate and the provider would stay in use. The wanted
-	// records are literals: they are the on-disk format that an upgrade reads.
+	// records are literals: they pin the on-disk verdict format that a later
+	// process of this binary reads.
 	const at = 1_700_000_000
 	fault := lateOnProviderRecord{faults: 1, at: at}
 	for _, test := range []struct {
@@ -670,8 +714,8 @@ func TestRejectDoesNotDowngradeASettledRejection(t *testing.T) {
 
 func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
 	_, path := newModelWithVerdictPath(t)
-	// The stored records are literals, as an earlier version wrote them: an
-	// upgrade must read the same verdicts.
+	// The stored records are literals: they pin the on-disk verdict format
+	// that a later process of this binary reads.
 	for _, test := range []struct {
 		stored string
 		want   string

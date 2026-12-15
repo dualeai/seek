@@ -1185,7 +1185,9 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	// strict.go holds 35 bytes. At 14.4 vector bytes per content byte, their
 	// vectors are 1,580,385 and 504 bytes.
 	const want = 1_580_385 + 504
-	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
+	// The estimate adds to the ledger size; a private index copy that the
+	// capture made after the last publish is not in it yet.
+	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (vectors of the commit and of the dirty file only)", got, want)
 	}
 }
@@ -1226,7 +1228,9 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 			// added.go holds 153,025 bytes. At 14.4 vector bytes per content
 			// byte, its vectors are 2,203,560 bytes.
 			const want = 2_203_560
-			got := bytes - corpusDirSize(plans[0].cacheDir)
+			// The estimate adds to the ledger size; a private index copy that the
+			// capture made after the last publish is not in it yet.
+			got := bytes - publishedCorpusBytes(plans[0].cacheDir)
 			// Git counts the commit range from the vectors' commit: the new
 			// file alone. The folder counts all content (its vectors hold an
 			// older state).
@@ -1299,7 +1303,9 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 	// added.go holds 14,425 bytes: 39,813 text index bytes at 2.76 per
 	// content byte, and 207,720 vector bytes at 14.4 per content byte.
 	const want = 39_813 + 207_720
-	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
+	// The estimate adds to the ledger size; a private index copy that the
+	// capture made after the last publish is not in it yet.
+	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the text and vectors of the new file)", got, want)
 	}
 	// The vectors hold the text index's commit, so the estimate reuses the

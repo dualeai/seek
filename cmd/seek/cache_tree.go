@@ -61,6 +61,14 @@ func corpusIndexGlob(cacheRoot string) string {
 	return filepath.Join(cacheCorporaDir(cacheRoot), "*", corpusIndexDir)
 }
 
+// semanticStagingDirOf is the staged vector generation of the build folder
+// buildDir.
+func semanticStagingDirOf(buildDir string) string { return filepath.Join(buildDir, semanticStagingDir) }
+
+// overlayStagingDirOf is the staged overlay generation of the build folder
+// buildDir.
+func overlayStagingDirOf(buildDir string) string { return filepath.Join(buildDir, overlayStagingDir) }
+
 // gcStampPath is the marker whose time throttles the GC (shouldRunGC).
 func gcStampPath(cacheRoot string) string { return filepath.Join(cacheRoot, gcStampFile) }
 
@@ -247,8 +255,10 @@ func seekCacheTree(cacheRoot string) *cacheNode {
 }
 
 // corpusCacheNode is the allow-list of one corpus folder of this layout
-// (sweepCorpus). The lock files stay through isLockFile.
-var corpusCacheNode = &cacheNode{folder: inCorpus, names: map[string]*cacheNode{
+// (sweepCorpus). The lock files stay through isLockFile. A private Git index
+// copy of any stamp stays (isGitIndexCopyName): only pruneIndexCopies knows
+// the current stamp.
+var corpusCacheNode = &cacheNode{folder: inCorpus, allow: func(_, name string) bool { return isGitIndexCopyName(name) }, names: map[string]*cacheNode{
 	usedFile: nil, corpusSizeFile: nil, stateFile: nil, headFile: nil, emptyFile: nil,
 	// The marker of a torn swap must stay: recoverIncompleteSwap repairs the
 	// family when it finds it.

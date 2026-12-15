@@ -44,11 +44,11 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		if err != nil {
 			return fmt.Errorf("enumerate corpora: %w", err)
 		}
-		// The live GC removes the unused paths before it plans, so the plan
-		// counts them as removed. The leftovers inside a corpus are not
-		// listed.
+		// The live GC empties the trash and removes the unused paths before
+		// it plans, so the plan counts them as removed. The leftovers inside
+		// a corpus are not listed.
 		var unused []string
-		var unusedBytes int64
+		unusedBytes := corpusDirSize(cacheTrashDir(cacheRoot))
 		sweepCacheDir(ctx, cacheRoot, seekCacheTree(cacheRoot), time.Now(), func(path string) {
 			unused = append(unused, path)
 			unusedBytes += corpusDirSize(path)

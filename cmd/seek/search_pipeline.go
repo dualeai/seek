@@ -734,7 +734,7 @@ func searchNodes[T any](
 }
 
 // warnSkippedNode writes the one warning of a node that the search skips. node
-// is the root of the node, the key of the one warning: two file nodes of one
+// is the root of the node, the key of the one warning. Two file nodes of one
 // folder share their display root, but each gets its warning. root is the
 // display root. A cancellation is silent.
 func warnSkippedNode(ctx context.Context, node, root string, err error) {

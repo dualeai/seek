@@ -387,8 +387,8 @@ func (g *gitNode) buildLocked(
 	var lexicalErr error
 	var semanticErr error
 	semanticBuilt := false
-	semanticStaging := filepath.Join(buildDir, semanticStagingDir)
-	overlayStaging := filepath.Join(buildDir, overlayStagingDir)
+	semanticStaging := semanticStagingDirOf(buildDir)
+	overlayStaging := overlayStagingDirOf(buildDir)
 	overlayBuilt := false
 	var lexicalBuild func()
 	if build.committed {

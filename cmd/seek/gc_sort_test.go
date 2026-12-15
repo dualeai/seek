@@ -574,33 +574,75 @@ func TestPlanEvictsOtherLayoutsBeforeSegments(t *testing.T) {
 			t.Fatalf("mode %d: evict=%v err=%v, want only the corpus of another layout", mode, evict, err)
 		}
 	}
+	// A budget that does not parse: the GC still evicts the corpus of another
+	// layout, and the search evicts nothing.
+	t.Setenv(envCacheBudget, "5Q")
+	if evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForGC}); err == nil || !maps.Equal(evict, want) {
+		t.Fatalf("GC with a bad budget: evict=%v err=%v, want the corpus of another layout and an error", evict, err)
+	}
+	if evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForBudget}); err == nil || len(evict) != 0 {
+		t.Fatalf("search with a bad budget: evict=%v err=%v, want no corpus and an error", evict, err)
+	}
+}
+
+// TestPlanEvictsSegmentsOfAnotherStoreFirst puts the cache over its budget by
+// one unit-store segment. A newer segment of another row-key prefix goes, and
+// the older segment of this store stays.
+func TestPlanEvictsSegmentsOfAnotherStoreFirst(t *testing.T) {
+	root := cacheRootForTest(t)
+	now := time.Now()
+	write := func(path string, at time.Time) {
+		t.Helper()
+		writeFixtureFile(t, path, strings.Repeat("s", 4096))
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := filepath.Join(cacheUnitsDir(root), "00ff", "new"+semanticUnitsSegmentExt)
+	write(other, now.Add(-time.Hour))
+	write(filepath.Join(semanticUnitsDirFor(root), "old"+semanticUnitsSegmentExt), now.Add(-72*time.Hour))
+	t.Setenv(envCacheBudget, "4096")
+	evict, _, err := planCorpusEviction(root, nil, evictionPlan{mode: evictForBudget})
+	want := map[corpusID]bool{corpusID(semanticUnitsDir + "/00ff/new" + semanticUnitsSegmentExt): true}
+	if err != nil || !maps.Equal(evict, want) {
+		t.Fatalf("evict=%v err=%v, want only the segment of another store", evict, err)
+	}
 }
 
 // TestGCCmd_DryRunCountsUnusedPathsAsRemoved gives a volume where the 5 %
-// free-space floor sets the budget, and a 1 MiB file that the allow-list does
-// not hold. The live GC removes the file before it plans, so its bytes are
-// free and both corpora fit. The dry run plans the same.
+// free-space floor sets the budget, and a 1 MiB file that the live GC removes
+// before it plans: a path that the allow-list does not hold, or a file in the
+// trash. Its bytes are then free, and both corpora fit. The dry run plans the
+// same.
 func TestGCCmd_DryRunCountsUnusedPathsAsRemoved(t *testing.T) {
-	root := cacheRootForTest(t)
-	t.Setenv(envCacheBudget, "")
-	usedAt := time.Now().Add(-48 * time.Hour)
-	seedCorpusWithSize(t, root, fakeCorpusHash(1), usedAt, 1024)
-	seedCorpusWithSize(t, root, fakeCorpusHash(2), usedAt, 2048)
-	junk := filepath.Join(root, rerankerDir, "junk.bin")
-	writeFixtureFile(t, junk, strings.Repeat("j", 1<<20))
-	// Capacity 100 MiB: the floor keeps 5 MiB free. With 4.5 MiB free and the
-	// junk, the budget is 2 MiB + 4.5 MiB - 5 MiB = 1.5 MiB, under the 2 MiB
-	// of the corpora; with the junk removed it is 2.5 MiB.
-	old := cacheVolume
-	cacheVolume = func(string) (int64, int64, error) {
-		free := int64(9) << 19
-		if _, err := os.Stat(junk); errors.Is(err, fs.ErrNotExist) {
-			free += 1 << 20
-		}
-		return 100 << 20, free, nil
+	for name, parts := range map[string][]string{
+		"unused path": {rerankerDir, "junk.bin"},
+		"trash":       {corporaDir, gcTrashDir, "junk.bin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := cacheRootForTest(t)
+			t.Setenv(envCacheBudget, "")
+			usedAt := time.Now().Add(-48 * time.Hour)
+			seedCorpusWithSize(t, root, fakeCorpusHash(1), usedAt, 1024)
+			seedCorpusWithSize(t, root, fakeCorpusHash(2), usedAt, 2048)
+			junk := filepath.Join(append([]string{root}, parts...)...)
+			writeFixtureFile(t, junk, strings.Repeat("j", 1<<20))
+			// Capacity 100 MiB: the floor keeps 5 MiB free. With 4.5 MiB free
+			// and the junk, the budget is 2 MiB + 4.5 MiB - 5 MiB = 1.5 MiB,
+			// under the 2 MiB of the corpora; with the junk removed it is
+			// 2.5 MiB.
+			old := cacheVolume
+			cacheVolume = func(string) (int64, int64, error) {
+				free := int64(9) << 19
+				if _, err := os.Stat(junk); errors.Is(err, fs.ErrNotExist) {
+					free += 1 << 20
+				}
+				return 100 << 20, free, nil
+			}
+			t.Cleanup(func() { cacheVolume = old })
+			assertDryRunLiveParity(t)
+		})
 	}
-	t.Cleanup(func() { cacheVolume = old })
-	assertDryRunLiveParity(t)
 }
 
 // TestSweepCorpusLocksOnlyACorpusWithALeftover sweeps two corpora while a

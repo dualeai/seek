@@ -34,9 +34,6 @@ var lateOnSelectedProvider atomic.Value
 // fault window) stays with the accelerated target. That file holds the only
 // parser and the only writer. Anything else on disk counts as no verdict and
 // makes the next process measure again.
-//
-// Keep these spellings stable: a machine that upgrades Seek keeps the verdict
-// its previous version recorded.
 const (
 	lateOnVerdictTrusted  = "trusted"
 	lateOnVerdictRejected = "rejected"
@@ -272,6 +269,26 @@ func newLateOnRowEncoder(ctx context.Context, modelPath string, interactive bool
 	if lateOnProviderHasAccelerator && forced == "" {
 		cachedVerdict = cachedLateOnProviderVerdict()
 	}
+	// The compile turn comes before the accelerated session build, so a CPU
+	// pin or a cached rejection never takes compileLock (beginLateOnCompile).
+	// The user's interrupt of its wait, or the end of the command, fails the
+	// encoder. Any other error of the turn takes the CPU provider below, as a
+	// failed session does.
+	var turn *lateOnCompileTurn
+	var turnErr error
+	if lateOnProviderHasAccelerator && forced != lateOnCPUProviderName && cachedVerdict != lateOnVerdictRejected {
+		turn, turnErr = beginLateOnCompile(ctx)
+		if turnErr != nil && (errors.Is(turnErr, errLockWaitEnded) || canceled(ctx, turnErr)) {
+			return nil, turnErr
+		}
+		defer turn.end(false)
+		if turnErr == nil && forced == "" {
+			// A holder writes its verdict before it releases compileLock.
+			// After a wait, a rejection takes the CPU provider, and the next
+			// holder compiles nothing.
+			cachedVerdict = cachedLateOnProviderVerdict()
+		}
+	}
 	// True only where an accelerator exists and a CPU pin or a cached
 	// rejection excludes it. On a target without one there is nothing to
 	// skip: the path below builds the CPU session through
@@ -317,23 +334,12 @@ func newLateOnRowEncoder(ctx context.Context, modelPath string, interactive bool
 		encoder.interactive = interactive
 		return encoder, nil
 	}
-	// The compile turn comes just before the accelerated session build, so a
-	// cached rejection or a CPU pin never takes compileLock
-	// (beginLateOnCompile). The user's interrupt of its wait, or the end of the
-	// command, fails the encoder. Any other error of the turn takes the CPU
-	// provider below, as a failed session does.
-	turn, turnErr := beginLateOnCompile(ctx)
-	if turnErr != nil && (errors.Is(turnErr, errLockWaitEnded) || canceled(ctx, turnErr)) {
-		return nil, turnErr
-	}
-	defer turn.end(false)
 	providerErr = turnErr
 	if providerErr == nil {
 		session, providerErr = newLateOnStaticSession(modelPath, func(options *ort.SessionOptions) error {
 			return configureLateOnProvider(options, providerCallCPUs, turn.directory())
 		})
 	}
-	sessionBuilt := providerErr == nil
 	if providerErr != nil && lateOnProviderHasAccelerator && forced == lateOnAcceleratedProviderName {
 		// The operator pinned the accelerated provider. Report the failure
 		// instead of quietly using another one.
@@ -369,7 +375,23 @@ func newLateOnRowEncoder(ctx context.Context, modelPath string, interactive bool
 	}
 	// Publish after the provider check: the verdict is on disk first, and the
 	// waiters do not wait for the CPU session below.
-	turn.end(sessionBuilt)
+	if turn.publish(session != nil) {
+		// Core ML keys its compiled-program cache by the model path, and the
+		// rename moved the compile. Build the session again from the published
+		// path while this process holds compileLock. The waiters then find that
+		// cache, and do not all build it at the same time.
+		rebuilt, rebuildErr := newLateOnStaticSession(modelPath, func(options *ort.SessionOptions) error {
+			return configureLateOnProvider(options, providerCallCPUs, turn.directory())
+		})
+		if rebuildErr == nil {
+			_ = session.Destroy()
+			session = rebuilt
+			slog.Debug("Built the session again on the published Core ML model", "path", turn.directory())
+		} else {
+			slog.Debug("Kept the session of the private Core ML compile", "error", rebuildErr)
+		}
+	}
+	turn.release()
 	if providerErr != nil && lateOnProviderHasAccelerator {
 		providerCallCPUs = lateOnCPUThreads(interactive)
 		var cpuErr error

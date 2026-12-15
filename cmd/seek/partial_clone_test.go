@@ -228,18 +228,22 @@ func TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs(t *testing.T) {
 			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
 		}
 	}
-	// A commit range that adds a blob outside the sparse cone: the fetch
-	// brings its tree, not the blob. The delta estimate counts it 0.
+	// A commit range that adds a blob outside the sparse cone and changes one
+	// inside it. The fetch brings the trees, and the merge checks out the cone,
+	// which brings its blob. The delta estimate counts only that blob.
 	source := filepath.Join(filepath.Dir(clone), "source")
+	const changed = "zqpartialmarker kept two\n"
+	writeFixtureFile(t, filepath.Join(source, "kept.txt"), changed)
 	writeFixtureFile(t, filepath.Join(source, "dir", "added.txt"), "zqpartialmarker added\n")
 	gitRunIn(t, source, "add", ".")
-	gitRunIn(t, source, "commit", "-m", "add a second file outside the sparse cone")
+	gitRunIn(t, source, "commit", "-m", "change a file in the cone, add one outside it")
 	gitRunIn(t, clone, "fetch", "--quiet", "origin")
-	next := gitOutputIn(t, clone, "rev-parse", "FETCH_HEAD")
+	gitRunIn(t, clone, "merge", "--quiet", "--ff-only", "FETCH_HEAD")
+	next := gitOutputIn(t, clone, "rev-parse", "HEAD")
 	for _, probe := range []bool{false, true} {
 		got, err := committedDeltaBytes(t.Context(), gitPaths{RepoDir: clone}, head, next, probe)
-		if err != nil || got != 0 {
-			t.Errorf("committedDeltaBytes(probe=%t) = %d, %v; want 0", probe, got, err)
+		if err != nil || got != int64(len(changed)) {
+			t.Errorf("committedDeltaBytes(probe=%t) = %d, %v; want %d", probe, got, err, len(changed))
 		}
 	}
 	for _, record := range logs.Records() {

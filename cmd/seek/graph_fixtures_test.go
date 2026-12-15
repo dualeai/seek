@@ -373,6 +373,20 @@ const gitShimHold = `seek_test_hold() {
 }
 `
 
+// waitForFile waits until path exists, for 1 minute at most, so a test that
+// waits for a Git shim fails and does not hang.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Since(start) > time.Minute {
+			t.Fatalf("%s did not appear in 1 min", path)
+		}
+	}
+}
+
 // addTestSubmodule adds the repository source as a submodule at rel in parent
 // and commits it.
 func addTestSubmodule(t testing.TB, parent, source, rel string) {

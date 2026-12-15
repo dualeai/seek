@@ -25,12 +25,11 @@ import (
 // (installedFileTrusted). That check is two lstat calls and no read. Before,
 // each start read and hashed the installed file. For ONNX Runtime on
 // darwin/arm64 that was 43.9 MB, 15 to 22 ms of CPU in each model process. The
-// marker name
-// holds the stamp of the file (installedFileMarker, fileStampName). A write, a
-// truncate, a chmod, or a link sets a new ctime, which a user process cannot
-// set back. A rename over the path gives a new inode. So a change through the
-// file system makes the next start install the file again. A storage fault
-// that keeps the stat values is not found, as for rows.bin.
+// marker name holds the stamp of the file (installedFileMarker, fileStampName).
+// A write, a truncate, a chmod, or a link sets a new ctime, which a user
+// process cannot set back. A rename over the path gives a new inode. So a
+// change through the file system makes the next start install the file again. A
+// storage fault that keeps the stat values is not found, as for rows.bin.
 //
 // The install decodes into a temporary file, syncs it with a barrier, and
 // renames it over the path (writeCacheFileAtomic). So after a crash or a power

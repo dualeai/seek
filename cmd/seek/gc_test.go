@@ -1410,11 +1410,12 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	runtimeDir := rel(lateOnRuntimeDir(root, bundle))
 	numkongDir := rel(semanticRuntimeDir(root, semanticNumKongDir, semanticNumKongAssetKey()))
 
+	segment := write(now, rel(semanticUnitsDirFor(root)), "00000000000000000001-1.seg")
 	kept := []string{
 		write(now, "Cache.db"),
 		write(now, "com.apple.e5rt.e5bundlecache", "26B131", "x"),
 		write(now, "search-assets-upgrade", "x"),
-		write(now, rel(semanticUnitsDirFor(root)), "00000000000000000001-1.seg"),
+		segment,
 		write(now, runtimeDir, bundle.FileName),
 		write(now, runtimeDir, bundle.FileName+cacheTempInfix+"1"),
 		write(now, numkongDir, semanticNumKongRuntimeFileName),
@@ -1458,6 +1459,19 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		kept = append(kept, write(now, corporaDir, corpus1, name+cacheTempInfix+"young"))
 		gone = append(gone, write(aged, corporaDir, corpus1, name+cacheTempInfix+"aged"))
 	}
+	// A private Git index copy of any stamp, its walk lock, and a young
+	// temporary file of the copy stay. The lock file of a killed Git and an
+	// aged temporary file of the copy go.
+	stamp := "git-index-" + strings.Repeat("ab", 16)
+	kept = append(kept,
+		write(now, corporaDir, corpus1, stamp),
+		write(now, corporaDir, corpus1, stamp+".walk"),
+		write(now, corporaDir, corpus1, stamp+cacheTempInfix+"1"),
+	)
+	gone = append(gone,
+		write(now, corporaDir, corpus1, stamp+".lock"),
+		write(aged, corporaDir, corpus1, stamp+cacheTempInfix+"2"),
+	)
 	kept = append(kept,
 		write(now, corporaDir, corpus1, corpusIndexDir, "x_v16.00000"+shardSuffix),
 		write(now, corporaDir, corpus1, corpusIndexDir, "x_v16.00000"+metaSuffix),
@@ -1531,6 +1545,9 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	runGC(t.Context(), gcOptions{skipThrottle: true, writer: &out})
 	requireRow(t, out.String(), corpus5, "evicted")
 	requireRow(t, out.String(), corpus4, "kept")
+	if _, err := os.Lstat(segment); err != nil {
+		t.Fatalf("the second GC removed the unit-store segment before the corpus of another layout: %v", err)
+	}
 }
 
 // TestGCRemovesAnAgedTempOfAHeldRootName writes temporary files at the cache
@@ -1558,6 +1575,31 @@ func TestGCRemovesAnAgedTempOfAHeldRootName(t *testing.T) {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("%s: %v, want it kept", filepath.Base(path), err)
 		}
+	}
+}
+
+// TestGCRemovesAnUnusedFolderWhole makes an unused folder that the GC
+// cannot remove in place: a file in a folder with no write permission. The GC
+// moves the folder into the trash first, so the path holds no part of it.
+func TestGCRemovesAnUnusedFolderWhole(t *testing.T) {
+	root := cacheRootForTest(t)
+	unused := filepath.Join(root, rerankerDir, "unused")
+	sub := filepath.Join(unused, "sub")
+	writeFixtureFile(t, filepath.Join(sub, "x"), "x")
+	if err := os.Chmod(sub, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, _ error) error {
+			if entry != nil && entry.IsDir() {
+				_ = os.Chmod(path, 0o700)
+			}
+			return nil
+		})
+	})
+	runGC(t.Context(), gcOptions{skipThrottle: true})
+	if _, err := os.Lstat(unused); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unused folder after the GC: %v, want it moved away whole", err)
 	}
 }
 

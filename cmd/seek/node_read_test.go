@@ -150,6 +150,10 @@ func TestReadRefusesAFamilyThatAPublishLeftTorn(t *testing.T) {
 // away, with no new folder, and releases. The read gets its lock on the moved
 // file and cannot open the path again. It reports index damage, so the same
 // command builds the node again and prints its result: no node is skipped.
+// The git status of a Git node on its private index copy also waits for .lock
+// shared, before the read. So the Git row uses the rule of a network cache.
+// That git status then reads .git/index with no lock, and the first wait is
+// the read's.
 func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
 	requireTools(t)
 	for _, kind := range []string{"git", "folder"} {
@@ -159,6 +163,7 @@ func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
 			writeFileAt(t, root, "a.txt", "zqreadevict alpha\n")
 			if kind == "git" {
 				gitInitCommitAll(t, root)
+				forcePollWait(t)
 			}
 			search := func() (string, error) { return seek(t, "--lexical-only", "zqreadevict", root) }
 			if out, err := search(); err != nil || !strings.Contains(out, "zqreadevict alpha") {

@@ -56,6 +56,30 @@ func TestSearchNodesSkipsAFailedNodeWithOneWarning(t *testing.T) {
 	}
 }
 
+// TestSearchNodesWarnsEachFailedFileNodeOfOneFolder fails two file nodes of
+// one folder under the command's warning record. They share their display
+// root, but each node gets its warning, with its file in the cause.
+func TestSearchNodesWarnsEachFailedFileNodeOfOneFolder(t *testing.T) {
+	defer goroutineLeakGuard(t)()
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.txt"), filepath.Join(dir, "b.txt")
+	writeFixtureFile(t, a, "a\n")
+	writeFixtureFile(t, b, "b\n")
+	logs := captureTestLogs(t, slog.LevelWarn)
+	plans := []node{{id: "a", root: a, displayRoot: dir}, {id: "b", root: b, displayRoot: dir}}
+	ctx := withCommandWarnings(t.Context())
+	_, _, err := searchNodes(ctx, plans, func(_ context.Context, plan node) ([]corpusSearchResult, dirtyFileSet, error) {
+		return nil, nil, &nodeOpenError{err: fmt.Errorf("read %s: denied", filepath.Base(plan.root))}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := logs.Records()
+	if len(records) != 2 || !logsMention(records, "a.txt") || !logsMention(records, "b.txt") {
+		t.Fatalf("warnings=%v, want one for a.txt and one for b.txt", records)
+	}
+}
+
 // TestSearchNodesStopsOnASearchError returns an error that is not a node
 // failure (a query error): the search stops with it.
 func TestSearchNodesStopsOnASearchError(t *testing.T) {

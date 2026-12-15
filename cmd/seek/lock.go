@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -201,10 +202,12 @@ type lockHold struct {
 	gate   *gateLock
 	weight int64
 	done   bool
+	child  bool // passTo gave the file to a child process
 }
 
 // release frees the lock of h. The kernel also frees a flock when the file
-// closes, so a crash of the owner leaves no lock.
+// closes, so a crash of the owner leaves no lock. After passTo it only closes
+// the file.
 func (h *lockHold) release() {
 	if h == nil || h.done {
 		return
@@ -212,6 +215,10 @@ func (h *lockHold) release() {
 	h.done = true
 	if h.gate != nil {
 		h.gate.sem.Release(h.weight)
+		return
+	}
+	if h.child {
+		_ = h.f.Close()
 		return
 	}
 	_ = syscall.Flock(int(h.f.Fd()), syscall.LOCK_UN)
@@ -261,6 +268,21 @@ func (h *lockHold) checkPath() error {
 		return fmt.Errorf("lock %s: %w", h.name, h.gone)
 	}
 	return nil
+}
+
+// passTo gives the lock file to cmd as its next extra file and returns its
+// descriptor number in the child (3 for the first). Call it before cmd.Start.
+// flock acts on the open file, which the child then shares: a LOCK_UN by the
+// parent would end the child's hold too. So after passTo, release only closes
+// the parent's descriptor. The lock stays until the child, and any process
+// that inherits the descriptor from it, exits.
+func (h *lockHold) passTo(cmd *exec.Cmd) (int, error) {
+	if h == nil || h.done || h.f == nil || h.child || cmd.Process != nil {
+		return 0, fmt.Errorf("%w: a lock given to a child twice, after its release, or after the start", errInvariant)
+	}
+	cmd.ExtraFiles = append(cmd.ExtraFiles, h.f)
+	h.child = true
+	return 2 + len(cmd.ExtraFiles), nil
 }
 
 // path returns the lock file of l in dir.

@@ -158,9 +158,9 @@ func (x *graphExpansion) addGitNode(paths gitPaths, operands []gitScopeOperand) 
 // expandGitNode captures a Git node with one git status and one git ls-files.
 // Then it adds the nested repositories inside its scope. They are the "? dir/"
 // entries and changed gitlinks of git status, and the gitlinks of git
-// ls-files. git ls-files only reads the index, so it runs while git status
-// runs. A refresh of the index by git status changes no entry that git
-// ls-files lists.
+// ls-files. git status reads a private copy of the index when it can
+// (gitRepoState). Neither command writes the index of the work tree, so git
+// ls-files runs while git status runs.
 //
 // The gitlinks join the graph when git ls-files ends. git status walks the
 // untracked files and takes most of the capture time. So the capture of a
@@ -192,7 +192,7 @@ func (x *graphExpansion) expandGitNode(node *externalGitRoot) error {
 		// The node gets the error: a failed node must not cancel the group.
 		return nil
 	})
-	state, err := gitRepoStateIn(x.ctx, node.paths.RepoDir)
+	state, err := gitRepoState(x.ctx, node.paths)
 	// When both commands fail, the node reports the git status error.
 	if listErr := <-listed; err == nil {
 		err = listErr

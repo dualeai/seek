@@ -189,9 +189,7 @@ func gitVersion(ctx context.Context) ([]byte, error) {
 
 // gitCommand creates a Git command with gitHardeningArgs and a sanitized
 // environment; a missing executable gives a gitUnavailableError. It uses a
-// graceful signal on cancellation so Git can release its locks. It does not
-// set GIT_OPTIONAL_LOCKS=0 because Git must refresh its stat cache to detect
-// some same-second edits.
+// graceful signal on cancellation so Git can release its locks.
 func gitCommand(ctx context.Context, repoDir string, args []string) *exec.Cmd {
 	argv := make([]string, 0, len(gitHardeningArgs)+len(args))
 	argv = append(append(argv, gitHardeningArgs...), args...)
@@ -223,9 +221,13 @@ func (e *gitUnavailableError) Unwrap() error {
 }
 
 // sanitizedGitEnv removes variables that change pathspec rules, prompts,
-// locale, or the target repository, then sets stable values. A search never
-// reaches the network: GIT_NO_LAZY_FETCH stops a partial clone from fetching
-// missing objects.
+// locale, the target repository, or index writes, then sets stable values. A
+// search never reaches the network: GIT_NO_LAZY_FETCH stops a partial clone
+// from fetching missing objects. A search never writes the index of a work
+// tree: with GIT_OPTIONAL_LOCKS=0, git status takes no index.lock and writes
+// no refreshed index. The output stays the same, because Git compares a racily
+// clean entry by its content on each read. gitRepoStateOnCopy sets
+// GIT_OPTIONAL_LOCKS=1 again for its private index copy.
 func sanitizedGitEnv(env []string) []string {
 	filtered := env[:0]
 	for _, kv := range env {
@@ -238,6 +240,11 @@ func sanitizedGitEnv(env []string) []string {
 		// make Git describe a different repository from the indexed corpus.
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR":
 			continue
+		// GIT_TEST_SPLIT_INDEX makes Git write sharedindex files into the Git
+		// directory of the user. GIT_FORCE_UNTRACKED_CACHE=0 stops the save of
+		// the untracked cache in the private index copy.
+		case "GIT_OPTIONAL_LOCKS", "GIT_TEST_SPLIT_INDEX", "GIT_FORCE_UNTRACKED_CACHE":
+			continue
 		default:
 			filtered = append(filtered, kv)
 		}
@@ -245,6 +252,7 @@ func sanitizedGitEnv(env []string) []string {
 	filtered = append(filtered,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_LAZY_FETCH=1",
+		"GIT_OPTIONAL_LOCKS=0",
 		"LC_ALL=C",
 		"LANG=C",
 	)

@@ -27,13 +27,10 @@ const (
 	rootTypeDirectory rootType = "directory"
 	rootTypeFile      rootType = "file"
 
-	// seekIndexGeneration v3 marks the corpora that have the published-family
-	// manifest (.family). A corpus that an older binary built has no
-	// manifest. To treat that as damage would rebuild every corpus on every
-	// machine at once. With a new ID, a binary that writes the manifest meets
-	// only corpora that it built. Two binary versions also do not share one
-	// corpus directory, so one of them does not publish with no manifest on
-	// every other run.
+	// seekIndexGeneration is the version of the corpus format: v3 has the
+	// published-family manifest (.family). It is a part of every corpus ID
+	// (corpusFormatParts), so a change gives every corpus a new folder, which
+	// a new build fills.
 	seekIndexGeneration       = "v3"
 	seekDocumentNamingVersion = "slash-relative-v1"
 )
@@ -300,7 +297,9 @@ func seekUserCacheRoot() (string, error) {
 	// SEEK_CACHE_DIR overrides the default user-cache location.
 	// Benchmarks, tests, and package checks use it for an isolated cache.
 	if dir := os.Getenv(envCacheDir); dir != "" {
-		return dir, nil
+		// Git resolves a relative GIT_INDEX_FILE in the work tree, where it
+		// names a missing file: an empty index. So the root is absolute.
+		return filepath.Abs(dir)
 	}
 	dir, err := os.UserCacheDir()
 	if err != nil {

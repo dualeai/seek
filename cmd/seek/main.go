@@ -293,8 +293,8 @@ func searchGraph(
 }
 
 // writeSearchedGraph warns for each file operand that the index keeps by name
-// only and that has no match, and writes the results of graph to stdout. With
-// no result it returns noMatchOrInterrupted.
+// only and that has no match. It writes the results of graph to stdout. With no
+// result it returns noMatchOrInterrupted.
 func writeSearchedGraph(ctx context.Context, plan queryPlan, config searchConfig, graph searchedGraph) error {
 	allResults := graph.results
 	warnUnindexedFileOperands(ctx, graph.plans, graph.execution.opened, graph.operands, allResults, graph.dirty)
@@ -396,7 +396,7 @@ func gitNodeState(ctx context.Context, plan node, paths gitPaths) (repoState, er
 	if state, ok := plan.gitState.current(); ok {
 		return state, nil
 	}
-	return gitRepoStateIn(ctx, paths.RepoDir)
+	return gitRepoState(ctx, paths)
 }
 
 // refreshState refreshes, for the captured state, the whole-repository index

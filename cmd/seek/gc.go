@@ -241,9 +241,18 @@ func runGC(ctx context.Context, opts gcOptions) {
 		if streaming {
 			size = corpusDirSize(path)
 		}
-		if err := os.RemoveAll(path); err != nil {
+		// One rename takes the path away whole. A killed GC then leaves the
+		// path or nothing, never a part of a folder: a part of a compile would
+		// fail every Core ML session. A path on another volume goes in place.
+		target, err := moveToTrash(trashPath, "unused", path)
+		if err != nil {
+			target = path
+		}
+		if err := os.RemoveAll(target); err != nil {
 			slog.Debug("GC cannot remove an unused path", "path", path, "error", err)
-			return
+			if target == path {
+				return
+			}
 		}
 		unusedCount++
 		unusedBytes += size
@@ -433,7 +442,7 @@ func enumerateCorpusDirs(corporaPath string) ([]corpusDirEntry, error) {
 
 // isCorpusHashName checks for the exact hex form that newCorpusID makes:
 // corpusHashHexLen lowercase hex characters. It is the corpus name of the
-// allow-list: in corpora/ the GC keeps only these names, .trash, and the unit
+// allow-list. In corpora/ the GC keeps only these names, .trash, and the unit
 // store, so a looser check would keep other names there.
 func isCorpusHashName(name string) bool {
 	return len(name) == corpusHashHexLen && strings.Trim(name, "0123456789abcdef") == ""
@@ -449,16 +458,16 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 
 // sweepCorpus removes from a corpus of this layout every name that
 // corpusCacheNode does not hold. These are the leftovers of a killed process
-// and the records of another format. It first lists the corpus with no lock,
-// so a clean corpus is never locked: a search then never finds a build lock
-// that no build holds. When the list has a name to remove, it takes the corpus
-// lock, then the build lock, both with no wait, as evictCorpus does, and lists
+// and the records of another format. It first lists the corpus with no lock, so
+// a clean corpus is never locked. A search then never finds a build lock that
+// no build holds. When the list has a name to remove, it takes the corpus lock,
+// then the build lock, both with no wait, as evictCorpus does. It then lists
 // again under both locks. Then no read, build, or publish of the corpus runs,
 // so each name that it removes is a leftover. A held corpus waits for the next
 // GC. Each entry moves into the trash under the locks, and the removal runs
 // after the release. So a search that waits for the corpus lock waits only for
-// the renames. A corpus that another process evicted fails the corpus lock,
-// and the sweep returns.
+// the renames. A corpus that another process evicted fails the corpus lock, and
+// the sweep returns.
 func sweepCorpus(ctx context.Context, e corpusDirEntry, trashDir string, now time.Time) {
 	leftover := false
 	sweepCacheDir(ctx, e.path, corpusCacheNode, now, func(string) { leftover = true })
