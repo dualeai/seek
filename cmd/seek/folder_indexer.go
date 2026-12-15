@@ -1094,14 +1094,12 @@ func streamFolderFilesInOrder(
 	for range workers {
 		wg.Go(func() {
 			for job := range work {
+				// Every error gives a zero document (readFolderDocument). A
+				// file removed after the walk fails nothing: the next
+				// search's delta drops it.
 				doc, err := readWeightedFolderDocument(ctx, job.candidate, job.weight)
-				switch {
-				case errors.Is(err, fs.ErrNotExist):
-					// Removed after the walk: the next search's delta drops it.
-					doc = fileContent{}
-				case err != nil:
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					fail(err)
-					doc = fileContent{}
 				}
 				job.result <- doc
 			}
@@ -1156,7 +1154,7 @@ func streamFolderFilesInOrder(
 // name-only when the file is cloud-only, too large for the index, unreadable
 // for a lasting reason (folderReadIsLasting), or starts with binary content. A
 // file removed after the walk returns an fs.ErrNotExist error. A read error
-// that can pass returns a folderReadError.
+// that can pass returns a folderReadError. Every error gives a zero document.
 func readFolderDocument(ctx context.Context, candidate folderCandidate) (fileContent, error) {
 	if candidate.dataless {
 		return fileContent{name: candidate.name, skipReason: seekNoBytesReason}, nil

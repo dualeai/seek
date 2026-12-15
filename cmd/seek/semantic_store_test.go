@@ -886,7 +886,7 @@ func TestSemanticContentIDUsesRawBytes(t *testing.T) {
 			var contentID semanticContentID
 			copy(contentID[:], digest)
 			unit := extractSemanticUnitsWithID(string([]byte{'x', 0xff}), content, contentID, nil, nil)[0]
-			if _, _, err := checkedSemanticCandidate(unit, content, "Go"); (err != nil) != test.wantErr {
+			if _, err := checkedSemanticCandidate(unit, content, "Go"); (err != nil) != test.wantErr {
 				t.Fatalf("error=%v, want error=%t", err, test.wantErr)
 			}
 		})

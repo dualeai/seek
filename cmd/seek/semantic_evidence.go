@@ -99,7 +99,7 @@ func readSemanticEvidence(
 				errShardUnloadable, candidate.unit.path))
 		}
 		file := &files[at]
-		unit, document, err := checkedSemanticCandidate(candidate.unit, file.Content, file.Language)
+		document, err := checkedSemanticCandidate(candidate.unit, file.Content, file.Language)
 		document.modelBase = read.plan.modelPathBase()
 		if err != nil {
 			if nameOnlyContent(file.Content) {
@@ -119,7 +119,7 @@ func readSemanticEvidence(
 		}
 		candidate.document = document
 		kept = append(kept, candidate)
-		matches = append(matches, semanticEvidenceFileMatch(file, unit, candidate.proxyScore, contextLines))
+		matches = append(matches, semanticEvidenceFileMatch(file, candidate.unit, candidate.proxyScore, contextLines))
 	}
 	for index, result := range wrapCorpusResults(read.plan, matches) {
 		kept[index].result = result
@@ -210,24 +210,24 @@ func folderFileChangedSince(candidate folderCandidate) bool {
 }
 
 // checkedSemanticCandidate checks the shard bytes of a file against its row:
-// the content ID and the unit identity. It gives the unit with its text, and
-// the model document. The document takes Zoekt's language of the file, as the
+// the content ID and the unit identity. It gives the model document. The
+// document takes Zoekt's language of the file, as the
 // document of a strict hit does, so both routes give the model the same name.
 func checkedSemanticCandidate(
 	unit semanticUnit,
 	content []byte,
 	language string,
-) (semanticUnit, rerankDocument, error) {
+) (rerankDocument, error) {
 	if unit.end > uint64(len(content)) || unit.start >= unit.end ||
 		semanticContentID(sha256.Sum256(content)) != unit.contentID {
-		return semanticUnit{}, rerankDocument{}, fmt.Errorf("content does not match semantic row")
+		return rerankDocument{}, fmt.Errorf("content does not match semantic row")
 	}
 	unit.text = content[int(unit.start):int(unit.end)]
 	if makeSemanticUnitID(unit) != unit.id {
-		return semanticUnit{}, rerankDocument{}, fmt.Errorf("unit identity does not match semantic row")
+		return rerankDocument{}, fmt.Errorf("unit identity does not match semantic row")
 	}
 	text := string(bytes.ToValidUTF8(unit.text, []byte("�")))
-	return unit, rerankDocument{
+	return rerankDocument{
 		Path:     unit.path,
 		Language: language,
 		Symbol:   unit.symbol,
@@ -270,9 +270,6 @@ func semanticEvidenceFileMatch(
 }
 
 func semanticBeforeContext(content []byte, end, lines int) []byte {
-	if lines <= 0 || end <= 0 {
-		return nil
-	}
 	start := end
 	for range lines {
 		if start <= 0 {
@@ -289,9 +286,6 @@ func semanticBeforeContext(content []byte, end, lines int) []byte {
 }
 
 func semanticAfterContext(content []byte, start, lines int) []byte {
-	if lines <= 0 || start >= len(content) {
-		return nil
-	}
 	end := start
 	for range lines {
 		if end >= len(content) {
