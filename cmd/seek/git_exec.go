@@ -316,6 +316,14 @@ func repoIsPartialClone(ctx context.Context, repoDir string) bool {
 
 // readRepoGitConfig reads the filter drivers and the partial-clone mark of
 // repoDir, once per command: concurrent first reads share one Git child.
+//
+// NOTE: so each CLI search of a Git node runs this Git child before git status.
+// The status needs its result: it turns off the filter drivers of the
+// repository. On a loaded 18-core Mac, a Git child took 17 to 25 ms. Only a
+// reader of the Git config files written in Seek could remove it (includes,
+// includeIf, config.worktree). That reader would be a security boundary: a
+// filter driver that it misses runs a program of the repository. The owner
+// decides.
 func readRepoGitConfig(ctx context.Context, repoDir string) (repoGitConfig, error) {
 	return repoConfigs.get(ctx, repoDir, func(ctx context.Context) (repoGitConfig, error) {
 		// Git config runs no driver, so this read needs no overrides.

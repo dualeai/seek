@@ -55,7 +55,15 @@ func versionString() string {
 // zoekt/index imports, runs ioreg at package init on macOS. So every seek
 // process waits about 20 ms (one ioreg run) before main. The fix
 // (https://github.com/rs/xid/pull/121) is on master but in no release yet.
-// Upgrade rs/xid when a release after v1.6.0 has it.
+// Upgrade rs/xid when a release after v1.6.0 has it. On a loaded 18-core Mac,
+// GODEBUG=inittrace=1 showed 33 to 86 ms for this init.
+//
+// NOTE: github.com/go-enry/go-enry/v2/data, which Zoekt imports for language
+// detection, builds its tables at package init. On the same host,
+// GODEBUG=inittrace=1 showed 23 to 64 ms, 16.3 MB and 44,160 allocations for
+// it. All package inits took 62 to 96 ms of a warm CLI search of 140 to 150
+// ms. No upstream issue covers it yet. Seek does not fork its dependencies, so
+// the fix belongs in go-enry (tables made at first use) or in Zoekt.
 func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

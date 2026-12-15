@@ -340,6 +340,15 @@ func (l *fileLock) makeFile(dir string) error {
 	return f.Close()
 }
 
+// NOTE: each hold opens its lock file. On a loaded 18-core Mac, the open and
+// the close took 115 to 314 µs, and openLockFile took 3.9% of a warm search
+// profile. A warm search of a Git node opens .lock two times: the shared hold
+// of git status (gitRepoStateOnCopy) and openNodeRead. A table of open lock
+// files for the process, or a hand-over of the status hold to the node read,
+// would save one open. Both change who holds a flock. An unlock by one holder
+// ends the hold of another holder on the same open file, and passTo needs a
+// descriptor of its own. The owner decides; no run measured the gain.
+//
 // take is the one body of try, wait, and waitExisting. With wait it checks the
 // rank first, then tries, then waits after a held try. With existing it opens
 // the file with no create. For a row with gone it checks the path after each

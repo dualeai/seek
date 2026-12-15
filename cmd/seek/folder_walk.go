@@ -404,6 +404,13 @@ func (w *folderWalker) result(plan node) folderWalk {
 	return walk
 }
 
+// openSortedDirectory opens dir and lists its entries in name order.
+//
+// NOTE: the walk makes an open, a directory read and an fstat for each folder,
+// and an fstatat for each file (fstatatRegularFile). On macOS this took 52.6%
+// of the CPU of BenchmarkFolderCorpus_WarmSearch. getattrlistbulk(2) returns
+// the same fields for a whole folder in a few calls. golang.org/x/sys/unix has
+// no wrapper for it, so it needs platform code of its own. The owner decides.
 func openSortedDirectory(dir string) (*os.File, []os.DirEntry, error) {
 	dirFile, err := os.Open(dir)
 	if err != nil {

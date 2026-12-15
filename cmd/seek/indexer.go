@@ -134,6 +134,16 @@ func deleteStateFiles(cacheDir string) {
 }
 
 // indexBuildOptions gives the Zoekt build options of every shard build.
+//
+// TODO(https://github.com/sourcegraph/zoekt/issues/1322): index.NewBuilder
+// makes a ShardBuilder to check these options, then drops it. Its two postings
+// builders (16 MiB each) do not go back to the pool of the Builder. So each
+// Builder allocates and clears 32 MiB that it never uses, and its first flush
+// allocates 32 MiB more. The issue gives a one-line fix. With it, a build of
+// one small file allocated 44.1 MiB in place of 83.6 MiB. It took 4.18 ms in
+// place of 6.34 ms (n=6, p=0.002). Seek makes a Builder for each build and
+// each delta. Update Zoekt when its main branch has the fix; Seek does not
+// fork it.
 func indexBuildOptions(indexDir string, parallelism int) index.Options {
 	// Keep the same content and ctags contract for every accepted document.
 	// Large-file controls can change only Builder scheduling and parallelism.

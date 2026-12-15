@@ -36,6 +36,12 @@ var pidsCgroupFiles = [2]string{"pids.max", "pids.current"}
 // no such exemption. A pids limit applies to the tasks of a cgroup and of its
 // children. This function does not read kernel.threads-max, the limit on the
 // tasks of the whole system.
+//
+// NOTE: so an exempt process with a low soft RLIMIT_NPROC gets a lower
+// callWork bound than it needs, which can cost time. An exact check needs
+// /proc/self/uid_map and the capability sets of the process. A user ID check
+// alone would skip the limit in a rootless container, where it applies. The
+// owner decides.
 func hostThreadLimit() uint64 {
 	limit := uint64(math.MaxUint64)
 	var procs unix.Rlimit
