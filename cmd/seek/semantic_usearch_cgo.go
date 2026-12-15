@@ -329,11 +329,12 @@ func semanticUSearchLayout() string {
 	)
 }
 
-// semanticUSearchAssetKey is the digest of the bundled library (70 to 90 KB
-// compressed, so the hash costs about 30 us).
-func semanticUSearchAssetKey() string {
+// semanticUSearchAssetKey is the digest of the bundled library (contentKey),
+// computed once per process. Each generation key reads it, 10 to 20 times per
+// node, and one hash of the 70 to 90 KB library costs about 30 µs.
+var semanticUSearchAssetKey = sync.OnceValue(func() string {
 	return contentKey(semanticUSearchCompressedRuntime)
-}
+})
 
 func extractSemanticUSearchRuntime() (string, error) {
 	return installSemanticRuntime("USearch", semanticUSearchDir, semanticUSearchAssetKey(),

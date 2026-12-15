@@ -59,13 +59,28 @@ var (
 // SNORM16 and binary16 codecs come from it.
 const semanticNormalizedSquaredNormTolerance = 1e-3
 
-var semanticModelCompatibility = sync.OnceValue(func() string {
-	return semanticModelCompatibilityFor(lateOnCompressedModel, lateOnCompressedTokenizer)
-})
+// semanticModelCompatibility names the model and the tokenizer that made the
+// stored vectors. Each generation key, manifest, and row key holds it, so a new
+// model or tokenizer embeds every corpus again. Its digest also names the
+// folder of the unpacked model (lateOnModelDir), and the Core ML cache key
+// holds it (lateOnCoreMLKey).
+//
+// It is a constant because the binary embeds both assets. Before, each process
+// that read vectors hashed the 31 MB compressed model to compute it. The cache
+// budget check did this too, before any build or search: 10 to 16 ms of CPU on
+// a quiet host. TestRerankAcceptanceCalibrationContract computes it from the
+// embedded bytes. So a new model, tokenizer, or semanticModelAlgorithmRevision
+// fails that test, which prints the new value.
+const semanticModelCompatibility = semanticModelAlgorithmRevision + "-" + semanticModelCompatibilityDigest
 
-// semanticModelCompatibilityFor names the model and tokenizer bytes. Its value
-// is a field of the row-key prefix (semanticRowKeyPrefix), so its framing
-// must stay: a new value embeds every stored row again.
+// semanticModelCompatibilityDigest is the digest part of
+// semanticModelCompatibility.
+const semanticModelCompatibilityDigest = "76339ee2c2f5a452923bf85c0a72d6bb"
+
+// semanticModelCompatibilityFor names the model and tokenizer bytes. Only tests
+// call it, to check semanticModelCompatibility. Its framing must stay: the
+// value is a field of the row-key prefix (semanticRowKeyPrefix), and a new
+// value embeds every stored row again.
 func semanticModelCompatibilityFor(model, tokenizer []byte) string {
 	return semanticModelAlgorithmRevision + "-" + newCacheKey(semanticModelAlgorithmRevision).addBytes(model, tokenizer).hex(16)
 }
@@ -192,7 +207,7 @@ var semanticInferenceRuntime = sync.OnceValue(func() string {
 func semanticGenerationKey(source string) string {
 	return newCacheKey("seek-semantic-generation-v2").add(
 		source,
-		semanticModelCompatibility(),
+		semanticModelCompatibility,
 		semanticExtractorID,
 		semanticRepresentationCompatibility(),
 		semanticVectorCodec,
@@ -263,7 +278,7 @@ func writeSemanticGenerationFromParts(
 	return writeSemanticManifest(filepath.Join(dir, semanticManifestFile), semanticManifest{
 		Format:           semanticFormatVersion,
 		Source:           source,
-		Model:            semanticModelCompatibility(),
+		Model:            semanticModelCompatibility,
 		Extractor:        semanticExtractorID,
 		Representation:   semanticRepresentationCompatibility(),
 		VectorCodec:      semanticVectorCodec,
@@ -556,7 +571,7 @@ func validateSemanticManifest(manifest semanticManifest, source string) error {
 		return err
 	}
 	if manifest.Format != semanticFormatVersion || manifest.Source != source ||
-		manifest.Model != semanticModelCompatibility() ||
+		manifest.Model != semanticModelCompatibility ||
 		manifest.Extractor != semanticExtractorID ||
 		manifest.Representation != semanticRepresentationCompatibility() ||
 		manifest.VectorCodec != semanticVectorCodec ||

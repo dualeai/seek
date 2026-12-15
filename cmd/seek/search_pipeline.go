@@ -722,7 +722,7 @@ func searchNodes[T any](
 		}
 		// Wait or the ctx.Err() check returned every other error.
 		if failure, ok := errors.AsType[*nodeOpenError](outcome.err); ok {
-			warnSkippedNode(ctx, outcome.plan.displayRoot, failure.err)
+			warnSkippedNode(ctx, outcome.plan.root, outcome.plan.displayRoot, failure.err)
 			continue
 		}
 		if len(outcome.dirty) > 0 {
@@ -733,14 +733,16 @@ func searchNodes[T any](
 	return all, dirtyByCorpus, nil
 }
 
-// warnSkippedNode writes the one warning of a node that the search skips. A
-// cancellation is silent.
-func warnSkippedNode(ctx context.Context, root string, err error) {
+// warnSkippedNode writes the one warning of a node that the search skips. node
+// is the root of the node, the key of the one warning: two file nodes of one
+// folder share their display root, but each gets its warning. root is the
+// display root. A cancellation is silent.
+func warnSkippedNode(ctx context.Context, node, root string, err error) {
 	if canceled(ctx, err) {
 		slog.Debug("Search node failed after a cancel", "root", root, "error", err)
 		return
 	}
-	if !warnOnce(ctx, "skipped node", root) {
+	if !warnOnce(ctx, "skipped node", node) {
 		return
 	}
 	cause := strings.ReplaceAll(strings.TrimPrefix(formatCLIError(err), "seek: "), "\n", "; ")

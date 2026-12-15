@@ -173,8 +173,8 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 
 // lockWaitProof is how long a lock test holds a lock that another wait needs,
 // in the fake time of a synctest bubble. So a lock wait with a deadline of 10
-// minutes or less fails the test. A longer hold costs real time: the wait
-// tries the real lock every 2 to 10 ms of fake time, and an hour took 10 s.
+// minutes or less fails the test. A longer hold costs real time. The wait tries
+// the real lock every 2 to 10 ms of fake time, and an hour took 10 s.
 const lockWaitProof = 10 * time.Minute
 
 // TestLockBuildWaitsForAnotherBuildUntilCancel holds the build lock of a node
@@ -358,11 +358,11 @@ func TestLockWaitBelowAHeldRankFails(t *testing.T) {
 	pub.release()
 }
 
-// TestCorpusLockFollowsItsPath holds the corpus lock while a publish or a
-// read waits for it. At the wait, the test moves the corpus folder away, as
-// GC does, makes a new folder with a new .lock at the path, and releases the
-// old lock. The publish then fails with errCorpusEvicted, and the read holds
-// the new .lock: an exclusive try there finds it held.
+// TestCorpusLockFollowsItsPath holds the corpus lock while a publish or a read
+// waits for it. At the wait, the test moves the corpus folder away, as GC does.
+// It makes a new folder with a new .lock at the path, and releases the old
+// lock. The publish then fails with errCorpusEvicted, and the read holds the
+// new .lock: an exclusive try there finds it held.
 func TestCorpusLockFollowsItsPath(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -831,9 +831,9 @@ func TestOpenNodeReadLock(t *testing.T) {
 	probe.release()
 }
 
-// holdLock holds l in mode from a second open file, as another process does:
-// flock excludes two open files of one process as it excludes two processes.
-// It makes dir. The returned release runs once, from any goroutine; the test
+// holdLock holds l in mode from a second open file, as another process does.
+// flock excludes two open files of one process as it excludes two processes. It
+// makes dir. The returned release runs once, from any goroutine; the test
 // cleanup runs it too.
 func holdLock(t *testing.T, l *fileLock, dir string, mode lockMode) (release func()) {
 	t.Helper()
@@ -870,8 +870,8 @@ func signalLockWait(t *testing.T, minLevel slog.Level, l *fileLock, dir string, 
 
 // forcePollWait makes every lock wait of the test poll, as on a network file
 // system. A synctest bubble needs it: a kernel wait blocks in a system call,
-// which the bubble does not count as durably blocked, so fake time would not
-// pass; the poll sleeps on timers.
+// which the bubble does not count as durably blocked. So fake time would not
+// pass, but the poll sleeps on timers.
 func forcePollWait(t *testing.T) {
 	t.Helper()
 	old := cacheOnNetworkFS

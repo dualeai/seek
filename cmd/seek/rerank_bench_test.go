@@ -131,10 +131,10 @@ func BenchmarkCLIProcess(b *testing.B) {
 	b.Run("RerankEligibleFirstUse", func(b *testing.B) {
 		for b.Loop() {
 			b.StopTimer()
-			// Remove the extracted run time, which is what "first use"
-			// measures. Keep reranker/coreml: it holds the compiled Core ML
-			// model and the provider verdict. A new compile in each iteration
-			// would measure the Core ML compiler, not Seek.
+			// Remove the extracted run time and the unpacked model, which is
+			// what "first use" measures. Keep reranker/coreml: it holds the
+			// compiled Core ML model and the provider verdict. A new compile in
+			// each iteration would measure the Core ML compiler, not Seek.
 			entries, err := os.ReadDir(filepath.Join(semanticCache, "reranker"))
 			if err != nil && !os.IsNotExist(err) {
 				b.Fatal(err)

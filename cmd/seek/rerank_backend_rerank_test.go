@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // openLateOnTestTokenizer opens the bundled tokenizer and returns it with the
@@ -456,6 +458,10 @@ func TestLateOnRuntimeCacheLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The marker of the installed file trusts it with no read.
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(path), installedFileMarker(filepath.Base(path), cold))); err != nil {
+		t.Fatalf("the install made no marker of its file: %v", err)
+	}
 	warmPath, err := ensureLateOnRuntime(bundle)
 	if err != nil || warmPath != path {
 		t.Fatalf("warm extraction: path=%q err=%v", warmPath, err)
@@ -489,6 +495,157 @@ func TestLateOnRuntimeCacheLifecycle(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o700 {
 		t.Fatalf("cache directory mode = %o, want 700", info.Mode().Perm())
+	}
+}
+
+// TestInstalledAssetMarker installs a small asset and changes it in four ways.
+// A removed marker, or a file of the same bytes renamed over the path, makes
+// the next call install it again. A write in place whose marker the test makes
+// stays: the warm path reads the stat and the marker, never the content. A
+// frame with no checksum fails, because the install trusts the decoder's check.
+func TestInstalledAssetMarker(t *testing.T) {
+	payload := make([]byte, 64<<10)
+	for i := range payload {
+		payload[i] = byte(i * 31 / 7)
+	}
+	encode := func(t *testing.T, options ...zstd.EOption) []byte {
+		t.Helper()
+		encoder, err := zstd.NewWriter(nil, options...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = encoder.Close() }()
+		return encoder.EncodeAll(payload, nil)
+	}
+	compressed := encode(t)
+	// install installs the asset in dir and returns the stat of the file.
+	install := func(t *testing.T, dir string) os.FileInfo {
+		t.Helper()
+		path, err := installPrivateAsset(dir, "asset", compressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	content := func(t *testing.T, path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	t.Run("marker removed", func(t *testing.T) {
+		dir := t.TempDir()
+		before := install(t, dir)
+		if err := os.Remove(filepath.Join(dir, installedFileMarker("asset", before))); err != nil {
+			t.Fatal(err)
+		}
+		if after := install(t, dir); os.SameFile(before, after) {
+			t.Fatal("a file with no marker was trusted")
+		}
+	})
+	t.Run("file renamed over the path", func(t *testing.T) {
+		dir := t.TempDir()
+		install(t, dir)
+		path := filepath.Join(dir, "asset")
+		other := filepath.Join(dir, "other")
+		if err := os.WriteFile(other, payload, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		renamed, err := os.Lstat(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(other, path); err != nil {
+			t.Fatal(err)
+		}
+		if after := install(t, dir); os.SameFile(renamed, after) {
+			t.Fatal("a file that a rename put at the path was trusted by the marker of the old file")
+		}
+		if !bytes.Equal(content(t, path), payload) {
+			t.Fatal("the install after a rename wrote other bytes")
+		}
+	})
+	t.Run("write in place with its marker", func(t *testing.T) {
+		dir := t.TempDir()
+		install(t, dir)
+		path := filepath.Join(dir, "asset")
+		changed := bytes.Clone(payload)
+		changed[len(changed)/2] ^= 0xff
+		if err := os.WriteFile(path, changed, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		written, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := touchCacheMarker(filepath.Join(dir, installedFileMarker("asset", written))); err != nil {
+			t.Fatal(err)
+		}
+		if after := install(t, dir); !os.SameFile(written, after) {
+			t.Fatal("the warm path installed a file whose marker exists")
+		}
+		if !bytes.Equal(content(t, path), changed) {
+			t.Fatal("the warm path read or changed the content")
+		}
+	})
+	t.Run("frame with no checksum", func(t *testing.T) {
+		unchecked := encode(t, zstd.WithEncoderCRC(false))
+		if _, err := installPrivateAsset(t.TempDir(), "asset", unchecked); err == nil {
+			t.Fatal("a frame with no checksum was installed")
+		}
+	})
+}
+
+// TestInstallSurvivesAFolderRemovedDuringTheWrite removes the install folder
+// during the first write, as the GC of another seek version does. The rename
+// of that write fails, so the install makes the folder and writes the file
+// once more. It returns the whole file and its marker.
+func TestInstallSurvivesAFolderRemovedDuringTheWrite(t *testing.T) {
+	payload := bytes.Repeat([]byte("seek asset "), 8<<10)
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := encoder.EncodeAll(payload, nil)
+	if err := encoder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "runtime", "key")
+	original := writePrivateAsset
+	t.Cleanup(func() { writePrivateAsset = original })
+	writes := 0
+	writePrivateAsset = func(f *os.File, compressed []byte, size int64) error {
+		writes++
+		if writes == 1 {
+			if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
+				return err
+			}
+		}
+		return original(f, compressed, size)
+	}
+	path, err := installPrivateAsset(dir, "asset", compressed)
+	if err != nil {
+		t.Fatalf("install after the folder was removed: %v", err)
+	}
+	if writes != 2 {
+		t.Fatalf("the install wrote %d times, want 2", writes)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("the installed file differs: err=%v", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, installedFileMarker("asset", info))); err != nil {
+		t.Fatalf("the install made no marker: %v", err)
 	}
 }
 
@@ -1261,14 +1418,13 @@ func (c *heldBuildContext) Err() error {
 	return c.Context.Err()
 }
 
-// closeDuringBuild starts a call of model that builds an encoder for the
-// index build, and holds the build at its start (heldBuildContext). The
-// encoder builds with the model's context (lazy), so the test gives the held
-// context to the encoder that the call builds: the first one, or the build
-// session when the first one is built. It starts Close while it holds the
-// build, then lets the build go on. The call passed the closed check before
-// Close, so it must get its encoder. Close must wait for the build and close
-// what it made.
+// closeDuringBuild starts a call of model that builds an encoder for the index
+// build, and holds the build at its start (heldBuildContext). The encoder
+// builds with the model's context (lazy). So the test gives the held context to
+// the encoder that the call builds: the first one, or the build session when
+// the first one is built. It starts Close while it holds the build, then lets
+// the build go on. The call passed the closed check before Close, so it must
+// get its encoder. Close must wait for the build and close what it made.
 func closeDuringBuild(t *testing.T, model *lateOnModel) {
 	t.Helper()
 	ctx := &heldBuildContext{Context: t.Context(), started: make(chan struct{}), release: make(chan struct{})}
@@ -1366,7 +1522,7 @@ func TestLateOnModelCloseAtEachStage(t *testing.T) {
 
 // TestLateOnModelFirstEncoderOutlivesACanceledCaller makes the first encoder
 // request with a canceled context. That caller gets its cancel, and the next
-// caller still gets the encoder: the build runs with the model's context, so
+// caller still gets the encoder. The build runs with the model's context, so
 // the cancel of the first caller is not kept as the encoder error.
 func TestLateOnModelFirstEncoderOutlivesACanceledCaller(t *testing.T) {
 	t.Setenv("SEEK_CACHE_DIR", t.TempDir())

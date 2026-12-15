@@ -25,7 +25,7 @@ const (
 // corpus that another committed reader built has another key, so a native delta
 // never extends a shard family that another reader made. A change of one part
 // gives every corpus of the kind a new name, which a new build fills. The GC
-// evicts the corpora of another key (planOtherLayouts), and the budget counts
+// evicts the corpora of another key (evictForGC), and the budget counts
 // them until then. It is computed per call: tests change the build options and
 // the Zoekt version, and the hash costs about 1 µs.
 func corpusLayoutKey(kind corpusKind) string {

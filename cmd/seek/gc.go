@@ -168,7 +168,7 @@ func runOpportunisticGC(ctx context.Context) {
 //  6. list the corpora in hash order, so the sweep order is fixed
 //  7. plan the eviction (planCorpusEviction): every corpus with --all, else
 //     the least recently used corpora while the cache is over its budget;
-//     and every corpus of another layout (planOtherLayouts)
+//     and every corpus of another layout (evictForGC)
 //  8. streaming with --sort=age|size: sweep, measure all rows, sort, then
 //     evict and render in table order (see the comment of that branch for a
 //     cancel). The default name order and the silent path make one pass per
@@ -257,11 +257,10 @@ func runGC(ctx context.Context, opts gcOptions) {
 		return
 	}
 
-	evict, units, err := planCorpusEviction(cacheRoot, entries, opts.evictAll, nil, true)
+	evict, units, err := planCorpusEviction(cacheRoot, entries, evictionPlan{mode: gcEvictionMode(opts.evictAll), record: true})
 	if err != nil {
 		slog.Warn("GC cannot compute the cache budget", "error", err)
 	}
-	evict = planOtherLayouts(entries, evict)
 	if streaming {
 		printGCTableBanner(opts.writer, cacheRoot, len(entries))
 	}
@@ -333,7 +332,7 @@ func runGC(ctx context.Context, opts gcOptions) {
 
 // touchStamp updates the .last-gc modification time (touchCacheMarker).
 func touchStamp(cacheRoot string) {
-	_ = touchCacheMarker(filepath.Join(cacheRoot, gcStampFile))
+	_ = touchCacheMarker(gcStampPath(cacheRoot))
 }
 
 // warnNetworkCache writes the one warning of a cache on a network file
@@ -346,7 +345,7 @@ func warnNetworkCache(cacheRoot, what string) {
 // file system. It then writes .last-gc, and while that file exists, later
 // runs log at Debug level only.
 func warnNFSOnce(cacheRoot string) {
-	stampPath := filepath.Join(cacheRoot, gcStampFile)
+	stampPath := gcStampPath(cacheRoot)
 	if _, err := os.Stat(stampPath); errors.Is(err, fs.ErrNotExist) {
 		warnNetworkCache(cacheRoot, "auto-GC")
 		touchStamp(cacheRoot)
@@ -386,7 +385,7 @@ func parseGCDuration(s string) (time.Duration, error) {
 // shouldRunGC reports whether interval has passed since the .last-gc stamp,
 // or whether no stamp exists.
 func shouldRunGC(cacheRoot string, interval time.Duration) bool {
-	st, err := os.Stat(filepath.Join(cacheRoot, gcStampFile))
+	st, err := os.Stat(gcStampPath(cacheRoot))
 	if err != nil {
 		return true
 	}
@@ -433,14 +432,15 @@ func enumerateCorpusDirs(corporaPath string) ([]corpusDirEntry, error) {
 }
 
 // isCorpusHashName checks for the exact hex form that newCorpusID makes:
-// corpusHashHexLen lowercase hex characters. A looser check could take a
-// directory of the user that is in corpora/ too.
+// corpusHashHexLen lowercase hex characters. It is the corpus name of the
+// allow-list: in corpora/ the GC keeps only these names, .trash, and the unit
+// store, so a looser check would keep other names there.
 func isCorpusHashName(name string) bool {
 	return len(name) == corpusHashHexLen && strings.Trim(name, "0123456789abcdef") == ""
 }
 
 func readUsedAt(cacheDir string) (time.Time, bool) {
-	st, err := os.Stat(filepath.Join(cacheDir, usedFile))
+	st, err := os.Stat(corpusUsedPath(cacheDir))
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -449,14 +449,22 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 
 // sweepCorpus removes from a corpus of this layout every name that
 // corpusCacheNode does not hold. These are the leftovers of a killed process
-// and the records of another format. It takes the corpus lock, then the build
-// lock, both with no wait, as evictCorpus does, and holds both while it lists.
-// Then no read, build, or publish of the corpus runs, so each name that it
-// removes is a leftover. A held corpus waits for the next GC. Each entry moves
-// into the trash under the locks, and the removal runs after the release. So a
-// search that waits for the corpus lock waits only for the renames. A corpus
-// that another process evicted fails the corpus lock, and the sweep returns.
+// and the records of another format. It first lists the corpus with no lock,
+// so a clean corpus is never locked: a search then never finds a build lock
+// that no build holds. When the list has a name to remove, it takes the corpus
+// lock, then the build lock, both with no wait, as evictCorpus does, and lists
+// again under both locks. Then no read, build, or publish of the corpus runs,
+// so each name that it removes is a leftover. A held corpus waits for the next
+// GC. Each entry moves into the trash under the locks, and the removal runs
+// after the release. So a search that waits for the corpus lock waits only for
+// the renames. A corpus that another process evicted fails the corpus lock,
+// and the sweep returns.
 func sweepCorpus(ctx context.Context, e corpusDirEntry, trashDir string, now time.Time) {
+	leftover := false
+	sweepCacheDir(ctx, e.path, corpusCacheNode, now, func(string) { leftover = true })
+	if !leftover {
+		return
+	}
 	corpus, ok, err := corpusLock.try(e.path, lockExclusive)
 	if err != nil || !ok {
 		return
@@ -499,24 +507,13 @@ func evictIfPlanned(e corpusDirEntry, trashDir string, evict map[corpusID]bool) 
 	return res
 }
 
-// planOtherLayouts adds to evict every corpus of a layout that this binary does
-// not write (corpusLayouts): no process of this binary opens it. Until the GC
-// evicts it, the budget counts it, and planCorpusEviction takes it first.
-// evictCorpus takes both locks, so a live build of another version keeps its
-// corpus until it ends. The search command does not call it
-// (enforceCacheBudget). The removal of every old corpus would cost time in a
-// search, and the GC runs after the output.
-func planOtherLayouts(entries []corpusDirEntry, evict map[corpusID]bool) map[corpusID]bool {
-	current := corpusLayouts()
-	if evict == nil {
-		evict = make(map[corpusID]bool)
+// gcEvictionMode is the plan of a GC run: every corpus with --all, else the
+// budget and every corpus of another layout.
+func gcEvictionMode(all bool) evictionMode {
+	if all {
+		return evictAll
 	}
-	for _, e := range entries {
-		if !current(e.name) {
-			evict[e.name] = true
-		}
-	}
-	return evict
+	return evictForGC
 }
 
 // evictCorpus deletes a corpus in two steps (rename, then RemoveAll) under a
@@ -613,7 +610,7 @@ type corpusDisplayInfo struct {
 // It returns an empty value when no readable shard exists. The table then
 // shows "[empty]" in the ROOT column (formatRoot).
 func readCorpusDisplayInfo(corpusDir string) corpusDisplayInfo {
-	indexDir := filepath.Join(corpusDir, corpusIndexDir)
+	indexDir := corpusIndexDirOf(corpusDir)
 	shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
 	if err != nil || len(shards) == 0 {
 		return corpusDisplayInfo{}
@@ -675,7 +672,7 @@ func touchUsed(cacheDir string) {
 	if cacheOnNetworkFS() {
 		return
 	}
-	if err := touchCacheMarker(filepath.Join(cacheDir, usedFile)); err != nil {
+	if err := touchCacheMarker(corpusUsedPath(cacheDir)); err != nil {
 		slog.Debug("Cannot mark the corpus as used", "path", cacheDir, "error", err)
 	}
 }

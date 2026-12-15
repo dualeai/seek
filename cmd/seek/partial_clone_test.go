@@ -228,10 +228,41 @@ func TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs(t *testing.T) {
 			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
 		}
 	}
+	// A commit range that adds a blob outside the sparse cone: the fetch
+	// brings its tree, not the blob. The delta estimate counts it 0.
+	source := filepath.Join(filepath.Dir(clone), "source")
+	writeFixtureFile(t, filepath.Join(source, "dir", "added.txt"), "zqpartialmarker added\n")
+	gitRunIn(t, source, "add", ".")
+	gitRunIn(t, source, "commit", "-m", "add a second file outside the sparse cone")
+	gitRunIn(t, clone, "fetch", "--quiet", "origin")
+	next := gitOutputIn(t, clone, "rev-parse", "FETCH_HEAD")
+	for _, probe := range []bool{false, true} {
+		got, err := committedDeltaBytes(t.Context(), gitPaths{RepoDir: clone}, head, next, probe)
+		if err != nil || got != 0 {
+			t.Errorf("committedDeltaBytes(probe=%t) = %d, %v; want 0", probe, got, err)
+		}
+	}
 	for _, record := range logs.Records() {
 		if strings.Contains(record.Message, "missing locally") {
 			t.Errorf("the estimate wrote the missing-blob warning: %q", record.Message)
 		}
+	}
+}
+
+// TestCacheBudgetCountsThePresentBlobsOfAPartialClone searches a cold partial
+// clone that lacks one blob. The estimate counts the present blob, so a budget
+// below it stops the search before any build, and a large budget lets it run.
+func TestCacheBudgetCountsThePresentBlobsOfAPartialClone(t *testing.T) {
+	requireTools(t)
+	clone := newPartialClone(t)
+	t.Setenv(envCacheBudget, "1")
+	err := seekRoot(context.Background(), t, nil, "--lexical-only", "zqpartialmarker", clone)
+	if _, ok := errors.AsType[*cacheBudgetError](err); !ok || exitCodeForError(err) != 2 {
+		t.Fatalf("search under a 1-byte budget: %v, want a cache budget error with exit code 2", err)
+	}
+	t.Setenv(envCacheBudget, "1G")
+	if err := seekRoot(context.Background(), t, nil, "--lexical-only", "zqpartialmarker", clone); err != nil {
+		t.Fatalf("search under a 1G budget: %v", err)
 	}
 }
 

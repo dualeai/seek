@@ -17,8 +17,8 @@ const lateOnProviderHasAccelerator = false
 const lateOnAcceleratedProviderName = "cpu"
 
 // configureLateOnProvider configures the CPU provider, the only provider of
-// these targets. It needs no model bytes.
-func configureLateOnProvider(options *ort.SessionOptions, callCPUs int, _ []byte) error {
+// these targets.
+func configureLateOnProvider(options *ort.SessionOptions, callCPUs int, _ string) error {
 	return configureLateOnCPUProvider(options, callCPUs)
 }
 
@@ -27,7 +27,15 @@ func configureLateOnProvider(options *ort.SessionOptions, callCPUs int, _ []byte
 func rejectLateOnAcceleratedProvider(_ string) {}
 
 // cachedLateOnProviderVerdict has nothing to report on these targets.
-func cachedLateOnProviderVerdict(_ []byte) string { return "" }
+func cachedLateOnProviderVerdict() string { return "" }
+
+// lateOnCompileTurn has nothing to compile on these targets: the CPU provider
+// needs no compiled model.
+type lateOnCompileTurn struct{}
+
+func beginLateOnCompile(context.Context) (*lateOnCompileTurn, error) { return nil, nil }
+func (*lateOnCompileTurn) directory() string                         { return "" }
+func (*lateOnCompileTurn) end(bool)                                  {}
 
 // coreMLCacheNode names no folder: these targets compile no Core ML model, so
 // the GC removes a reranker/coreml folder.
@@ -39,7 +47,7 @@ func coreMLCacheNode(string) (string, *cacheNode) { return "", nil }
 func verifyLateOnAcceleratedProvider(
 	_ context.Context,
 	_ *lateOnStaticRowEncoder,
-	_ []byte,
+	_ string,
 	_ *ort.DynamicAdvancedSession,
 ) (bool, string, error) {
 	return true, "only provider", nil

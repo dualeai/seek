@@ -24,7 +24,9 @@ import (
 //   - corpus content changes only under the corpus locks (lock_table.go);
 //   - the GC keeps each name of the tree, each lock file (isLockFile), and a
 //     temporary file of a held name while it is younger than cacheTempMaxAge.
-//     Below the root it removes all else.
+//     It removes an aged one also from the root. It does not go into a folder
+//     that it keeps whole (a generation, a corpus before sweepCorpus). Below
+//     the root it removes all else.
 
 // Folders of the cache root and of a corpus.
 const (
@@ -33,9 +35,13 @@ const (
 	semanticRuntimesDir = "semantic" // the vector-engine libraries
 	semanticUSearchDir  = "usearch"
 	semanticNumKongDir  = "numkong"
-	gcTrashDir          = ".trash" // in corporaDir
-	semanticUnitsDir    = "units"  // in corporaDir
-	corpusIndexDir      = "index"  // in a corpus: the shards and generations (node.indexDir)
+	gcTrashDir          = ".trash"     // in corporaDir
+	semanticUnitsDir    = "units"      // in corporaDir
+	corpusIndexDir      = "index"      // in a corpus: the shards and generations (node.indexDir)
+	rerankerModelDir    = "model"      // in rerankerDir: the unpacked model, by its digest
+	lateOnModelFileName = "model.onnx" // in lateOnModelDir
+	semanticStagingDir  = "semantic"   // in a build folder: the staged vector generation
+	overlayStagingDir   = "overlay"    // in a build folder: the staged overlay generation
 )
 
 // cacheCorporaDir is the folder of the corpora.
@@ -45,6 +51,22 @@ func cacheCorporaDir(cacheRoot string) string { return filepath.Join(cacheRoot, 
 func corpusCacheDir(cacheRoot string, id corpusID) string {
 	return filepath.Join(cacheRoot, corporaDir, string(id))
 }
+
+// corpusIndexDirOf is the index folder of the corpus folder cacheDir
+// (node.indexDir).
+func corpusIndexDirOf(cacheDir string) string { return filepath.Join(cacheDir, corpusIndexDir) }
+
+// corpusIndexGlob matches the index folder of every corpus of the cache.
+func corpusIndexGlob(cacheRoot string) string {
+	return filepath.Join(cacheCorporaDir(cacheRoot), "*", corpusIndexDir)
+}
+
+// gcStampPath is the marker whose time throttles the GC (shouldRunGC).
+func gcStampPath(cacheRoot string) string { return filepath.Join(cacheRoot, gcStampFile) }
+
+// corpusUsedPath is the marker whose time is the last use of the corpus
+// folder cacheDir (touchUsed).
+func corpusUsedPath(cacheDir string) string { return filepath.Join(cacheDir, usedFile) }
 
 // cacheTrashDir is the folder where the GC moves a corpus or an entry before
 // it removes it (openTrash).
@@ -68,6 +90,14 @@ func semanticUnitsDirFor(cacheRoot string) string {
 // reranker/<version>/<sha256>.
 func lateOnRuntimeDir(cacheRoot string, bundle lateOnRuntimeBundle) string {
 	return filepath.Join(cacheRoot, rerankerDir, bundle.Version, bundle.SHA256)
+}
+
+// lateOnModelDir is the folder of the unpacked model:
+// reranker/model/<semanticModelCompatibilityDigest>. The digest names the
+// model. With a fixed path, one binary could load the model of another binary
+// between its check and its open. That gives wrong vectors with no error.
+func lateOnModelDir(cacheRoot string) string {
+	return filepath.Join(cacheRoot, rerankerDir, rerankerModelDir, semanticModelCompatibilityDigest)
 }
 
 // semanticRuntimeDir is the folder of one vector-engine library:
@@ -119,10 +149,22 @@ func cacheFolder(name string, child *cacheNode) *cacheNode {
 	return &cacheNode{names: map[string]*cacheNode{name: child}}
 }
 
-// assetCacheNode is the folder of one installed asset: the file and its
-// temporary files.
-func assetCacheNode(fileName string) *cacheNode {
-	return &cacheNode{names: map[string]*cacheNode{fileName: nil}}
+// installedFileMarker is the name of the empty marker beside the installed
+// file fileName. It trusts the file while one stat sees it as info:
+// <fileName>.<fileStampName>.ok (installPrivateAsset).
+func installedFileMarker(fileName string, info os.FileInfo) string {
+	return fileName + "." + fileStampName(info) + ".ok"
+}
+
+// assetCacheNode is the folder dir of one installed asset. It holds the file,
+// its temporary files (the temp rule), and the marker of the file as it is now
+// (installedFileMarker). A marker of another stamp names a file that is gone.
+func assetCacheNode(dir, fileName string) *cacheNode {
+	names := map[string]*cacheNode{fileName: nil}
+	if info, ok := lstatRegular(filepath.Join(dir, fileName)); ok {
+		names[installedFileMarker(fileName, info)] = nil
+	}
+	return &cacheNode{names: names}
 }
 
 // sweepCacheDir calls remove for each name in dir that node does not hold, and
@@ -148,13 +190,16 @@ func sweepCacheDir(ctx context.Context, dir string, node *cacheNode, now time.Ti
 			}
 			continue
 		}
-		if node.keepUnknown || isLockFile(node.folder, name) || (node.allow != nil && node.allow(dir, name)) {
+		// The temp rule comes first: an aged temporary file of a held name
+		// goes also from a node that keeps unknown names (the cache root).
+		if base, ok := cacheTempBase(name); ok && node.holds(dir, base) {
+			if info, err := entry.Info(); err != nil || now.Sub(info.ModTime()) >= cacheTempMaxAge {
+				remove(path)
+			}
 			continue
 		}
-		if base, ok := cacheTempBase(name); ok && node.holds(dir, base) {
-			if info, err := entry.Info(); err == nil && now.Sub(info.ModTime()) < cacheTempMaxAge {
-				continue
-			}
+		if node.keepUnknown || isLockFile(node.folder, name) || (node.allow != nil && node.allow(dir, name)) {
+			continue
 		}
 		remove(path)
 	}
@@ -164,12 +209,14 @@ func sweepCacheDir(ctx context.Context, dir string, node *cacheNode, now time.Ti
 // binary writes there, with the keys of this binary. A key that cannot be
 // computed keeps its whole folder. The corpus folders are left to runGC, which
 // sweeps a corpus of this layout (sweepCorpus) and evicts one of another
-// layout (planOtherLayouts). It builds keys and paths only: it reads the
+// layout (evictForGC). It builds keys and paths only: it reads the
 // provider verdict and makes no folder, so a dry run can call it.
 func seekCacheTree(cacheRoot string) *cacheNode {
-	reranker := &cacheNode{names: map[string]*cacheNode{}}
+	reranker := &cacheNode{names: map[string]*cacheNode{
+		rerankerModelDir: cacheFolder(semanticModelCompatibilityDigest, assetCacheNode(lateOnModelDir(cacheRoot), lateOnModelFileName)),
+	}}
 	if bundle, err := lateOnRuntimeForPlatform(); err == nil {
-		reranker.names[bundle.Version] = cacheFolder(bundle.SHA256, assetCacheNode(bundle.FileName))
+		reranker.names[bundle.Version] = cacheFolder(bundle.SHA256, assetCacheNode(lateOnRuntimeDir(cacheRoot, bundle), bundle.FileName))
 	} else {
 		reranker.keepUnknown = true // no runtime folder of this binary can be named
 	}
@@ -191,8 +238,10 @@ func seekCacheTree(cacheRoot string) *cacheNode {
 		},
 		rerankerDir: reranker,
 		semanticRuntimesDir: {names: map[string]*cacheNode{
-			semanticUSearchDir: cacheFolder(semanticUSearchAssetKey(), assetCacheNode(semanticUSearchRuntimeFileName)),
-			semanticNumKongDir: cacheFolder(semanticNumKongAssetKey(), assetCacheNode(semanticNumKongRuntimeFileName)),
+			semanticUSearchDir: cacheFolder(semanticUSearchAssetKey(), assetCacheNode(
+				semanticRuntimeDir(cacheRoot, semanticUSearchDir, semanticUSearchAssetKey()), semanticUSearchRuntimeFileName)),
+			semanticNumKongDir: cacheFolder(semanticNumKongAssetKey(), assetCacheNode(
+				semanticRuntimeDir(cacheRoot, semanticNumKongDir, semanticNumKongAssetKey()), semanticNumKongRuntimeFileName)),
 		}},
 	}}
 }

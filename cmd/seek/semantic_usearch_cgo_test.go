@@ -22,7 +22,8 @@ import (
 // manifest stores. It names the version that the loaded runtime reports, the
 // asset key, and the storage layout. That version must be the one that
 // cicd/rerank-assets-upgrade.sh pins. The asset key, which also names the
-// directory of the extracted runtime, follows the runtime bytes.
+// directory of the extracted runtime, is a digest of the compressed library,
+// computed once per process.
 func TestSemanticUSearchCompatibilityUsesLoadedRuntime(t *testing.T) {
 	compatibility, err := semanticUSearchCompatibility()
 	if err != nil {
@@ -54,16 +55,6 @@ func TestSemanticUSearchCompatibilityUsesLoadedRuntime(t *testing.T) {
 	key := semanticUSearchAssetKey()
 	if len(key) != 32 || strings.Trim(key, "0123456789abcdef") != "" {
 		t.Fatalf("USearch asset key=%q, want 32 lowercase hex digits", key)
-	}
-	original := semanticUSearchCompressedRuntime
-	t.Cleanup(func() { semanticUSearchCompressedRuntime = original })
-	semanticUSearchCompressedRuntime = append([]byte(nil), original...)
-	if got := semanticUSearchAssetKey(); got != key {
-		t.Fatalf("the same runtime bytes gave asset key %q, then %q", key, got)
-	}
-	semanticUSearchCompressedRuntime[len(semanticUSearchCompressedRuntime)-1] ^= 0xff
-	if got := semanticUSearchAssetKey(); got == key {
-		t.Fatalf("other runtime bytes kept asset key %q", key)
 	}
 }
 

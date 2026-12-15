@@ -136,7 +136,7 @@ func resolveOperands(ctx context.Context, operands []string) (plannedExternalOpe
 			if abs != "" {
 				root = canonicalCorpusPath(abs)
 			}
-			warnSkippedNode(ctx, root, err)
+			warnSkippedNode(ctx, root, root, err)
 			continue
 		}
 		if err != nil {
@@ -157,7 +157,7 @@ func resolveOperands(ctx context.Context, operands []string) (plannedExternalOpe
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return result, ctxErr
 			}
-			warnSkippedNode(ctx, canonical, err)
+			warnSkippedNode(ctx, canonical, canonical, err)
 			continue
 		}
 		if ok {
@@ -185,7 +185,7 @@ func resolveOperands(ctx context.Context, operands []string) (plannedExternalOpe
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return result, ctxErr
 			}
-			warnSkippedNode(ctx, repoRoot, err)
+			warnSkippedNode(ctx, repoRoot, repoRoot, err)
 			failedRepos[repoRoot] = true
 			continue
 		}

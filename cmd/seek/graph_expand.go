@@ -101,12 +101,12 @@ func (x *graphExpansion) run(task func() error) {
 
 // nodeError skips a failed node, a seed node too, with one warning: the
 // search goes on without it. A cancellation and an environment
-// failure stop the expansion.
-func (x *graphExpansion) nodeError(root string, err error) error {
+// failure stop the expansion. node and root are as in warnSkippedNode.
+func (x *graphExpansion) nodeError(node, root string, err error) error {
 	if stop := commandStop(x.ctx, err); stop != nil {
 		return stop
 	}
-	warnSkippedNode(x.ctx, root, err)
+	warnSkippedNode(x.ctx, node, root, err)
 	return nil
 }
 
@@ -119,7 +119,7 @@ func (x *graphExpansion) addGitNode(paths gitPaths, operands []gitScopeOperand) 
 	key, err := filesystemIdentity(root)
 	if err != nil {
 		x.group.Go(func() error {
-			return x.nodeError(root, fmt.Errorf("stat Git root: %w", err))
+			return x.nodeError(root, root, fmt.Errorf("stat Git root: %w", err))
 		})
 		return
 	}
@@ -167,7 +167,7 @@ func (x *graphExpansion) expandGitNode(node *externalGitRoot) error {
 	inScope := node.childrenInScope()
 	x.mu.Unlock()
 	if err != nil {
-		return x.nodeError(node.paths.RepoDir, gitNodeError(node.paths, err))
+		return x.nodeError(node.paths.RepoDir, node.paths.RepoDir, gitNodeError(node.paths, err))
 	}
 	for _, child := range inScope {
 		x.addGitChild(canonicalCorpusPath(node.paths.RepoDir), child)
@@ -195,7 +195,7 @@ func (x *graphExpansion) addGitChild(parentRoot, dir string) {
 		}
 		paths, ok, err := classifyGitDir(x.ctx, dir)
 		if err != nil {
-			return x.nodeError(dir, err)
+			return x.nodeError(dir, dir, err)
 		}
 		childRoot := canonicalCorpusPath(paths.RepoDir)
 		if !ok || childRoot == parentRoot || !pathWithin(parentRoot, childRoot) {
@@ -211,7 +211,7 @@ func (x *graphExpansion) addGitChild(parentRoot, dir string) {
 func (x *graphExpansion) addFolderNode(root externalRoot) {
 	plan, err := planFolderCorpus(root.path, root.info)
 	if err != nil {
-		x.group.Go(func() error { return x.nodeError(root.path, err) })
+		x.group.Go(func() error { return x.nodeError(root.path, root.path, err) })
 		return
 	}
 	x.mu.Lock()
@@ -233,7 +233,7 @@ func (x *graphExpansion) addFolderNode(root externalRoot) {
 			x.mu.Lock()
 			delete(x.folders, plan.id)
 			x.mu.Unlock()
-			return x.nodeError(plan.displayRoot, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err))
+			return x.nodeError(plan.root, plan.displayRoot, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err))
 		}
 		x.mu.Lock()
 		x.folders[plan.id].folder = capture
@@ -256,7 +256,7 @@ func (x *graphExpansion) plans() ([]node, error) {
 		}
 		plan, err := planGitCorpus(root.paths, root.operands)
 		if err != nil {
-			if err := x.nodeError(root.paths.RepoDir, err); err != nil {
+			if err := x.nodeError(root.paths.RepoDir, root.paths.RepoDir, err); err != nil {
 				return nil, err
 			}
 			continue
@@ -584,7 +584,7 @@ func (b *folderBoundaries) claim(ctx context.Context, dir string, entries []os.D
 		var err error
 		paths, isNode, err = classifyGitDir(ctx, dir)
 		if err != nil {
-			warnSkippedNode(ctx, dir, err)
+			warnSkippedNode(ctx, dir, dir, err)
 		} else if !isNode {
 			return false
 		}

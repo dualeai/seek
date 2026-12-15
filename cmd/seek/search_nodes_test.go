@@ -936,12 +936,35 @@ func TestInterruptedChildIsACancellation(t *testing.T) {
 		t.Fatalf("a normal exit counts as an interrupt: %v", exitErr)
 	}
 	logs := captureTestLogs(t, slog.LevelWarn)
-	warnSkippedNode(t.Context(), "/n", fmt.Errorf("git status: %w", err))
+	warnSkippedNode(t.Context(), "/n", "/n", fmt.Errorf("git status: %w", err))
 	if records := logs.Records(); len(records) != 0 {
 		t.Fatalf("an interrupted child warned: %v", records)
 	}
 	if got := asNodeFailure(t.Context(), err); !errors.Is(got, context.Canceled) {
 		t.Fatalf("asNodeFailure=%v, want the cancellation", got)
+	}
+}
+
+// TestSkippedFileNodesOfOneFolderWarnEach skips two file nodes of one folder.
+// They share their display root, but each gets its one warning, because the
+// warning is per node. A second failure of one node writes no new warning.
+func TestSkippedFileNodesOfOneFolderWarnEach(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	writeFixtureFile(t, a, "a\n")
+	writeFixtureFile(t, b, "b\n")
+	ctx := withCommandWarnings(t.Context())
+	logs := captureTestLogs(t, slog.LevelWarn)
+	warnSkippedNode(ctx, a, dir, errors.New("read a.txt"))
+	warnSkippedNode(ctx, b, dir, errors.New("read b.txt"))
+	warnSkippedNode(ctx, a, dir, errors.New("read a.txt again"))
+	var causes []string
+	for _, record := range logs.Records() {
+		causes = append(causes, fmt.Sprint(testLogAttrs(record)["cause"]))
+	}
+	if len(causes) != 2 || !strings.Contains(causes[0], "a.txt") || !strings.Contains(causes[1], "b.txt") {
+		t.Fatalf("warnings = %q, want one for a.txt and one for b.txt", causes)
 	}
 }
 

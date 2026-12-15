@@ -46,8 +46,13 @@ func TestRerankAcceptanceCalibrationContract(t *testing.T) {
 	if rerankRRFConstant != 60 || rerankLexicalWeight != 2 {
 		t.Fatalf("rank fusion k=%g weight=%g, want 60 and 2", rerankRRFConstant, rerankLexicalWeight)
 	}
-	if got := semanticModelCompatibility(); got != wantCompatibility {
+	// The constant must name the embedded bytes. Each process trusts it with
+	// no hash, so a wrong value would serve vectors of another model.
+	if got := semanticModelCompatibilityFor(lateOnCompressedModel, lateOnCompressedTokenizer); got != wantCompatibility {
 		t.Fatalf("bundled compatibility=%q, want %q", got, wantCompatibility)
+	}
+	if semanticModelCompatibility != wantCompatibility {
+		t.Fatalf("semanticModelCompatibility=%q, want %q", semanticModelCompatibility, wantCompatibility)
 	}
 }
 

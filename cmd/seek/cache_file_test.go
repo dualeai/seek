@@ -13,10 +13,10 @@ import (
 	"time"
 )
 
-// TestWriteCacheFileAtomic checks each publish mode of the one cache writer:
-// replace puts the new bytes over a file; ifAbsent makes a missing name and
-// keeps a present one with fs.ErrExist; a failed write keeps the old bytes.
-// No case leaves a temporary file.
+// TestWriteCacheFileAtomic checks each publish mode of the one cache writer.
+// replace puts the new bytes over a file. ifAbsent makes a missing name, and
+// keeps a present one with fs.ErrExist. A failed write keeps the old bytes. No
+// case leaves a temporary file.
 func TestWriteCacheFileAtomic(t *testing.T) {
 	failed := errors.New("write failed")
 	for _, tc := range []struct {
@@ -143,9 +143,9 @@ func TestFileStampNameFollowsTheFile(t *testing.T) {
 }
 
 // TestBarrierOrFsyncFallsBackAndRetries gives barrierOrFsync a barrier that a
-// signal stops once and that the file system does not implement, and an
-// fsync that a signal stops once. The sync retries each EINTR and ends with
-// fsync. An other barrier error returns as is, with no fsync.
+// signal stops once and that the file system does not implement. Its fsync also
+// stops once for a signal. The sync retries each EINTR and ends with fsync. An
+// other barrier error returns as is, with no fsync.
 func TestBarrierOrFsyncFallsBackAndRetries(t *testing.T) {
 	for _, unsupported := range []error{syscall.ENOTSUP, syscall.ENOTTY, syscall.EINVAL} {
 		barriers, fsyncs := 0, 0

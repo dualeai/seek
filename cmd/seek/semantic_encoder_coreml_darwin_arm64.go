@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
@@ -29,18 +30,31 @@ const lateOnProviderHasAccelerator = true
 // meaning.
 const lateOnAcceleratedProviderName = "coreml-mlprogram-static"
 
-// configureLateOnProvider adds the Core ML provider to options, with its
-// model cache directory. The CPU part of the session keeps one thread, so it
-// ignores the CPU count of a call.
-func configureLateOnProvider(options *ort.SessionOptions, _ int, _ []byte) error {
+// lateOnCoreMLModelFolder is the external-data folder of the Core ML session
+// (session.model_external_initializers_file_folder_path). ONNX Runtime then
+// gives the graph the model path <folder>/virtual_model.onnx, for a path load
+// and a byte load alike (core/session/inference_session.cc in ONNX Runtime
+// 1.30.0). The Core ML provider names its folder in the model cache by a hash
+// of that path (core/framework/model_metadef_id_generator.cc). So the folder
+// name is the same for every spelling of the cache path. Else letter case, a
+// firmlink, or a symbolic link would give a second name. A cache-hit session
+// would then compile again in place inside the published compile. The
+// model has no external data. A model with external data needs its real folder
+// here, and its session then fails at once.
+const lateOnCoreMLModelFolder = "seek"
+
+// configureLateOnProvider adds the Core ML provider to options. It sets the
+// model cache folder that the compile turn gives (lateOnCompileTurn.directory)
+// and the fixed model folder name (lateOnCoreMLModelFolder). The CPU part of
+// the session keeps one thread, so it ignores the CPU count of a call.
+func configureLateOnProvider(options *ort.SessionOptions, _ int, cacheDirectory string) error {
 	if err := configureLateOnCPUProvider(options, 1); err != nil {
 		return err
 	}
-	providerOptions := lateOnCoreMLProviderOptions()
-	cacheDirectory, err := lateOnRunCoreMLCacheDirectory()
-	if err != nil {
-		return err
+	if err := options.AddSessionConfigEntry("session.model_external_initializers_file_folder_path", lateOnCoreMLModelFolder); err != nil {
+		return fmt.Errorf("set the Core ML model folder: %w", err)
 	}
+	providerOptions := lateOnCoreMLProviderOptions()
 	providerOptions["ModelCacheDirectory"] = cacheDirectory
 	if err := options.AppendExecutionProviderCoreMLV2(providerOptions); err != nil {
 		return fmt.Errorf("enable Core ML: %w", err)
@@ -66,12 +80,12 @@ func lateOnCoreMLProviderOptions() map[string]string {
 // reads no model and needs no loaded runtime, and the GC names the same folder
 // (coreMLCacheNode).
 var lateOnCoreMLKey = sync.OnceValue(func() string {
-	return lateOnCoreMLCacheKey(semanticModelCompatibility(), semanticInferenceRuntime(), lateOnCoreMLProviderOptions())
+	return lateOnCoreMLCacheKey(semanticModelCompatibility, semanticInferenceRuntime(), lateOnCoreMLProviderOptions())
 })
 
 // lateOnRunCoreMLCacheDirectory returns the key folder of this binary
-// (lateOnCoreMLKey). Three call sites need it on one cold start: the session
-// configuration, the cached-verdict read, and the provider check.
+// (lateOnCoreMLKey). Three call sites need it on one cold start: the compile
+// turn (beginLateOnCompile), the cached-verdict read, and the provider check.
 func lateOnRunCoreMLCacheDirectory() (string, error) {
 	return lateOnCoreMLCacheDirectoryForKey(lateOnCoreMLKey())
 }
@@ -89,20 +103,189 @@ func lateOnCoreMLKeyDir(cacheRoot, key string) string {
 }
 
 // coreMLCacheNode is the allow-list entry of the compiled Core ML model of this
-// binary on this host: coreml/mlprogram-static/<lateOnCoreMLKey>. ONNX Runtime
-// names the files of the compiled model, so the GC keeps every name of the key
-// folder. The exception is a provider that the provider check rejected on this
-// host. Then no search reads the model (newLateOnRowEncoder takes the CPU
-// provider). Only the verdict stays, so the host does not probe again. A run
-// that pins the provider (SEEK_PROVIDER) compiles it again.
+// binary on this host: coreml/mlprogram-static/<lateOnCoreMLKey>. The key
+// folder holds the verdict, compileLock (isLockFile), and the published compile
+// (lateOnCoreMLCompiledDir). ONNX Runtime names the files of the compile, so
+// the GC keeps it whole. A young compiled.tmp-* folder stays by the temp rule.
+// When the provider check rejected the provider on this host, no search reads
+// the compile (newLateOnRowEncoder takes the CPU provider). Then only the
+// verdict stays, and the host does not probe again. A run that pins the
+// provider (SEEK_PROVIDER) compiles again.
 func coreMLCacheNode(cacheRoot string) (string, *cacheNode) {
 	key := lateOnCoreMLKey()
-	verdict := readLateOnProviderRecord(filepath.Join(lateOnCoreMLKeyDir(cacheRoot, key), lateOnProviderVerdictFile)).verdict
-	return lateOnCoreMLDir, cacheFolder(lateOnCoreMLFormatDir, cacheFolder(key, &cacheNode{
-		folder:      inCoreMLKey,
-		names:       map[string]*cacheNode{lateOnProviderVerdictFile: nil},
-		keepUnknown: verdict != lateOnVerdictRejected,
-	}))
+	names := map[string]*cacheNode{lateOnProviderVerdictFile: nil}
+	if readLateOnProviderRecord(filepath.Join(lateOnCoreMLKeyDir(cacheRoot, key), lateOnProviderVerdictFile)).verdict != lateOnVerdictRejected {
+		names[lateOnCoreMLCompiledDir] = nil
+	}
+	return lateOnCoreMLDir, cacheFolder(lateOnCoreMLFormatDir, cacheFolder(key, &cacheNode{folder: inCoreMLKey, names: names}))
+}
+
+// lateOnCoreMLCompiledDir is the published Core ML compile in the key folder
+// (lateOnCoreMLKeyDir). A holder of compileLock compiles in a new folder
+// compiled.tmp-<random>, the temporary shape that cacheTempBase reads. It
+// publishes the folder with one rename (lateOnCompileTurn.end).
+//
+// ONNX Runtime treats a model as compiled when its output folder exists. It
+// writes that folder in place with no lock, in ONNX Runtime 1.30.0 and 1.32.0:
+//
+//	core/providers/coreml/builders/model_builder.cc
+//	core/providers/coreml/model/model.mm
+//
+// So a process that started during a peer's compile failed its Core ML
+// session and used the CPU for its life. A compile that a crash stopped made
+// every later process use the CPU until the key changed. ONNX Runtime now gets
+// the published folder, which one rename made whole, or a folder that only its
+// holder writes.
+//
+// TODO(https://github.com/microsoft/onnxruntime/issues/34565): when ONNX
+// Runtime publishes its cache folder whole, remove the private folder, the
+// sync, and the rename. Keep compileLock: it makes one process compile.
+const lateOnCoreMLCompiledDir = "compiled"
+
+// compileLock stops duplicate work: one process compiles the Core ML model of
+// a key and checks the provider (beginLateOnCompile), and the others wait.
+// After the wait, the holder looks for a published compile again: a peer that
+// published leaves no work. Each holder compiles in a folder of its own
+// (compiled.tmp-*) and publishes it with one rename. With two holders the
+// rename of the second fails because compiled is not empty, and end removes
+// its folder. Its holder takes no other lock. The lock is a regular file in the
+// key folder: the macOS NFS client accepts a lock on a folder and locks
+// nothing. Only this target compiles, so the row lives here.
+var compileLock = declareLock(&fileLock{
+	name: lockFile, folder: inCoreMLKey, rank: rankCompile,
+	waitEX: "Waiting for another process to compile the Core ML model", poll: buildLockPollMax,
+})
+
+// lateOnCompileTurn is the Core ML model cache of one accelerated session
+// (beginLateOnCompile).
+type lateOnCompileTurn struct {
+	key     string    // the key folder (lateOnRunCoreMLCacheDirectory)
+	private string    // the compile folder of this process, while it holds hold
+	hold    *lockHold // compileLock, while this process compiles
+}
+
+// beginLateOnCompile gives the Core ML model cache of the accelerated session.
+// When the key folder holds a published compile, it returns that with no lock.
+// Else it waits for compileLock, so one process on the host compiles and checks
+// the provider while the others wait. It looks again after the wait: a peer can
+// publish during it. The holder compiles in a new folder of its own, and end
+// publishes it. Before, each process that started on a new key compiled and
+// probed: tens of processes during one compile on a loaded host.
+//
+// The wait runs in the first-encoder build of the model, which builds with the
+// command's context (lazy). The first interrupt or the end of the command ends
+// the wait (beginWait), and the caller fails the encoder then. A lock error
+// that is not "held" (a cache on a file system with no flock) returns. The
+// caller then takes the CPU provider, as for any other cache error. A crash
+// leaves its compiled.tmp-* folder, and the GC removes it after
+// cacheTempMaxAge.
+func beginLateOnCompile(ctx context.Context) (*lateOnCompileTurn, error) {
+	key, err := lateOnRunCoreMLCacheDirectory()
+	if err != nil {
+		return nil, err
+	}
+	turn := &lateOnCompileTurn{key: key}
+	if turn.published() {
+		return turn, nil
+	}
+	hold, _, err := compileLock.wait(ctx, key, lockExclusive)
+	if err != nil {
+		return nil, err
+	}
+	defer hold.release()
+	if turn.published() {
+		return turn, nil
+	}
+	private, err := os.MkdirTemp(key, lateOnCoreMLCompiledDir+cacheTempInfix+"*")
+	if err != nil {
+		return nil, err
+	}
+	slog.Debug("Compiling the Core ML model", "path", private)
+	turn.private, turn.hold = private, hold.move()
+	return turn, nil
+}
+
+// published reports whether the key folder holds a published compile.
+func (turn *lateOnCompileTurn) published() bool {
+	info, err := os.Lstat(filepath.Join(turn.key, lateOnCoreMLCompiledDir))
+	return err == nil && info.IsDir()
+}
+
+// directory is the ModelCacheDirectory of the session: the compile folder of
+// this process while it holds compileLock, else the published compile.
+func (turn *lateOnCompileTurn) directory() string {
+	if turn.private != "" {
+		return turn.private
+	}
+	return filepath.Join(turn.key, lateOnCoreMLCompiledDir)
+}
+
+// end ends the turn of the lock holder. For a turn with no lock, and on a
+// second call, it does nothing. With publish, it syncs the compile folder and
+// renames it to compiled. The caller sets publish when the accelerated session
+// was built, also when the provider check then rejected it. The waiters then
+// read the verdict and do not compile again. Else it removes the folder. It
+// also removes the folder when a step fails: the rename of a second holder
+// fails because compiled is not empty. Then it releases compileLock.
+//
+// The caller calls end after the provider check, so the verdict is on disk
+// before the compile is published. A process that sees the published compile
+// runs no second provider check. The session of this process keeps working
+// after the rename or the removal. ONNX Runtime opens no cache path after the
+// session exists (model/model.mm in ONNX Runtime 1.30.0).
+// TestFirstCoreMLCompileWaitsAndPublishesWhole checks that Core ML does not
+// either.
+func (turn *lateOnCompileTurn) end(publish bool) {
+	if turn == nil || turn.hold == nil {
+		return
+	}
+	target := filepath.Join(turn.key, lateOnCoreMLCompiledDir)
+	var err error
+	if publish {
+		if err = syncLateOnCompile(turn.private); err == nil {
+			err = os.Rename(turn.private, target)
+		}
+	}
+	switch {
+	case publish && err == nil:
+		slog.Debug("Published the Core ML model", "path", target)
+	case err != nil:
+		_ = os.RemoveAll(turn.private)
+		slog.Debug("Removed the private Core ML compile", "path", turn.private, "error", err)
+	default:
+		_ = os.RemoveAll(turn.private)
+		slog.Debug("Removed the private Core ML compile", "path", turn.private)
+	}
+	turn.hold.release()
+	turn.hold = nil
+}
+
+// syncLateOnCompile orders the files of a finished compile on the disk before
+// the rename publishes them. It runs syncFileData on each file and folder.
+// Then one syncFileBarrier on the folder keeps the rename behind them. After a
+// power loss a published compile is whole, or there is none and the next
+// holder compiles again. A trusted verdict never uses a compile with lost data.
+func syncLateOnCompile(dir string) error {
+	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = file.Close() }()
+		return syncFileData(file)
+	})
+	if err != nil {
+		return err
+	}
+	root, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return syncFileBarrier(root)
 }
 
 // lateOnCoreMLCacheDirectoryForKey returns the folder of key. It makes the
@@ -137,17 +320,20 @@ func lateOnHostOSBuild() string {
 
 // lateOnCoreMLCacheKey names the compiled model. It hashes what decides the
 // compiled model. That is the model identity (semanticModelCompatibility names
-// the embedded model and tokenizer), the ONNX Runtime version, the operating
-// system build, and the provider options in key order. ONNX Runtime reuses a
+// the embedded model and tokenizer) and the ONNX Runtime version. It is also
+// the operating system build, and the provider options in key order. It also
+// hashes the model folder name (lateOnCoreMLModelFolder), which names the
+// folder of ONNX Runtime inside a published compile. ONNX Runtime reuses a
 // compiled model by folder and never compares its weights, so the identity must
 // be exact. The option count comes before the options, so the option list and
-// the model field cannot trade bytes.
+// the later fields cannot trade bytes. The tag names the layout of the key
+// folder (lateOnCoreMLCompiledDir): change it when the layout changes.
 func lateOnCoreMLCacheKey(modelIdentity, runtimeVersion string, providerOptions map[string]string) string {
-	k := newCacheKey("seek-coreml-cache-v3").add(runtimeVersion, lateOnHostOSBuild()).addUint(uint64(len(providerOptions)))
+	k := newCacheKey("seek-coreml-cache-v4").add(runtimeVersion, lateOnHostOSBuild()).addUint(uint64(len(providerOptions)))
 	for _, key := range slices.Sorted(maps.Keys(providerOptions)) {
 		k.add(key, providerOptions[key])
 	}
-	return k.add(modelIdentity).hex(16)
+	return k.add(lateOnCoreMLModelFolder, modelIdentity).hex(16)
 }
 
 // lateOnProbeSession runs the fixed probe batch through one session and hands
@@ -359,7 +545,7 @@ func readLateOnProviderRecord(path string) lateOnProviderRecord {
 // session and no loaded runtime. It runs before the accelerated session
 // exists, so a rejected host does not compile and destroy a Core ML model on
 // every run.
-func cachedLateOnProviderVerdict(_ []byte) string {
+func cachedLateOnProviderVerdict() string {
 	directory, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		return ""
@@ -390,7 +576,7 @@ func cachedLateOnProviderVerdict(_ []byte) string {
 func verifyLateOnAcceleratedProvider(
 	ctx context.Context,
 	pool *lateOnStaticRowEncoder,
-	model []byte,
+	modelPath string,
 	accelerated *ort.DynamicAdvancedSession,
 ) (bool, string, error) {
 	directory, err := lateOnRunCoreMLCacheDirectory()
@@ -413,7 +599,7 @@ func verifyLateOnAcceleratedProvider(
 	if err != nil {
 		return true, "", fmt.Errorf("probe the accelerated provider: %w", err)
 	}
-	reference, err := newLateOnStaticSession(model, func(options *ort.SessionOptions) error {
+	reference, err := newLateOnStaticSession(modelPath, func(options *ort.SessionOptions) error {
 		// The probe is one call while the user waits, so it uses the
 		// interactive thread count. On a single thread, the reference is
 		// slower than the provider it judges.

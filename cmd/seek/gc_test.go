@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1361,13 +1363,12 @@ func TestRace_TrashDrainConcurrent(t *testing.T) {
 // TestGCRemovesWhatTheAllowListDoesNotHold seeds the cache with the paths of
 // this binary and with paths that no process of this binary writes. A dry run
 // lists the unused paths outside the corpora and removes nothing. The GC then
-// removes every unused path, also in a corpus of this layout, and keeps every
-// path of this binary, a young temporary file of a held name, and every name
-// of the root that Seek does not own. It keeps the leftovers of a corpus that
-// a build holds, and evicts the corpus of another layout. A second GC over
-// the budget evicts a corpus of another layout first, so an older corpus of
-// this layout stays: the budget evicts the unit-store segments before any
-// corpus, so that check runs after the unit row is proven.
+// removes every unused path, also in a corpus of this layout. It keeps every
+// path of this binary and a young temporary file of a held name. It keeps every
+// name of the root that Seek does not own. It keeps the leftovers of a corpus
+// that a build holds, and evicts the corpus of another layout. A second GC over
+// the budget evicts a corpus of another layout first, before any unit-store
+// segment, so an older corpus of this layout stays.
 func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	root := cacheRootForTest(t)
 	now := time.Now()
@@ -1417,6 +1418,7 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		write(now, runtimeDir, bundle.FileName),
 		write(now, runtimeDir, bundle.FileName+cacheTempInfix+"1"),
 		write(now, numkongDir, semanticNumKongRuntimeFileName),
+		write(now, rel(lateOnModelDir(root)), lateOnModelFileName),
 	}
 	// rootGone are the paths that the dry run lists: the top of each unused
 	// subtree outside the corpora. The Core ML row is apart: its top path
@@ -1427,6 +1429,9 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		filepath.Dir(write(now, corporaDir, semanticUnitsDir, "00ff", "1-1.seg")),
 		write(aged, runtimeDir, bundle.FileName+cacheTempInfix+"2"),
 		write(now, runtimeDir, "junk"),
+		// A marker of another stamp names a file that is gone.
+		write(now, runtimeDir, bundle.FileName+"."+strings.Repeat("0", 32)+".ok"),
+		filepath.Dir(write(now, rerankerDir, rerankerModelDir, strings.Repeat("0", 32), lateOnModelFileName)),
 		filepath.Dir(write(now, rerankerDir, "0.0.1", "x")),
 		filepath.Dir(write(now, rerankerDir, bundle.Version, "other-sha", "x")),
 		filepath.Dir(write(now, rerankerDir, bundle.Version, ".discarding-x", "x")),
@@ -1444,8 +1449,8 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 		kept = append(kept, write(now, corporaDir, corpus1, name))
 	}
 	// The temporary file of each record writer (writeCacheFileAtomic): a young
-	// one can be a write in flight and stays, an aged one is the leftover of
-	// a killed writer and goes.
+	// one can be a write in flight and stays. An aged one is the leftover of a
+	// killed writer and goes.
 	for _, name := range []string{
 		stateFile, headFile, emptyFile, committedGitStateFile, lexicalMissingBlobsFile,
 		semanticLineageFile, joinedGenerationFile, swappingMarkerFile,
@@ -1476,20 +1481,7 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	holdLock(t, buildLock, seedCorpus(t, root, corpus2, now), lockExclusive)
 	kept = append(kept, write(now, corporaDir, corpus2, "junk"))
 
-	// otherLayout names a corpus whose layout key is not one of this binary.
-	current := corpusLayouts()
-	otherLayout := func(id int) string {
-		t.Helper()
-		for _, prefix := range []string{"00000000", "11111111"} {
-			name := prefix + fmt.Sprintf("%0*x", corpusHashHexLen-corpusLayoutKeyHexLen, id)
-			if !current(corpusID(name)) {
-				return name
-			}
-		}
-		t.Fatal("no prefix outside the layout keys of this binary")
-		return ""
-	}
-	corpus3 := otherLayout(3)
+	corpus3 := otherLayoutCorpusHash(t, 3)
 	gone = append(gone, seedCorpus(t, root, corpus3, now.Add(-24*time.Hour)))
 	corpus4 := fakeCorpusHash(4)
 	kept = append(kept, seedCorpus(t, root, corpus4, now.Add(-48*time.Hour)))
@@ -1533,7 +1525,7 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	// of corpus 5 makes the cache fit, so corpus 4, older, stays. Corpora 1
 	// and 2 are used by this process, so the budget skips them.
 	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes*5/2))
-	corpus5 := otherLayout(5)
+	corpus5 := otherLayoutCorpusHash(t, 5)
 	seedCorpus(t, root, corpus5, now.Add(-24*time.Hour))
 	out.Reset()
 	runGC(t.Context(), gcOptions{skipThrottle: true, writer: &out})
@@ -1541,12 +1533,41 @@ func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
 	requireRow(t, out.String(), corpus4, "kept")
 }
 
-// TestGCKeepsEveryFileOfThisVersion runs the writers of this binary: the
-// runtime installs, and a folder search that builds text and vectors and then
-// a text-only search after a change. The text-only build removes the
-// descriptor and keeps the generation, which a later vector build can bind.
-// The GC must keep every file that the writers made: it uses the keys of the
-// writers.
+// TestGCRemovesAnAgedTempOfAHeldRootName writes temporary files at the cache
+// root, which keeps every name that Seek does not own. An aged temporary file
+// of a held name goes, a young one stays, and one of an unknown name stays.
+func TestGCRemovesAnAgedTempOfAHeldRootName(t *testing.T) {
+	root := cacheRootForTest(t)
+	aged := filepath.Join(root, gcStampFile+cacheTempInfix+"aged")
+	young := filepath.Join(root, gcStampFile+cacheTempInfix+"young")
+	foreign := filepath.Join(root, "foreign"+cacheTempInfix+"aged")
+	for _, path := range []string{aged, young, foreign} {
+		writeFixtureFile(t, path, "x")
+	}
+	old := time.Now().Add(-2 * cacheTempMaxAge)
+	for _, path := range []string{aged, foreign} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGC(t.Context(), gcOptions{skipThrottle: true})
+	if _, err := os.Stat(aged); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("aged temporary file of .last-gc: %v, want it removed", err)
+	}
+	for _, path := range []string{young, foreign} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s: %v, want it kept", filepath.Base(path), err)
+		}
+	}
+}
+
+// TestGCKeepsEveryFileOfThisVersion runs the writers of this binary. These are
+// the runtime and model installs with their markers. A folder search builds
+// text and vectors, then a text-only search runs after a change. The text-only
+// build removes the descriptor and keeps the generation, which a later vector
+// build can bind. A Git node adds an uncommitted family, an overlay generation,
+// and a unit-store segment. The GC must keep every file that the writers made:
+// it uses the keys of the writers.
 func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 	requireTools(t)
 	resetNFSCheck(t)
@@ -1556,6 +1577,9 @@ func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := ensureLateOnRuntime(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureLateOnModel(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := extractSemanticUSearchRuntime(); err != nil {
@@ -1583,6 +1607,29 @@ func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 	}
 	if generations := semanticGenerationDirsIn(plans[0].indexDir); len(generations) == 0 {
 		t.Fatal("the text-only build removed the generation")
+	}
+
+	// A Git node: a committed vector build, then one changed and one new
+	// file (an uncommitted family and an overlay generation), then a second
+	// change. Its bind writes the replaced windows to the unit store.
+	repo := t.TempDir()
+	writeFileAt(t, repo, "c.go", "package c\n// zqallowlist git one\n")
+	gitInitCommitAll(t, repo)
+	for _, change := range []func(){
+		func() {},
+		func() {
+			writeFileAt(t, repo, "c.go", "package c\n// zqallowlist git two\n")
+			writeFileAt(t, repo, "d.go", "package c\n// zqallowlist git new\n")
+		},
+		func() { writeFileAt(t, repo, "c.go", "package c\n// zqallowlist git three\n") },
+	} {
+		change()
+		if out, _, err := stubSearch(t, payloadFar, "zqallowlist", repo); err != nil || !strings.Contains(out, "c.go") {
+			t.Fatalf("Git vector search: err=%v output:\n%s", err, out)
+		}
+	}
+	if len(semanticUnitsSegments(root)) == 0 {
+		t.Fatal("no bind wrote a unit-store segment, so the test proves nothing for the store")
 	}
 
 	list := func() []string {

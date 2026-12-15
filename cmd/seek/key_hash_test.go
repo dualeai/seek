@@ -33,7 +33,7 @@ func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 		want := sha256.New()
 		for _, field := range []string{
 			"seek-semantic-row-key-v1",
-			semanticModelCompatibility(),
+			semanticModelCompatibility,
 			semanticRepresentationCompatibility(),
 			semanticVectorCodec,
 			semanticInferenceRuntime(),

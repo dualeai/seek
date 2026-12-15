@@ -3,18 +3,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
-	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -67,6 +62,10 @@ type lateOnRuntimeBundle struct {
 // closes the model only after all borrowers have finished.
 type lateOnModel struct {
 	punctuation map[int]struct{}
+	// modelPath is the unpacked model in the cache (ensureLateOnModel). Each
+	// session of this model reads it. It is per model, not per process: tests
+	// change the cache root.
+	modelPath string
 	// first is the encoder of the first call. build is a second CPU session
 	// for the index build, made only when the first one is sized for one
 	// call (semanticRowEncoder). After Close, each returns
@@ -201,12 +200,12 @@ func lateOnRuntimeBundleFromManifest(
 	return bundle, nil
 }
 
-// newLateOnSemanticModel makes the model. Three steps before its first query do
-// not depend on each other, so they overlap. The runtime check reads and
-// hashes the installed library. The tokenizer build parses its asset, and the
-// model asset decodes for the first encoder. On warm searches of the Seek
-// repository, the overlap took 40 to 55 ms off searches of 500 to 590 ms. A
-// runtime error still comes before a tokenizer error.
+// newLateOnSemanticModel makes the model. Three steps before its first query
+// do not depend on each other, so they overlap: the runtime install, the model
+// install, and the tokenizer build. On a warm start each install is two lstat
+// calls, and the tokenizer build is the long step. On a new cache the two
+// installs decode and write 78 MB at the same time. A runtime error still comes
+// before a model error and a tokenizer error.
 func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -215,15 +214,18 @@ func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	go func() { _, _ = lateOnModelBytes() }()
-	var runtimePath string
-	var runtimeErr error
+	var runtimePath, modelPath string
+	var runtimeErr, modelErr error
 	var installs sync.WaitGroup
 	installs.Go(func() { runtimePath, runtimeErr = ensureLateOnRuntime(bundle) })
+	installs.Go(func() { modelPath, modelErr = ensureLateOnModel() })
 	punctuation, punctuationErr := lateOnTokenizers.punctuationIDs(ctx)
 	installs.Wait()
 	if runtimeErr != nil {
 		return nil, fmt.Errorf("prepare ONNX Runtime: %w", runtimeErr)
+	}
+	if modelErr != nil {
+		return nil, fmt.Errorf("prepare LateOn model: %w", modelErr)
 	}
 	if punctuationErr != nil {
 		return nil, punctuationErr
@@ -233,6 +235,7 @@ func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	}
 	return &lateOnModel{
 		punctuation: punctuation,
+		modelPath:   modelPath,
 		first:       newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
 		build:       newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
 	}, nil
@@ -541,12 +544,14 @@ func (s *lateOnModel) scoreDocumentBatch(
 // cannot become the encoder error of the command.
 func (s *lateOnModel) semanticRowEncoder(ctx context.Context, interactive bool) (*lateOnStaticRowEncoder, error) {
 	first, err := s.first.get(ctx, func(owner context.Context) (*lateOnStaticRowEncoder, error) {
-		return newLateOnRowEncoder(owner, interactive)
+		return newLateOnRowEncoder(owner, s.modelPath, interactive)
 	})
 	if interactive || err != nil || !first.interactive {
 		return first, err
 	}
-	build, err := s.build.get(ctx, newLateOnCPUBuildEncoder)
+	build, err := s.build.get(ctx, func(owner context.Context) (*lateOnStaticRowEncoder, error) {
+		return newLateOnCPUBuildEncoder(owner, s.modelPath)
+	})
 	if errors.Is(err, errLateOnModelClosed) || ctx.Err() != nil {
 		return nil, err
 	}
@@ -1072,57 +1077,25 @@ func decodeLateOnAsset(compressed []byte) ([]byte, error) {
 }
 
 // ensureLateOnRuntime installs the ONNX Runtime library of bundle in its cache
-// folder (lateOnRuntimeDir), unless a file with its digest is there. It
-// returns the path.
+// folder (lateOnRuntimeDir, installPrivateAsset) and returns its path.
 func ensureLateOnRuntime(bundle lateOnRuntimeBundle) (string, error) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
 		return "", err
 	}
-	directory := lateOnRuntimeDir(cacheRoot, bundle)
-	return installPrivateAsset(
-		directory,
-		bundle.FileName,
-		bundle.Bytes,
-		bundle.SHA256,
-		func(writer io.Writer) error {
-			decoder, err := zstd.NewReader(
-				bytes.NewReader(bundle.compressed),
-				zstd.WithDecoderConcurrency(1),
-			)
-			if err != nil {
-				return err
-			}
-			defer decoder.Close()
-			hash := sha256.New()
-			written, err := io.Copy(
-				io.MultiWriter(writer, hash),
-				io.LimitReader(decoder, bundle.Bytes+1),
-			)
-			if err != nil {
-				return err
-			}
-			if written != bundle.Bytes || hex.EncodeToString(hash.Sum(nil)) != bundle.SHA256 {
-				return fmt.Errorf("extracted runtime digest mismatch")
-			}
-			return nil
-		},
-	)
+	return installPrivateAsset(lateOnRuntimeDir(cacheRoot, bundle), bundle.FileName, bundle.compressed)
 }
 
-func validFileDigest(path string, wantBytes int64, wantSHA256 string) bool {
-	file, err := os.Open(path)
+// ensureLateOnModel unpacks the embedded model into its cache folder once
+// (lateOnModelDir, installPrivateAsset). It returns the path that each ONNX
+// Runtime session reads. Before, each process decoded the 29.8 MiB embedded
+// model into 32.6 MiB of Go heap and kept it for its life. The decode took
+// about 20 ms of CPU. ONNX Runtime still reads the file into its own memory for
+// each session.
+func ensureLateOnModel() (string, error) {
+	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
-		return false
+		return "", err
 	}
-	defer func() { _ = file.Close() }()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != wantBytes {
-		return false
-	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return false
-	}
-	return hex.EncodeToString(hash.Sum(nil)) == wantSHA256
+	return installPrivateAsset(lateOnModelDir(cacheRoot), lateOnModelFileName, lateOnCompressedModel)
 }

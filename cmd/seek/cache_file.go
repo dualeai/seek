@@ -103,7 +103,8 @@ func readCacheFile(dir, name string) string {
 }
 
 // removeCacheFile removes dir/name (best effort). The collector removes a
-// temporary file that a killed writer left (cacheTempBase).
+// temporary file that a killed writer left (cacheTempBase), outside a folder
+// that the GC keeps whole.
 func removeCacheFile(dir, name string) { _ = os.Remove(filepath.Join(dir, name)) }
 
 // cacheTempBase gives the name of the file whose temporary file is name.

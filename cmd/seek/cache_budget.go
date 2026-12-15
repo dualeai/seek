@@ -70,9 +70,13 @@ func budgetSuggestion(planned int64) string {
 }
 
 // cacheVolume returns the capacity and the free bytes of the file system that
-// holds dir. Before the first search the cache root does not exist yet, so the
-// nearest existing ancestor names the volume.
-func cacheVolume(dir string) (capacity, free int64, err error) {
+// holds dir (statCacheVolume). It is a variable so that a test can give a
+// volume where the free-space floor sets the budget.
+var cacheVolume = statCacheVolume
+
+// statCacheVolume is cacheVolume. Before the first search the cache root does
+// not exist yet, so the nearest existing ancestor names the volume.
+func statCacheVolume(dir string) (capacity, free int64, err error) {
 	var st unix.Statfs_t
 	for {
 		err = unix.Statfs(dir, &st)
@@ -721,7 +725,7 @@ func enforceCacheBudget(plans []node) {
 	if err != nil {
 		return
 	}
-	evict, units, err := planCorpusEviction(cacheRoot, entries, false, used, true)
+	evict, units, err := planCorpusEviction(cacheRoot, entries, evictionPlan{mode: evictForBudget, keep: used, record: true})
 	if err != nil || len(evict) == 0 {
 		return
 	}
@@ -782,23 +786,50 @@ func usedByARunningCommand(usedAt time.Time) bool {
 	return !usedAt.Before(processStarted) && !usedAt.After(time.Now().Add(2*time.Second))
 }
 
-// planCorpusEviction returns the corpora and the unit-store segments to
-// evict, and the unit-store segments that it listed (evictPlannedUnits). With
-// all, it returns all of them. Else it takes the oldest unit-store segments
-// first, then the least recently used corpora, until the total size fits the
-// budget (cacheUsage). In that mode, it skips a corpus that keep holds or that
-// a command used since this one started. A corpus of another layout reaches
-// the LRU end first; the GC evicts the rest of them (planOtherLayouts).
-// record writes measured sizes into the ledger; a dry run passes false.
-func planCorpusEviction(
-	cacheRoot string,
-	entries []corpusDirEntry,
-	all bool,
-	keep map[corpusID]bool,
-	record bool,
-) (map[corpusID]bool, []corpusDirEntry, error) {
+// evictionMode is what planCorpusEviction plans for.
+type evictionMode int
+
+const (
+	// evictForBudget plans only the budget: the search command
+	// (enforceCacheBudget). The removal of every old corpus would cost time in
+	// a search. So a corpus of another layout goes only while the cache is over
+	// its budget.
+	evictForBudget evictionMode = iota
+	// evictForGC plans the budget, and every corpus of another layout: this
+	// binary never opens one. evictCorpus takes both locks, so a live build
+	// of another version keeps its corpus until it ends.
+	evictForGC
+	// evictAll plans every corpus and every unit-store segment (seek gc
+	// --all).
+	evictAll
+)
+
+// evictionPlan holds the inputs of planCorpusEviction other than the cache and
+// its corpora. keep holds the corpora of the command, which the budget keeps.
+// With record, the plan writes measured sizes into the ledger; a dry run passes
+// false. unused and unusedBytes are the paths that the allow-list does not hold
+// (sweepCacheDir), and their size. The live GC removes them before it plans, so
+// a dry run passes them. The plan then counts their bytes as free space and
+// none of their unit-store segments.
+type evictionPlan struct {
+	mode        evictionMode
+	keep        map[corpusID]bool
+	record      bool
+	unused      []string
+	unusedBytes int64
+}
+
+// planCorpusEviction returns the corpora and the unit-store segments to evict,
+// and the unit-store segments that it listed (evictPlannedUnits). Dead data
+// goes first. A corpus of another layout goes before any segment. The GC takes
+// all of them; the search takes the least recently used while the cache is over
+// its budget (cacheUsage). Then the oldest segments go, and then the least
+// recently used corpora of this layout, while the cache is over its budget. The
+// budget skips a corpus that keep holds or that a command used since this one
+// started.
+func planCorpusEviction(cacheRoot string, entries []corpusDirEntry, plan evictionPlan) (map[corpusID]bool, []corpusDirEntry, error) {
 	evict := make(map[corpusID]bool)
-	if all {
+	if plan.mode == evictAll {
 		units := semanticUnitsSegments(cacheRoot)
 		for _, entry := range entries {
 			evict[entry.name] = true
@@ -808,18 +839,50 @@ func planCorpusEviction(
 		}
 		return evict, units, nil
 	}
-	usage := cacheUsage(cacheRoot, entries, record)
-	if len(entries) == 0 && len(usage.units) == 0 {
+	usage := cacheUsage(cacheRoot, entries, plan.record)
+	units := slices.DeleteFunc(usage.units, func(unit corpusDirEntry) bool {
+		for _, path := range plan.unused {
+			if pathWithin(path, unit.path) {
+				usage.total -= usage.unitSizes[unit.name]
+				return true
+			}
+		}
+		return false
+	})
+	if len(entries) == 0 && len(units) == 0 {
 		return evict, nil, nil
 	}
 	total := usage.total
-	budget, _, err := cacheBudget(cacheRoot, func() int64 { return total })
+	// The bytes that the removal of the unused paths frees count as free
+	// space: budgetFromVolume adds the corpora total and the free bytes.
+	budget, _, err := cacheBudget(cacheRoot, func() int64 { return total + plan.unusedBytes })
 	if err != nil {
 		return nil, nil, err
 	}
-	// Reachability first: no live generation references a unit-store segment,
-	// so the segments go before any corpus, oldest first.
-	units := usage.units
+	lru := slices.Clone(entries)
+	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
+	current := corpusLayouts()
+	take := func(entry corpusDirEntry) bool {
+		if total <= budget || plan.keep[entry.name] || usedByARunningCommand(entry.usedAt) {
+			return false
+		}
+		evict[entry.name] = true
+		total -= usage.sizes[entry.name]
+		return true
+	}
+	for _, entry := range lru {
+		if current(entry.name) {
+			continue
+		}
+		if plan.mode == evictForGC {
+			evict[entry.name] = true
+			total -= usage.sizes[entry.name]
+			continue
+		}
+		take(entry)
+	}
+	// No live generation references a unit-store segment, so the segments
+	// go before any corpus of this layout, oldest first.
 	slices.SortStableFunc(units, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
 	for _, unit := range units {
 		if total <= budget {
@@ -828,30 +891,10 @@ func planCorpusEviction(
 		evict[unit.name] = true
 		total -= usage.unitSizes[unit.name]
 	}
-	current := corpusLayouts()
-	lru := slices.Clone(entries)
-	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int {
-		// A corpus of another layout goes first: this binary never opens it,
-		// and the GC evicts it anyway (planOtherLayouts). Else a corpus of
-		// another layout with a newer use would let the loop take a current
-		// corpus, and the GC would then evict both.
-		if ca, cb := current(a.name), current(b.name); ca != cb {
-			if cb {
-				return -1
-			}
-			return 1
-		}
-		return a.usedAt.Compare(b.usedAt)
-	})
 	for _, entry := range lru {
-		if total <= budget {
-			break
+		if current(entry.name) {
+			take(entry)
 		}
-		if keep[entry.name] || usedByARunningCommand(entry.usedAt) {
-			continue
-		}
-		evict[entry.name] = true
-		total -= usage.sizes[entry.name]
 	}
 	return evict, units, nil
 }

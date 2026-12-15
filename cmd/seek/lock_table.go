@@ -54,10 +54,11 @@ const (
 	// other seek lock. Only a lease wait (rankLease) can come under it: the
 	// uncommitted delta reads work-tree files under the publish lock.
 	rankCorpus
-	// rankCompile: the Core ML compile lock. Its holder takes no other lock.
-	// The first-encoder build of a model (a lazy value) counts as this rank. It
-	// runs with the model's context and waits only for this lock. So a caller
-	// that waits for that build waits as for this rank.
+	// rankCompile: the Core ML compile lock (compileLock). Its holder takes no
+	// other lock. The first-encoder build of a model (lateOnModel.first, a lazy
+	// value) counts as this rank. It runs with the model's context and waits
+	// only for this lock. So a caller that waits for that build waits as for
+	// this rank.
 	rankCompile
 	// rankLease: the Linux file lease of another program on a work-tree file.
 	// Seek holds nothing while it waits, and that program never waits for a

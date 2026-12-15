@@ -253,7 +253,7 @@ func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...st
 		root:        root,
 		displayRoot: root,
 		cacheDir:    cacheDir,
-		indexDir:    filepath.Join(cacheDir, corpusIndexDir),
+		indexDir:    corpusIndexDirOf(cacheDir),
 	}, nil
 }
 

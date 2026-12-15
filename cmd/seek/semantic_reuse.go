@@ -31,7 +31,7 @@ type semanticRowKey [sha256.Size]byte
 // the inference runtime.
 var semanticRowKeyPrefix = sync.OnceValue(func() []byte {
 	return newCacheKey("seek-semantic-row-key-v1").add(
-		semanticModelCompatibility(),
+		semanticModelCompatibility,
 		semanticRepresentationCompatibility(),
 		semanticVectorCodec,
 		semanticInferenceRuntime(),
@@ -234,7 +234,7 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 	// holder marks the generations of a corpus whose root holds the node's.
 	holder := make([]bool, len(dirs))
 	if len(dirs) == 0 && lineage != "" && rootErr == nil {
-		corpora, _ := filepath.Glob(filepath.Join(cacheCorporaDir(cacheRoot), "*", corpusIndexDir))
+		corpora, _ := filepath.Glob(corpusIndexGlob(cacheRoot))
 		for _, other := range corpora {
 			otherLineage := readCacheFile(filepath.Dir(other), semanticLineageFile)
 			if other == indexDir || !sharedLineage(lineage, otherLineage) {

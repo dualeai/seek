@@ -54,10 +54,10 @@ var processProviderPin = os.Getenv(envProvider)
 // example in a test whose cache root is not usable. The next call starts
 // again, so one bad start does not fail every later test.
 //
-// The runtime and the compiled model files go to the cache root of the test
-// that starts the model. The model reads them only while it starts. A test
-// that lists or counts the files of its cache root uses its own model or no
-// model.
+// The runtime, the unpacked model, and the compiled model files go to the cache
+// root of the test that starts the model. The model reads them only while it
+// starts. A test that lists or counts the files of its cache root uses its own
+// model or no model.
 func sharedLateOnModel() (*lateOnModel, error) {
 	if pin := os.Getenv(envProvider); pin != processProviderPin {
 		return nil, fmt.Errorf("%s is %q in this test and %q in the process: a test that pins a provider uses its own model",

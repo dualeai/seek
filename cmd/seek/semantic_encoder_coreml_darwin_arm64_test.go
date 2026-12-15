@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -76,7 +78,7 @@ func TestLateOnCoreMLCacheKeyTracksRuntimeAndProvider(t *testing.T) {
 }
 
 func TestLateOnRejectedVerdictSelectsCPUProvider(t *testing.T) {
-	rawModel, _, verdict := newModelWithVerdictPath(t)
+	rawModel, verdict := newModelWithVerdictPath(t)
 	lateOn, ok := rawModel.(*lateOnModel)
 	if !ok {
 		t.Fatalf("model type is %T, want *lateOnModel", rawModel)
@@ -172,20 +174,28 @@ func TestRunCoreMLCacheDirectoryIsStableAcrossCacheRoots(t *testing.T) {
 }
 
 // TestGCCoreMLKeyFolderRules checks the allow-list entry of the compiled Core
-// ML model. The GC keeps the compiled files of the key of this binary, also
-// with --all, and removes the folder of another key and of another format.
-// After the provider check rejected the provider, the GC removes the compiled
-// files and keeps the verdict, so the host does not probe again.
+// ML model. The GC keeps the published compile of the key of this binary, its
+// lock file, and a young compile folder, also with --all. It removes an aged
+// compile folder, an unknown name, and the folder of another key and of
+// another format. After the provider check rejected the provider, the GC
+// removes the compile. It keeps the verdict and the lock file, so the host
+// does not probe again.
 func TestGCCoreMLKeyFolderRules(t *testing.T) {
 	root := cacheRootForTest(t)
 	key, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiled := filepath.Join(key, "7394518459467768547", "model.txt")
+	if err := compileLock.makeFile(key); err != nil {
+		t.Fatal(err)
+	}
+	compiled := filepath.Join(key, lateOnCoreMLCompiledDir, "7394518459467768547", "model.txt")
+	junk := filepath.Join(key, "junk")
+	young := filepath.Join(key, lateOnCoreMLCompiledDir+cacheTempInfix+"1", "x")
+	aged := filepath.Join(key, lateOnCoreMLCompiledDir+cacheTempInfix+"2", "x")
 	otherKey := filepath.Join(filepath.Dir(key), strings.Repeat("0", 32), "model.txt")
 	otherFormat := filepath.Join(root, rerankerDir, lateOnCoreMLDir, "neuralnetwork", "x")
-	for _, path := range []string{compiled, otherKey, otherFormat} {
+	for _, path := range []string{compiled, junk, young, aged, otherKey, otherFormat} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +203,13 @@ func TestGCCoreMLKeyFolderRules(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The temp rule reads the time of the compile folder.
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(filepath.Dir(aged), old, old); err != nil {
+		t.Fatal(err)
+	}
 	verdict := filepath.Join(key, lateOnProviderVerdictFile)
+	lock := compileLock.path(key)
 	exists := func(path string) bool {
 		_, err := os.Lstat(path)
 		return err == nil
@@ -203,24 +219,167 @@ func TestGCCoreMLKeyFolderRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	runGC(t.Context(), gcOptions{skipThrottle: true, evictAll: true})
-	if !exists(compiled) {
-		t.Fatal("the GC with --all removed the compiled model of this binary")
+	for _, path := range []string{compiled, lock, verdict, young} {
+		if !exists(path) {
+			t.Fatalf("the GC with --all removed %s", path)
+		}
 	}
-	if exists(otherKey) || exists(otherFormat) {
-		t.Fatalf("the GC kept a compiled model that this binary does not read: other key=%t, other format=%t",
-			exists(otherKey), exists(otherFormat))
+	for _, path := range []string{junk, aged, otherKey, otherFormat} {
+		if exists(path) {
+			t.Fatalf("the GC kept %s, which this binary does not read", path)
+		}
 	}
 
 	if err := os.WriteFile(verdict, []byte("rejected\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGC(t.Context(), gcOptions{skipThrottle: true})
-	if exists(compiled) {
+	if exists(filepath.Dir(filepath.Dir(compiled))) {
 		t.Fatal("the GC kept the compiled model after a rejected verdict")
 	}
-	if !exists(verdict) {
-		t.Fatal("the GC removed the rejected verdict")
+	for _, path := range []string{verdict, lock, key} {
+		if !exists(path) {
+			t.Fatalf("the GC removed %s after a rejected verdict", path)
+		}
 	}
+}
+
+// TestFirstCoreMLCompileWaitsAndPublishesWhole pins Core ML, so no provider
+// check runs and the publish comes before any prediction. A first model
+// compiles in a folder of its own and publishes it. The test then moves the
+// published compile away and holds compileLock, as a peer that compiles does.
+// A second model loads the model by another spelling of its path, and waits
+// for the lock. During the wait the peer publishes, so the second model uses
+// that compile and compiles nothing. The key folder then holds the lock file
+// and one published compile with one ONNX Runtime folder. The fixed model
+// folder name gives one name for both spellings. On macOS 26 and later both
+// sessions agree with the CPU provider. The first one does too, although its
+// compile folder moved after the session build.
+func TestFirstCoreMLCompileWaitsAndPublishesWhole(t *testing.T) {
+	t.Setenv(envProvider, lateOnAcceleratedProviderName)
+	t.Setenv(envCacheDir, t.TempDir())
+	key, err := lateOnRunCoreMLCacheDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, waiting := signalLockWait(t, slog.LevelDebug, compileLock, key, lockExclusive)
+
+	first := newTestLateOnModel(t)
+	t.Cleanup(func() { _ = first.Close() })
+	firstEncoder, err := first.semanticRowEncoder(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compiled := filepath.Join(key, lateOnCoreMLCompiledDir)
+	saved := filepath.Join(key, "saved")
+	if err := os.Rename(compiled, saved); err != nil {
+		t.Fatal(err)
+	}
+	release := holdLock(t, compileLock, key, lockExclusive)
+	acted := onLockWait(t, waiting, func() error { return os.Rename(saved, compiled) }, release)
+
+	second := newTestLateOnModel(t)
+	t.Cleanup(func() { _ = second.Close() })
+	// A link to the model folder is a second spelling of the model path on
+	// every host. Without the fixed model folder name, ONNX Runtime would name
+	// a second folder in the compile for it.
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Dir(second.modelPath), alias); err != nil {
+		t.Fatal(err)
+	}
+	second.modelPath = filepath.Join(alias, filepath.Base(second.modelPath))
+	secondEncoder, err := second.semanticRowEncoder(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockWaitActed(t, acted)
+
+	counts := map[string]int{}
+	for _, record := range records.Records() {
+		counts[record.Message]++
+	}
+	for _, message := range []string{"Compiling the Core ML model", "Published the Core ML model", compileLock.waitEX} {
+		if counts[message] != 1 {
+			t.Errorf("%q was logged %d times, want once", message, counts[message])
+		}
+	}
+	folders, err := os.ReadDir(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 {
+		t.Errorf("the published compile holds %d entries, want one ONNX Runtime folder", len(folders))
+	}
+	entries, err := os.ReadDir(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != compileLock.name && entry.Name() != lateOnCoreMLCompiledDir {
+			t.Errorf("the key folder holds %s, want only the lock file and the published compile", entry.Name())
+		}
+	}
+
+	// ONNX Runtime issue 32569: on macOS 15 a pinned Core ML session gives
+	// wrong output, so only macOS 26 and later can compare the numbers.
+	if major := macOSMajorVersion(t); major < 26 {
+		t.Logf("macOS %d: the outputs are not compared", major)
+		return
+	}
+	reference, err := newLateOnCPUSession(first.modelPath, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reference.Destroy() })
+	ids, attention := lateOnProbeRows()
+	want, err := lateOnRunProbe(t.Context(), firstEncoder, reference, ids, attention)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, encoder := range map[string]*lateOnStaticRowEncoder{"first": firstEncoder, "second": secondEncoder} {
+		got, err := lateOnRunProbe(t.Context(), encoder, encoder.session, ids, attention)
+		if err != nil {
+			t.Fatalf("%s session: %v", name, err)
+		}
+		if agree, difference := lateOnOutputsAgree(got, want); !agree {
+			t.Errorf("the %s Core ML session does not agree with the CPU provider: %s", name, difference)
+		}
+	}
+}
+
+// TestCompileEndKeepsAPeersPublish has two holders of compileLock, as on a
+// network file system whose locks do not exclude. The rename of the second
+// fails because compiled is not empty. Then end keeps the peer's compile,
+// removes its own folder, and releases the lock.
+func TestCompileEndKeepsAPeersPublish(t *testing.T) {
+	key := t.TempDir()
+	writeFixtureFile(t, filepath.Join(key, lateOnCoreMLCompiledDir, "peer"), "peer")
+	private, err := os.MkdirTemp(key, lateOnCoreMLCompiledDir+cacheTempInfix+"*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, filepath.Join(private, "mine"), "mine")
+	hold, _, err := compileLock.wait(t.Context(), key, lockExclusive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&lateOnCompileTurn{key: key, private: private, hold: hold}).end(true)
+	entries, err := os.ReadDir(filepath.Join(key, lateOnCoreMLCompiledDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "peer" {
+		t.Fatalf("the published compile holds %v, want only the peer's file", entries)
+	}
+	if _, err := os.Lstat(private); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("end kept the folder of the second holder: %v", err)
+	}
+	again, ok, err := compileLock.try(key, lockExclusive)
+	if err != nil || !ok {
+		t.Fatalf("end did not release compileLock: ok=%v err=%v", ok, err)
+	}
+	again.release()
 }
 
 func TestSearchFallbacksRecordAProviderFault(t *testing.T) {
@@ -426,7 +585,7 @@ func TestProviderProbeStoresTheRuleVerdict(t *testing.T) {
 	// The probe runs only with the automatic choice, so no pin may come from
 	// the environment.
 	t.Setenv(envProvider, "")
-	rawModel, _, path := newModelWithVerdictPath(t)
+	rawModel, path := newModelWithVerdictPath(t)
 	prior := lateOnProviderRecord{faults: 1, at: time.Now().Unix()}
 	written := fmt.Sprintf("recheck 1 %d\n", prior.at)
 	if err := os.WriteFile(path, []byte(written), 0o600); err != nil {
@@ -510,7 +669,7 @@ func TestRejectDoesNotDowngradeASettledRejection(t *testing.T) {
 }
 
 func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
-	_, model, path := newModelWithVerdictPath(t)
+	_, path := newModelWithVerdictPath(t)
 	// The stored records are literals, as an earlier version wrote them: an
 	// upgrade must read the same verdicts.
 	for _, test := range []struct {
@@ -528,15 +687,15 @@ func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
 		if err := os.WriteFile(path, []byte(test.stored+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := cachedLateOnProviderVerdict(model); got != test.want {
+		if got := cachedLateOnProviderVerdict(); got != test.want {
 			t.Fatalf("stored %q gave %q, want %q", test.stored, got, test.want)
 		}
 	}
 }
 
-// newModelWithVerdictPath builds the model under a new cache. It returns the
-// model, the decoded model bytes, and the path of the provider verdict.
-func newModelWithVerdictPath(t *testing.T) (semanticModel, []byte, string) {
+// newModelWithVerdictPath builds the model under a new cache and returns it
+// with the path of the provider verdict.
+func newModelWithVerdictPath(t *testing.T) (semanticModel, string) {
 	t.Helper()
 	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
 	built, err := newLateOnSemanticModel(t.Context())
@@ -548,15 +707,11 @@ func newModelWithVerdictPath(t *testing.T) (semanticModel, []byte, string) {
 			t.Errorf("close model: %v", err)
 		}
 	})
-	model, err := decodeLateOnAsset(lateOnCompressedModel)
-	if err != nil {
-		t.Fatal(err)
-	}
 	directory, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return built, model, filepath.Join(directory, lateOnProviderVerdictFile)
+	return built, filepath.Join(directory, lateOnProviderVerdictFile)
 }
 
 // TestOverlayScanFaultIsRecorded searches a repository with no commit, so its

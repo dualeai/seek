@@ -44,18 +44,22 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		if err != nil {
 			return fmt.Errorf("enumerate corpora: %w", err)
 		}
-		evict, _, err := planCorpusEviction(cacheRoot, entries, opts.all, nil, false)
+		// The live GC removes the unused paths before it plans, so the plan
+		// counts them as removed. The leftovers inside a corpus are not
+		// listed.
+		var unused []string
+		var unusedBytes int64
+		sweepCacheDir(ctx, cacheRoot, seekCacheTree(cacheRoot), time.Now(), func(path string) {
+			unused = append(unused, path)
+			unusedBytes += corpusDirSize(path)
+		})
+		evict, _, err := planCorpusEviction(cacheRoot, entries, evictionPlan{
+			mode: gcEvictionMode(opts.all), unused: unused, unusedBytes: unusedBytes,
+		})
 		if err != nil {
 			return fmt.Errorf("compute the cache budget: %w", err)
 		}
-		evict = planOtherLayouts(entries, evict)
 		reportGCPlan(ctx, os.Stdout, cacheRoot, entries, evict, sortKey)
-		// The plan lists the paths outside the corpora that the allow-list
-		// does not hold. The leftovers inside a corpus are not listed.
-		var unused []string
-		sweepCacheDir(ctx, cacheRoot, seekCacheTree(cacheRoot), time.Now(), func(path string) {
-			unused = append(unused, path)
-		})
 		reportDirPlan(os.Stdout, "unused files", unused, "This version of Seek does not use them.")
 		return nil
 	}

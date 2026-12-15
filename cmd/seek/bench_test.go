@@ -2302,7 +2302,7 @@ func BenchmarkGC_DryRun_Render_N20(b *testing.B) {
 		b.Fatal(err)
 	}
 	// A dry run records no size (runGCCommandCmd).
-	evict, _, err := planCorpusEviction(root, entries, false, nil, false)
+	evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForBudget})
 	if err != nil {
 		b.Fatal(err)
 	}

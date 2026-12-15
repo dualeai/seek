@@ -762,7 +762,7 @@ func testLargeSemanticManifest(t *testing.T, rows uint64) semanticManifest {
 	manifest := semanticManifest{
 		Format:         semanticFormatVersion,
 		Source:         "head",
-		Model:          semanticModelCompatibility(),
+		Model:          semanticModelCompatibility,
 		Extractor:      semanticExtractorID,
 		Representation: semanticRepresentationCompatibility(),
 		VectorCodec:    semanticVectorCodec,

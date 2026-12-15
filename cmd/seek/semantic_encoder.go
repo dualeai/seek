@@ -19,15 +19,6 @@ import (
 	ort "github.com/yalue/onnxruntime_go"
 )
 
-// lateOnModelBytes decodes the embedded model once per process. The first
-// encoder and the index build session (newLateOnCPUBuildEncoder) both read it.
-// A second decode took about 20 ms of the 60 ms that the build session took to
-// make on 18 CPUs. The decoded model stays in memory for the life of the
-// process.
-var lateOnModelBytes = sync.OnceValues(func() ([]byte, error) {
-	return decodeLateOnAsset(lateOnCompressedModel)
-})
-
 // lateOnSelectedProvider records the provider the encoder settled on. Index and
 // search paths read it for their logs, and rejectLateOnAcceleratedProvider
 // reads it to find the provider in use; they do not hold the encoder.
@@ -239,6 +230,10 @@ type lateOnStaticRowEncoder struct {
 //     that session against the CPU provider. A disagreement or a failed
 //     session falls back to the CPU provider.
 //
+// With no published compile, the first encoder of a host and key compiles the
+// Core ML model under compileLock while the other processes wait
+// (beginLateOnCompile).
+//
 // Every path sets the CPU reservation (callCPUs) of the provider that it
 // chose. It must, because the build scheduler reads that value once, before
 // its first batch (SemanticCallCPUs), and cannot change it.
@@ -250,13 +245,11 @@ type lateOnStaticRowEncoder struct {
 // The function creates the encoder before its session, so the provider check
 // can borrow its tensor pool. The deferred release covers every failure after
 // that point. On success, built is set and the release does nothing.
-func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnStaticRowEncoder, err error) {
+//
+// modelPath is the unpacked model (ensureLateOnModel). Each session reads it.
+func newLateOnRowEncoder(ctx context.Context, modelPath string, interactive bool) (built *lateOnStaticRowEncoder, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	model, decodeErr := lateOnModelBytes()
-	if decodeErr != nil {
-		return nil, fmt.Errorf("load LateOn model: %w", decodeErr)
 	}
 	forced, forcedErr := lateOnForcedProvider()
 	if forcedErr != nil {
@@ -277,7 +270,7 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 	providerCallCPUs := 1
 	cachedVerdict := ""
 	if lateOnProviderHasAccelerator && forced == "" {
-		cachedVerdict = cachedLateOnProviderVerdict(model)
+		cachedVerdict = cachedLateOnProviderVerdict()
 	}
 	// True only where an accelerator exists and a CPU pin or a cached
 	// rejection excludes it. On a target without one there is nothing to
@@ -304,7 +297,7 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 		// accelerated one. Do not build the accelerated session at all: a pin
 		// stays reproducible in a bug report, and a rejected host compiles no
 		// Core ML model.
-		session, providerErr = newLateOnCPUSession(model, providerCallCPUs)
+		session, providerErr = newLateOnCPUSession(modelPath, providerCallCPUs)
 		if providerErr != nil {
 			return nil, fmt.Errorf("create LateOn CPU session: %w", providerErr)
 		}
@@ -324,9 +317,23 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 		encoder.interactive = interactive
 		return encoder, nil
 	}
-	session, providerErr = newLateOnStaticSession(model, func(options *ort.SessionOptions) error {
-		return configureLateOnProvider(options, providerCallCPUs, model)
-	})
+	// The compile turn comes just before the accelerated session build, so a
+	// cached rejection or a CPU pin never takes compileLock
+	// (beginLateOnCompile). The user's interrupt of its wait, or the end of the
+	// command, fails the encoder. Any other error of the turn takes the CPU
+	// provider below, as a failed session does.
+	turn, turnErr := beginLateOnCompile(ctx)
+	if turnErr != nil && (errors.Is(turnErr, errLockWaitEnded) || canceled(ctx, turnErr)) {
+		return nil, turnErr
+	}
+	defer turn.end(false)
+	providerErr = turnErr
+	if providerErr == nil {
+		session, providerErr = newLateOnStaticSession(modelPath, func(options *ort.SessionOptions) error {
+			return configureLateOnProvider(options, providerCallCPUs, turn.directory())
+		})
+	}
+	sessionBuilt := providerErr == nil
 	if providerErr != nil && lateOnProviderHasAccelerator && forced == lateOnAcceleratedProviderName {
 		// The operator pinned the accelerated provider. Report the failure
 		// instead of quietly using another one.
@@ -340,7 +347,7 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 	acceptance := ""
 	if providerErr == nil && lateOnProviderHasAccelerator && forced == "" &&
 		cachedVerdict != lateOnVerdictTrusted {
-		trusted, reason, verifyErr := verifyLateOnAcceleratedProvider(ctx, encoder, model, session)
+		trusted, reason, verifyErr := verifyLateOnAcceleratedProvider(ctx, encoder, modelPath, session)
 		switch {
 		case verifyErr != nil:
 			// The check could not finish. That is not evidence against the
@@ -360,10 +367,13 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 				lateOnAcceleratedProviderName, reason)
 		}
 	}
+	// Publish after the provider check: the verdict is on disk first, and the
+	// waiters do not wait for the CPU session below.
+	turn.end(sessionBuilt)
 	if providerErr != nil && lateOnProviderHasAccelerator {
 		providerCallCPUs = lateOnCPUThreads(interactive)
 		var cpuErr error
-		session, cpuErr = newLateOnCPUSession(model, providerCallCPUs)
+		session, cpuErr = newLateOnCPUSession(modelPath, providerCallCPUs)
 		if cpuErr != nil {
 			return nil, fmt.Errorf(
 				"create LateOn session: %w",
@@ -422,16 +432,12 @@ func newLateOnRowEncoder(ctx context.Context, interactive bool) (built *lateOnSt
 // newLateOnCPUBuildEncoder builds a CPU encoder with the thread count of the
 // index build. It makes no provider choice: semanticRowEncoder calls it only
 // after the first encoder chose a CPU session sized for one call.
-func newLateOnCPUBuildEncoder(ctx context.Context) (*lateOnStaticRowEncoder, error) {
+func newLateOnCPUBuildEncoder(ctx context.Context, modelPath string) (*lateOnStaticRowEncoder, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	model, err := lateOnModelBytes()
-	if err != nil {
-		return nil, fmt.Errorf("load LateOn model: %w", err)
-	}
 	threads := lateOnCPUThreads(false)
-	session, err := newLateOnCPUSession(model, threads)
+	session, err := newLateOnCPUSession(modelPath, threads)
 	if err != nil {
 		return nil, fmt.Errorf("create LateOn CPU build session: %w", err)
 	}
@@ -446,14 +452,16 @@ func newLateOnCPUBuildEncoder(ctx context.Context) (*lateOnStaticRowEncoder, err
 //
 // They configure it in the same way, because the build scheduler takes its
 // CPU reservation from the same thread count.
-func newLateOnCPUSession(model []byte, threads int) (*ort.DynamicAdvancedSession, error) {
-	return newLateOnStaticSession(model, func(options *ort.SessionOptions) error {
+func newLateOnCPUSession(modelPath string, threads int) (*ort.DynamicAdvancedSession, error) {
+	return newLateOnStaticSession(modelPath, func(options *ort.SessionOptions) error {
 		return configureLateOnCPUProvider(options, threads)
 	})
 }
 
+// newLateOnStaticSession builds a session of the model file at modelPath, with
+// the options that configure sets.
 func newLateOnStaticSession(
-	model []byte,
+	modelPath string,
 	configure func(*ort.SessionOptions) error,
 ) (*ort.DynamicAdvancedSession, error) {
 	options, err := newLateOnSessionOptions()
@@ -464,8 +472,8 @@ func newLateOnStaticSession(
 	if err := configure(options); err != nil {
 		return nil, err
 	}
-	session, err := ort.NewDynamicAdvancedSessionWithONNXData(
-		model,
+	session, err := ort.NewDynamicAdvancedSession(
+		modelPath,
 		[]string{"input_ids", "attention_mask"},
 		[]string{"output"},
 		options,

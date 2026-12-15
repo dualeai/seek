@@ -372,10 +372,11 @@ func semanticNumKongBackendName(backend int) string {
 	return C.GoString(C.seek_nk_backend_name(C.int(backend)))
 }
 
-// semanticNumKongAssetKey is the digest of the bundled library.
-func semanticNumKongAssetKey() string {
+// semanticNumKongAssetKey is the digest of the bundled library (contentKey),
+// computed once per process.
+var semanticNumKongAssetKey = sync.OnceValue(func() string {
 	return contentKey(semanticNumKongCompressedRuntime)
-}
+})
 
 // extractSemanticNumKongRuntime installs the bundled NumKong library in the
 // cache, as extractSemanticUSearchRuntime installs USearch.
