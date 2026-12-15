@@ -126,8 +126,9 @@ func TestKeptFileRevertedLeavesNoGhost(t *testing.T) {
 	}
 }
 
-// TestKeptFileFailingAgainWritesNoShard keeps one file unreadable over many
-// searches: each search reads only that file and writes no shard.
+// TestKeptFileFailingAgainWritesNoShard keeps one file unreadable over 3
+// searches: each search after the first reads only that file and writes no
+// shard.
 func TestKeptFileFailingAgainWritesNoShard(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -143,7 +144,7 @@ func TestKeptFileFailingAgainWritesNoShard(t *testing.T) {
 	}
 	searchHeaders(t, "zqgrow", repo)
 	shards := len(repositoryShardFiles(plans[0].indexDir, repoUncommitted))
-	for run := range 4 {
+	for run := range 2 {
 		hook.set(true)
 		searchHeaders(t, "zqgrow", repo)
 		if got := len(repositoryShardFiles(plans[0].indexDir, repoUncommitted)); got != shards || !slices.Equal(hook.reads(), []string{"f07.txt"}) {
@@ -187,10 +188,11 @@ func TestCancelDuringKeptDeltaKeepsChanges(t *testing.T) {
 		t.Fatal("the delta did not keep x2.txt by name, so the test did not cancel")
 	}
 	hook.set(false)
-	for _, token := range []string{"zqnewx1", "zqnewx2", "zqnewx3"} {
-		if _, headers := searchHeaders(t, token, repo); len(headers) != 1 {
-			t.Errorf("%s: found %v, want its file", token, headers)
-		}
+	_, headers := searchHeaders(t, "zqnewx1 or zqnewx2 or zqnewx3", repo)
+	slices.Sort(headers)
+	want := []string{filepath.Join(repo, "x1.txt"), filepath.Join(repo, "x2.txt"), filepath.Join(repo, "x3.txt")}
+	if !slices.Equal(headers, want) {
+		t.Errorf("the next search found %v, want each changed file %v", headers, want)
 	}
 }
 

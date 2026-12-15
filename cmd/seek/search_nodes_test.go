@@ -338,12 +338,12 @@ func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 	lockWaitActed(t, acted)
 }
 
-// TestBuildsWithFewLargeDocumentTokensFinish builds 4 folder nodes at once.
-// Each file fills a shard of its own. A large window ends at 4 documents
+// TestBuildsWithFewLargeDocumentTokensFinish builds 2 folder nodes at once.
+// Each file fills a shard of its own. A large window ends at 2 documents
 // (largeDocumentParallelism), or when its content reaches the window. The
-// window holds 4.5 documents, so the 4 tokens end each window but the last.
-// Each node has 9 files, so each build ends two windows on its tokens. Each
-// build has more readers than 4, and the read budget is the one that the
+// window holds 2.5 documents, so the 2 tokens end each window but the last.
+// Each node has 5 files, so each build ends two windows on its tokens. Each
+// build has more readers than 2, and the read budget is the one that the
 // indexWindowFor proof needs. The builds must finish and give all weight back.
 // A token bound that blocks a reader, in place of ending the window, fails the
 // test. Each build also keeps its own tokens. With shared tokens, the holders
@@ -351,22 +351,20 @@ func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 // load. The test does not force that load, so it does not prove this rule. The
 // test sets GOMAXPROCS, so each build has more readers than tokens on every
 // host. A hang runs until the go test timeout, which prints each goroutine. A
-// token that blocks a reader hangs a single build, so a few nodes are enough.
-// Each build that runs at the same time adds much memory under -race: Zoekt
-// allocates two 16 MiB trigram arrays for each shard. With 12 nodes of 20
-// files, the test used 6 to 8.5 GB under -race on macOS, and it took 100 s on a
-// 4-CPU Linux runner.
+// token that blocks a reader hangs a single build, so 2 nodes are enough.
+// The shard count sets the cost of the test: Zoekt allocates two 16 MiB trigram
+// arrays for each shard, and -race makes their use slower.
 func TestBuildsWithFewLargeDocumentTokensFinish(t *testing.T) {
 	requireTools(t)
-	const tokens = 4
+	const tokens = 2
 	saved := runtime.GOMAXPROCS(2 * tokens)
 	t.Cleanup(func() { runtime.GOMAXPROCS(saved) })
 	defer goroutineLeakGuard(t)()
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
-	const nodes = 4
+	const nodes = 2
 	const doc int64 = 96 << 10
-	window := doc * 9 / 2
+	window := doc * 5 / 2
 	restore := swapReadSemaphoreForTest(2*nodes*window + 2*doc)
 	defer restore()
 	restoreWindow := swapIndexWindowBytesForTest(window)
@@ -377,7 +375,7 @@ func TestBuildsWithFewLargeDocumentTokensFinish(t *testing.T) {
 
 	plans := make([]node, nodes)
 	for index := range plans {
-		plans[index] = planSynthCorpus(t, writeRandomFolder(t, 9*doc, doc))
+		plans[index] = planSynthCorpus(t, writeRandomFolder(t, 5*doc, doc))
 	}
 	qp, err := planQuery("zzz_no_match_zzz", lexicalOnlySearch)
 	if err != nil {
@@ -523,10 +521,10 @@ func TestSearchNodesRealIndexingBeyondTheWindow(t *testing.T) {
 
 	// Four builds keep the proof for this budget: 2 x 4 x window + 2 x file.
 	// Each build has a lexical and a semantic consumer.
-	const testBudget int64 = 8*1024*1024 + 512*1024
-	const testWindow int64 = 1 * 1024 * 1024
-	const perCorpusBytes int64 = 2 * 1024 * 1024
-	const fileSize int64 = 256 * 1024
+	const testBudget int64 = 1024*1024 + 64*1024
+	const testWindow int64 = 128 * 1024
+	const perCorpusBytes int64 = 256 * 1024
+	const fileSize int64 = 32 * 1024
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
 	restoreWindow := swapIndexWindowBytesForTest(testWindow)
@@ -672,28 +670,28 @@ func TestCancelDuringGraphSearch(t *testing.T) {
 }
 
 // TestPartialFailureContract searches a folder with a one-word and a two-word
-// query. The folder has an unreadable subfolder and three nested repositories.
-// One has a bad HEAD, one has a corrupt index, and the build of the third
-// cannot read its content. The readable content returns, each failure warns
-// once, and the exit is 0.
+// query, each with a new cache. The folder has an unreadable subfolder and
+// three nested repositories. One has a bad HEAD, one has a corrupt index, and
+// the build of the third cannot read its content. The readable content returns,
+// each failure warns once, and the exit is 0.
 func TestPartialFailureContract(t *testing.T) {
 	requireTools(t)
 	const words = "zqpartial contract"
+	f := newGraphFixture(t)
+	f.graphFile("tree/readable.txt", words)
+	f.graphFile("tree/locked/hidden.txt", words)
+	badHead := f.graphRepo("tree/badhead", "head.txt", words)
+	writeFixtureFile(t, filepath.Join(badHead, ".git", "HEAD"), "not a head\n")
+	badIndex := f.graphRepo("tree/badindex", "index.txt", words)
+	writeFixtureFile(t, filepath.Join(badIndex, ".git", "index"), "not an index\n")
+	badBuild := f.graphRepo("tree/badbuild", "build.txt", words)
+	chmodUnreadableOrFatal(t, f.path("tree/locked"), 0)
+	hidden := []string{"hidden.txt", "head.txt", "index.txt", "build.txt"}
+	// The build of badbuild cannot read its content.
+	installGitShim(t, "case \"$PWD $*\" in *badbuild*) if [ \"$subcommand\" = cat-file ]; then echo forced-read-failure >&2; exit 3; fi ;; esac\n"+
+		"exec \"$SEEK_TEST_REAL_GIT\" \"$@\"\n")
 	for _, query := range []string{"zqpartial", words} {
 		t.Run(query, func(t *testing.T) {
-			f := newGraphFixture(t)
-			f.graphFile("tree/readable.txt", words)
-			f.graphFile("tree/locked/hidden.txt", words)
-			badHead := f.graphRepo("tree/badhead", "head.txt", words)
-			writeFixtureFile(t, filepath.Join(badHead, ".git", "HEAD"), "not a head\n")
-			badIndex := f.graphRepo("tree/badindex", "index.txt", words)
-			writeFixtureFile(t, filepath.Join(badIndex, ".git", "index"), "not an index\n")
-			badBuild := f.graphRepo("tree/badbuild", "build.txt", words)
-			chmodUnreadableOrFatal(t, f.path("tree/locked"), 0)
-			hidden := []string{"hidden.txt", "head.txt", "index.txt", "build.txt"}
-			// The build of badbuild cannot read its content.
-			installGitShim(t, "case \"$PWD $*\" in *badbuild*) if [ \"$subcommand\" = cat-file ]; then echo forced-read-failure >&2; exit 3; fi ;; esac\n"+
-				"exec \"$SEEK_TEST_REAL_GIT\" \"$@\"\n")
 			setTestUserCache(t)
 			logs := captureTestLogs(t, slog.LevelWarn)
 			out, _, err := stubSearch(t, payloadFar, query, f.path("tree"))
@@ -1029,13 +1027,13 @@ func TestSkippedFileNodesOfOneFolderWarnEach(t *testing.T) {
 	}
 }
 
-// TestBuildsUseTheCommandWindow shrinks the window outside a command to
-// 32 KiB, then runs one-node commands, whose window is the whole budget. The
-// full build writes one shard. 80 KiB deltas stay deltas at the folder, the
-// committed Git, and the uncommitted Git admission. A build that reads the
-// global window refuses each 80 KiB delta as larger than the window, and
-// rebuilds in full. A delta adds one shard to the family; a full rebuild of
-// this content writes one shard.
+// TestBuildsUseTheCommandWindow shrinks the window outside a command to 32
+// KiB, then runs one-node commands, whose window is the whole budget. The full
+// build writes one shard. Deltas of 69 KiB or more stay deltas at the folder,
+// the committed Git, and the uncommitted Git admission. A build that reads the
+// global window refuses each of them as larger than the window, and rebuilds
+// in full. A delta adds one shard to the family; a full rebuild of this
+// content writes one shard.
 func TestBuildsUseTheCommandWindow(t *testing.T) {
 	requireTools(t)
 	testReadSemMu.Lock()
@@ -1047,8 +1045,8 @@ func TestBuildsUseTheCommandWindow(t *testing.T) {
 	const marker = "zqwindowmarker"
 	write := func(dir, version string) {
 		t.Helper()
-		for index := range 40 {
-			body := fmt.Sprintf("%s %s %d\n%s", marker, version, index, strings.Repeat(fmt.Sprintf("line %s %d\n", version, index), 160))
+		for index := range 10 {
+			body := fmt.Sprintf("%s %s %d\n%s", marker, version, index, strings.Repeat(fmt.Sprintf("line %s %d\n", version, index), 640))
 			writeFixtureFile(t, filepath.Join(dir, fmt.Sprintf("f%02d.txt", index)), body)
 		}
 	}
@@ -1075,10 +1073,8 @@ func TestBuildsUseTheCommandWindow(t *testing.T) {
 		t.Fatalf("the folder family has %d shards after the change, want the base and one delta", shards)
 	}
 
+	write(f.path("repo"), "one")
 	repo := f.GitRepo("repo", "README.md", "readme\n")
-	write(repo, "one")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "one")
 	search(repo)
 	base := gitOutputIn(t, repo, "rev-parse", "HEAD")
 	write(repo, "two")

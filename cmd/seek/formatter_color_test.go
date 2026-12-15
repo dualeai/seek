@@ -458,32 +458,24 @@ func TestStripRune(t *testing.T) {
 
 // TestWriteSanitizedMatchesStripRune compares the output of writeSanitized and
 // writeSanitizedString with a filter of each rune by stripRune. It tries every
-// rune and every byte value at several offsets in a word. After a byte value
-// comes an incomplete rune, a control code, or an ASCII byte where a
-// continuation byte must be.
+// rune and every byte value at several offsets in a word. Each stripped rune is
+// alone in its text: a second one would start the rune path and hide a miss of
+// the first. Text with no stripped rune must come out unchanged, so the kept
+// runes go in blocks with no filter. One more block starts with a control code,
+// so each kept rune also takes the rune path. A stripped rune also comes right
+// after a kept rune that starts with 0xE2, because the check steps over the
+// bytes of that rune. After a byte value comes an incomplete rune, a control
+// code, or an ASCII byte where a continuation byte must be.
 func TestWriteSanitizedMatchesStripRune(t *testing.T) {
 	var out bytes.Buffer
 	writer := corpusFormatWriter{bufio.NewWriter(&out)}
-	var want []byte
-	check := func(b []byte) {
-		want = want[:0]
-		clean := true
-		for _, r := range string(b) {
-			if stripRune(r) {
-				clean = false
-			} else {
-				want = utf8.AppendRune(want, r)
-			}
-		}
-		if clean {
-			want = append(want[:0], b...)
-		}
+	check := func(b []byte, want string) {
 		out.Reset()
 		writeSanitized(writer, b)
 		if err := writer.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(out.Bytes(), want) {
+		if out.String() != want {
 			t.Fatalf("writeSanitized(%q) = %q, want %q", b, out.Bytes(), want)
 		}
 		out.Reset()
@@ -491,20 +483,46 @@ func TestWriteSanitizedMatchesStripRune(t *testing.T) {
 		if err := writer.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(out.Bytes(), want) {
+		if out.String() != want {
 			t.Fatalf("writeSanitizedString(%q) = %q, want %q", b, out.Bytes(), want)
 		}
 	}
-	prefixes := []string{"", "abcde", "abcdefg", "\t\u0416\u4e2d"}
-	for r := rune(0); r <= utf8.MaxRune; r++ {
-		for _, prefix := range prefixes {
-			check([]byte(prefix + string(r) + "xyzxyzxy"))
+	checkFiltered := func(text string) {
+		want := text
+		if strings.ContainsFunc(text, stripRune) {
+			want = strings.Map(func(r rune) rune {
+				if stripRune(r) {
+					return -1
+				}
+				return r
+			}, text)
 		}
+		check([]byte(text), want)
+	}
+	prefixes := []string{"", "abcde", "abcdefg", "\t\u0416\u4e2d"}
+	const block = 0x100
+	for first := rune(0); first <= utf8.MaxRune; first += block {
+		var kept []byte
+		for r := first; r < first+block; r++ {
+			if !stripRune(r) {
+				kept = utf8.AppendRune(kept, r)
+				continue
+			}
+			for _, prefix := range prefixes {
+				checkFiltered(prefix + string(r) + "xyzxyzxy")
+			}
+			checkFiltered("\u2026" + string(r))
+		}
+		for _, prefix := range prefixes {
+			text := prefix + string(kept)
+			check([]byte(text), text)
+		}
+		check(append([]byte{0x01}, kept...), string(kept))
 	}
 	for c := range 256 {
 		for _, tail := range []string{"", "\x80", "\x80\x8e", "\x81\xa6xyzxyzxy", "\x9c\u4e2d", "\x80\x01", "\xa0\x01", "\\"} {
 			for _, prefix := range prefixes {
-				check([]byte(prefix + string([]byte{byte(c)}) + tail))
+				checkFiltered(prefix + string([]byte{byte(c)}) + tail)
 			}
 		}
 	}

@@ -63,8 +63,8 @@ func TestNodeReadSharesOneLoad(t *testing.T) {
 func TestNodeReadLoadsShardsOnce(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
+	writeFixtureFile(t, f.path("repo/c.go"), "package main\n// no word of the query\n")
 	repo := f.GitRepo("repo", "a.go", "package main\n// zqonce alpha committed\n")
-	writeTrackedFile(t, repo, "c.go", "package main\n// no word of the query\n")
 	// b.go is dirty: the overlay.
 	writeFixtureFile(t, filepath.Join(repo, "b.go"), "package main\n// zqonce alpha dirty\n")
 	setTestUserCache(t)
@@ -150,6 +150,10 @@ func TestReadRefusesAFamilyThatAPublishLeftTorn(t *testing.T) {
 // node again with no damage.
 func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
 	requireTools(t)
+	folder, repo := t.TempDir(), t.TempDir()
+	writeFileAt(t, folder, "a.txt", "zqreadevict alpha\n")
+	writeFileAt(t, repo, "a.txt", "zqreadevict alpha\n")
+	gitInitCommitAll(t, repo)
 	for _, row := range []struct {
 		name          string
 		git, poll     bool
@@ -162,10 +166,9 @@ func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			setTestUserCache(t)
-			root := t.TempDir()
-			writeFileAt(t, root, "a.txt", "zqreadevict alpha\n")
+			root := folder
 			if row.git {
-				gitInitCommitAll(t, root)
+				root = repo
 			}
 			if row.poll {
 				forcePollWait(t)

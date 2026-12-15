@@ -496,39 +496,32 @@ func TestRunDefaultRepairsDamagedSemanticGeneration(t *testing.T) {
 	}
 }
 
-// TestRunDefaultRerankFallbackLogsCause runs the default search with the real
-// model and a score fault. relaxed.go holds only some of the query words. Its
-// rows are in the retrieval radius of the real model, so the search sends it
+// TestRunDefaultRerankFallbackLogsCause runs a description with a test model
+// that accepts every row and fails in the score stage. relaxed.go holds only
+// some of the query words. Its rows are near the query, so the search sends it
 // to the score stage beside strict.go. The search falls back to the strict
-// order. It prints the file that holds every query word, drops relaxed.go,
-// and writes a debug record with the cause. The real model builds the vectors
-// and the query. The fault stops the score stage before the model runs it, so
-// the test costs two model batches. The folder has fixed path parts
-// (stableModelRoot), so the model reads the same paths in each run.
+// order. It prints the file that holds every query word, drops relaxed.go, and
+// writes a debug record with the cause. The test model proves the route after a
+// score failure, not which rows the real model has in the retrieval radius.
+// TestE2EMarkerRealModelFindsTheRetryFunction checks that with the real model.
 func TestRunDefaultRerankFallbackLogsCause(t *testing.T) {
 	requireTools(t)
-	folder := stableModelRoot(t)
+	setTestUserCache(t)
+	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\n// alpha beta\n")
 	writeFileAt(t, folder, "relaxed.go", "package sample\n// alpha\n")
 	wantErr := errors.New("test score failure")
 	logs := captureTestLogs(t, slog.LevelDebug)
-	model := observeModel(sharedModel(t))
-	model.score = func(context.Context, []rerankDocument) error { return wantErr }
+	model := observeModel(&hybridTestScorer{mode: payloadAccept, scoreErr: wantErr})
 
 	output, err := seekWith(t, model.factory(), "alpha beta", folder)
 	if model.embeds.Load() != 1 || model.prepares.Load() != 1 || model.scores.Load() != 1 {
-		t.Fatalf("fallback calls embed=%d prepare=%d score=%d (provider %s)",
-			model.embeds.Load(), model.prepares.Load(), model.scores.Load(), sharedModelProvider())
+		t.Fatalf("fallback calls embed=%d prepare=%d score=%d",
+			model.embeds.Load(), model.prepares.Load(), model.scores.Load())
 	}
-	model.mu.Lock()
-	candidates := make([]rerankDocument, 0, len(model.scored))
-	for _, scored := range model.scored {
-		candidates = append(candidates, scored.document)
-	}
-	model.mu.Unlock()
 	// The fallback can drop relaxed.go only if relaxed.go is a candidate.
-	if got, want := documentPaths(candidates), []string{"relaxed.go", "strict.go"}; !slices.Equal(got, want) {
-		t.Fatalf("the search sent %v to the score stage, want %v (provider %s)", got, want, sharedModelProvider())
+	if got, want := documentPaths(model.documents()), []string{"relaxed.go", "strict.go"}; !slices.Equal(got, want) {
+		t.Fatalf("the search sent %v to the score stage, want %v", got, want)
 	}
 	if err != nil || !strings.Contains(output, "## "+filepath.Join(folder, "strict.go")) ||
 		strings.Contains(output, "relaxed.go") {
@@ -660,12 +653,12 @@ func TestRunDefaultSemanticQueryFailureUsesLexicalOutput(t *testing.T) {
 // embed call holds only the units of the dirty file.
 func TestDirtyGitSearchUsesCommittedVectors(t *testing.T) {
 	requireTools(t)
+	repo := t.TempDir()
+	writeFileAt(t, repo, "target.go", "package sample\n// dispatches the request\n")
+	initGitRepoNoRemoteAt(t, repo, "app.go", "package sample\n// alpha beta\n")
+	// Each case has a new cache and leaves the work tree clean.
 	for _, seeded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing-vectors=%t", seeded), func(t *testing.T) {
-			repo := initGitRepo(t, "app.go", "package sample\n// alpha beta\n")
-			writeFileAt(t, repo, "target.go", "package sample\n// dispatches the request\n")
-			gitRunIn(t, repo, "add", ".")
-			gitRunIn(t, repo, "commit", "-m", "semantic target")
 			setTestUserCache(t)
 			accept := modelFactory(&hybridTestScorer{mode: payloadAccept})
 			if seeded {
@@ -810,7 +803,8 @@ func TestDefaultFolderBuildPublishesAndUpdatesJoinedGeneration(t *testing.T) {
 // of the file is a candidate. Zoekt keeps only its name, and a vector hit
 // shows the text that Zoekt keeps. So the description search prints no vector
 // hit of the file and reports no index damage. The name-only notice counts
-// it, as for a strict search.
+// it, as for a strict search. Under the guard test limits, a 32 KiB file of
+// random words wraps, and the vector build still embeds it.
 func TestRunDefaultFolderJoinedSearchKeepsGuardedFileByName(t *testing.T) {
 	requireTools(t)
 	swapGuardLimitsForTest(t)
@@ -822,16 +816,19 @@ func TestRunDefaultFolderJoinedSearchKeepsGuardedFileByName(t *testing.T) {
 	// Go comment lines keep the file valid source for ctags.
 	var guarded strings.Builder
 	guarded.WriteString("package sample\n// " + needle + " dispatches a request to its handler\n")
-	for _, line := range strings.SplitAfter(string(randomWordText(5, 1<<19, "")), "\n") {
+	for _, line := range strings.SplitAfter(string(randomWordText(5, 1<<15, "")), "\n") {
 		if line != "" && line != "\n" {
 			guarded.WriteString("// " + line)
 		}
 	}
 	writeFileAt(t, folder, "guarded.go", guarded.String())
 
-	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
+	output, scorer, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Contains(scorer.unitPaths(), "guarded.go") {
+		t.Fatal("the build embedded no unit of guarded.go, so the test proves nothing")
 	}
 	if got, want := headerPaths(output), []string{filepath.Join(folder, "strict.go")}; !slices.Equal(got, want) ||
 		!strings.Contains(output, oneNameOnlyNotice) {
@@ -997,10 +994,9 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 func TestGitDirtyFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "strict.go", "package sample\n// alpha beta\n")
+	repo := t.TempDir()
 	writeFileAt(t, repo, "semantic.go", "package sample\n// committed\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "semantic")
+	initGitRepoNoRemoteAt(t, repo, "strict.go", "package sample\n// alpha beta\n")
 	writeFileAt(t, repo, "semantic.go", "package sample\n// version 0\n")
 	t.Chdir(repo)
 	logs := captureTestLogs(t, slog.LevelWarn)

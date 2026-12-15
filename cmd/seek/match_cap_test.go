@@ -17,50 +17,35 @@ const matchCapMarker = "zqmatchcap"
 // least one file in any document order.
 var matchCapFiles = map[string]int{"a_big.txt": 10_000, "b_big.txt": 10_000, "z_small.txt": 1}
 
-// writeMatchCapFixture writes matchCapFiles into a new folder and returns it.
-func writeMatchCapFixture(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	for name, lines := range matchCapFiles {
-		content := strings.Repeat(matchCapMarker+"\n", lines)
-		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return root
-}
-
-// TestNoPerShardMatchCap proves that every file of matchCapFiles shows: no
-// per-shard match cap hides one.
+// TestNoPerShardMatchCap proves that no per-shard match cap hides a file of
+// matchCapFiles. With no file limit, every file shows. With a limit of one
+// file, the total is the same for one folder operand and for one operand per
+// file.
 func TestNoPerShardMatchCap(t *testing.T) {
 	requireTools(t)
-	root := writeMatchCapFixture(t)
+	root := t.TempDir()
+	var files []string
+	for name, lines := range matchCapFiles {
+		file := filepath.Join(root, name)
+		if err := os.WriteFile(file, []byte(strings.Repeat(matchCapMarker+"\n", lines)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
 	setTestUserCache(t)
 
 	out := searchMatchCapFixture(t, 0, root)
-	for name := range matchCapFiles {
-		if !strings.Contains(out, "## "+filepath.Join(root, name)) {
-			t.Fatalf("missing %q in output:\n%s", name, lastBytes(out))
+	for _, file := range files {
+		if !strings.Contains(out, "## "+file) {
+			t.Errorf("missing %q in output:\n%s", file, lastBytes(out))
 		}
 	}
-}
-
-// TestMatchTotalIndependentOfOperandSplit proves that the file total is the
-// same for one folder operand and for one operand per file.
-func TestMatchTotalIndependentOfOperandSplit(t *testing.T) {
-	requireTools(t)
-	root := writeMatchCapFixture(t)
-	setTestUserCache(t)
 
 	const want = "(showing 1 of 3)"
 	whole := searchMatchCapFixture(t, 1, root)
-	var files []string
-	for name := range matchCapFiles {
-		files = append(files, filepath.Join(root, name))
-	}
 	split := searchMatchCapFixture(t, 1, files...)
 	if !strings.Contains(whole, want) || !strings.Contains(split, want) {
-		t.Fatalf("totals differ by operand split, want %q in both:\nwhole:\n%s\nsplit:\n%s", want, lastBytes(whole), lastBytes(split))
+		t.Errorf("totals differ by operand split, want %q in both:\nwhole:\n%s\nsplit:\n%s", want, lastBytes(whole), lastBytes(split))
 	}
 }
 

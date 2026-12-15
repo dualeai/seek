@@ -17,6 +17,8 @@ import (
 // whose files hold no query word. The model accepts every row, so only
 // vectors find the files. The first search waits for the vectors of every
 // node, so it prints what the second prints, and the second embeds nothing.
+// The two Git nodes hold the same relative path with other content. Both files
+// print: the identity of a file includes its node.
 func TestColdSearchEqualsWarmSearch(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -112,22 +114,6 @@ func TestPassThroughAtomMasksSemantic(t *testing.T) {
 	output, scorer, err := stubSearch(t, payloadAccept, "alpha beta repo:nomatch", f.path("tree"))
 	if !errors.Is(err, errNoMatch) || output != "" || scorer.scores.Load() != 0 {
 		t.Fatalf("err=%v score calls=%d output:\n%s", err, scorer.scores.Load(), output)
-	}
-}
-
-// TestJoinedSemanticMergeKeepsSamePathInTwoNodes finds the same relative path
-// with other content in two nodes through vectors, with a model that accepts
-// every row. Both files print: the identity of a file includes its node.
-func TestJoinedSemanticMergeKeepsSamePathInTwoNodes(t *testing.T) {
-	requireTools(t)
-	f := newGraphFixture(t)
-	one := f.GitRepo("tree/one", "x.go", "package one\n// first copy\n")
-	two := f.GitRepo("tree/two", "x.go", "package two\n// second copy\n")
-	setTestUserCache(t)
-	output, _, err := stubSearch(t, payloadAccept, "alpha beta", f.path("tree"))
-	want := []string{filepath.Join(one, "x.go"), filepath.Join(two, "x.go")}
-	if got := headerPaths(output); err != nil || !slices.Equal(got, want) {
-		t.Fatalf("err=%v printed %v, want %v:\n%s", err, got, want, output)
 	}
 }
 
@@ -361,23 +347,38 @@ func TestOrOfDescriptionsKeepsItsFilters(t *testing.T) {
 }
 
 // TestRun_NoPathEqualsDot proves that with no path Seek searches ".": each
-// row runs a text search with no path and checks its outcome.
+// row runs a text search with no path and checks its outcome. The rows read one
+// fixture, and each row has its own cache.
 // TestRunScopedSearchUsesWholeRepoGeneration compares no path and "." on the
 // vector route.
 func TestRun_NoPathEqualsDot(t *testing.T) {
 	requireTools(t)
 	const marker = "zqnopathmarker"
+	f := newGraphFixture(t)
+	// plain is a folder outside Git with a nested repository.
+	f.graphFile("plain/loose.txt", marker)
+	f.graphRepo("plain/nested", "n.txt", marker)
+	// repo is a repository with a committed subfolder and a nested repository.
+	f.graphFile("repo/sub/s.txt", marker)
+	f.graphRepo("repo", "r.txt", marker)
+	f.graphRepo("repo/nested", "n.txt", marker)
+	if err := os.Symlink(f.path("repo/sub"), f.path("link")); err != nil {
+		t.Fatal(err)
+	}
+	// ignoring is a repository with a Git-ignored folder, and a Git-ignored
+	// file beside a committed one.
+	f.graphFile("ignoring/build/out.txt", marker)
+	f.graphFile("ignoring/sub/.env", marker+" secret")
+	f.graphFile("ignoring/sub/s.txt", marker)
+	f.GitRepo("ignoring", ".gitignore", "build/\n.env\n")
 	search := func(t *testing.T) (string, []slog.Record, error) {
 		t.Helper()
+		setTestUserCache(t)
 		logs := captureTestLogs(t, slog.LevelWarn)
 		out, err := seek(t, "--lexical-only", marker)
 		return out, logs.Records(), err
 	}
 	t.Run("outside Git with a nested repo", func(t *testing.T) {
-		f := newGraphFixture(t)
-		f.graphFile("plain/loose.txt", marker)
-		f.graphRepo("plain/nested", "n.txt", marker)
-		setTestUserCache(t)
 		t.Chdir(f.path("plain"))
 		out, _, err := search(t)
 		if err != nil || !strings.Contains(out, "loose.txt") || !strings.Contains(out, "n.txt") {
@@ -385,10 +386,6 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		}
 	})
 	t.Run("Git root with a nested repo", func(t *testing.T) {
-		f := newGraphFixture(t)
-		f.graphRepo("repo", "r.txt", marker)
-		f.graphRepo("repo/nested", "n.txt", marker)
-		setTestUserCache(t)
 		t.Chdir(f.path("repo"))
 		out, _, err := search(t)
 		if err != nil || !strings.Contains(out, "r.txt") || !strings.Contains(out, "n.txt") {
@@ -396,17 +393,11 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		}
 	})
 	t.Run("Git subfolder runs no rev-parse", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.graphRepo("repo", "top.txt", marker)
-		f.graphFile("repo/sub/s.txt", marker)
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-q", "-m", "sub")
-		setTestUserCache(t)
 		trace := filepath.Join(t.TempDir(), "trace")
 		t.Setenv("GIT_TRACE", trace)
 		t.Chdir(f.path("repo/sub"))
 		out, _, err := search(t)
-		if err != nil || !strings.Contains(out, "s.txt") || strings.Contains(out, "top.txt") {
+		if err != nil || !strings.Contains(out, "s.txt") || strings.Contains(out, "r.txt") {
 			t.Fatalf("err=%v output:\n%s", err, out)
 		}
 		// The walk-up probe finds the top with no Git process; the
@@ -416,38 +407,21 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		}
 	})
 	t.Run("Git-ignored folder", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.GitRepo("repo", ".gitignore", "build/\n")
-		f.graphFile("repo/build/out.txt", marker)
-		setTestUserCache(t)
-		t.Chdir(filepath.Join(repo, "build"))
+		t.Chdir(f.path("ignoring/build"))
 		out, _, err := search(t)
 		if err != nil || !strings.Contains(out, "out.txt") {
 			t.Fatalf("err=%v output:\n%s", err, out)
 		}
 	})
 	t.Run("symlinked cwd into another repo", func(t *testing.T) {
-		f := newGraphFixture(t)
-		f.graphRepo("other", "o.txt", marker)
-		f.graphFile("other/sub/deep.txt", marker)
-		gitRunIn(t, f.path("other"), "add", ".")
-		gitRunIn(t, f.path("other"), "commit", "-q", "-m", "deep")
-		link := f.path("link")
-		if err := os.Symlink(f.path("other/sub"), link); err != nil {
-			t.Fatal(err)
-		}
-		setTestUserCache(t)
-		t.Chdir(link)
+		t.Chdir(f.path("link"))
 		out, _, err := search(t)
-		if err != nil || !strings.Contains(out, "deep.txt") || strings.Contains(out, "o.txt") {
+		if err != nil || !strings.Contains(out, "s.txt") || strings.Contains(out, "r.txt") {
 			t.Fatalf("err=%v output:\n%s", err, out)
 		}
 	})
 	t.Run("cwd in .git", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.graphRepo("repo", "r.txt", marker)
-		setTestUserCache(t)
-		t.Chdir(filepath.Join(repo, ".git"))
+		t.Chdir(f.path("repo/.git"))
 		_, _, err := search(t)
 		if exitCodeForError(err) != 2 || !strings.Contains(formatCLIError(err), "Git directory") {
 			t.Fatalf("err=%v, want one Git-directory error with exit 2", err)
@@ -455,10 +429,7 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 	})
 	gitMissing := func(t *testing.T) { t.Setenv("PATH", t.TempDir()) }
 	t.Run("Git missing at a Git root", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.graphRepo("repo", "r.txt", marker)
-		setTestUserCache(t)
-		t.Chdir(repo)
+		t.Chdir(f.path("plain/nested"))
 		gitMissing(t)
 		out, warns, err := search(t)
 		if exitCodeForError(err) != 1 || out != "" || len(warns) != 1 || !logsMention(warns, "Git is required") {
@@ -466,12 +437,7 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		}
 	})
 	t.Run("Git missing in a Git subfolder", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.GitRepo("repo", ".gitignore", ".env\n")
-		writeFixtureFile(t, filepath.Join(repo, "sub/.env"), marker+" secret\n")
-		f.graphFile("repo/sub/s.txt", marker)
-		setTestUserCache(t)
-		t.Chdir(filepath.Join(repo, "sub"))
+		t.Chdir(f.path("ignoring/sub"))
 		gitMissing(t)
 		out, warns, err := search(t)
 		if exitCodeForError(err) != 1 || strings.Contains(out, ".env") || len(warns) != 1 {
@@ -479,11 +445,7 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		}
 	})
 	t.Run("Git missing in a Git-ignored folder", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.GitRepo("repo", ".gitignore", "build/\n")
-		f.graphFile("repo/build/out.txt", marker)
-		setTestUserCache(t)
-		t.Chdir(filepath.Join(repo, "build"))
+		t.Chdir(f.path("ignoring/build"))
 		gitMissing(t)
 		out, warns, err := search(t)
 		if exitCodeForError(err) != 1 || strings.Contains(out, "out.txt") || len(warns) != 1 {
@@ -491,10 +453,6 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		}
 	})
 	t.Run("Git missing in a plain folder with a nested repo", func(t *testing.T) {
-		f := newGraphFixture(t)
-		f.graphFile("plain/loose.txt", marker)
-		f.graphRepo("plain/nested", "n.txt", marker)
-		setTestUserCache(t)
 		t.Chdir(f.path("plain"))
 		gitMissing(t)
 		out, warns, err := search(t)
@@ -508,7 +466,6 @@ func TestRun_NoPathEqualsDot(t *testing.T) {
 		if err := os.Mkdir(gone, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		setTestUserCache(t)
 		t.Chdir(gone)
 		if err := os.Remove(gone); err != nil {
 			t.Fatal(err)
@@ -614,23 +571,18 @@ func TestRelaxedRankIndependentOfPartition(t *testing.T) {
 // TestRelaxedRankReadsTheCurrentCopy removes "alpha" from a committed file in
 // the work tree, with a model that accepts every row. The relaxed rank of the
 // file reads the current copy. So the dirty tree ranks as a commit with the
-// same bytes, and both searches print the two files in the same order.
+// same bytes, and both searches print the two files in the same order. Each
+// search has a new cache.
 func TestRelaxedRankReadsTheCurrentCopy(t *testing.T) {
 	requireTools(t)
-	order := func(dirty bool) []string {
+	f := newGraphFixture(t)
+	writeFixtureFile(t, f.path("repo/s2.go"), "package s\n// alpha two\n")
+	repo := f.GitRepo("repo", "s1.go", "package s\n// one\n")
+	writeFixtureFile(t, filepath.Join(repo, "s2.go"), "package s\n// two\n")
+	t.Chdir(repo)
+	order := func() []string {
 		t.Helper()
-		f := newGraphFixture(t)
-		committed := "package s\n// two\n"
-		if dirty {
-			committed = "package s\n// alpha two\n"
-		}
-		repo := f.GitRepo("repo", "s1.go", "package s\n// one\n")
-		writeFixtureFile(t, filepath.Join(repo, "s2.go"), committed)
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-q", "-m", "s2")
-		writeFixtureFile(t, filepath.Join(repo, "s2.go"), "package s\n// two\n")
 		setTestUserCache(t)
-		t.Chdir(repo)
 		output, _, err := stubSearch(t, payloadAccept, "alpha beta", ".")
 		if err != nil {
 			t.Fatal(err)
@@ -641,7 +593,9 @@ func TestRelaxedRankReadsTheCurrentCopy(t *testing.T) {
 		}
 		return files
 	}
-	dirty, control := order(true), order(false)
+	dirty := order()
+	gitRunIn(t, repo, "commit", "-q", "-am", "s2")
+	control := order()
 	both := []string{"s1.go", "s2.go"}
 	if !slices.Equal(dirty, control) || !slices.Equal(slices.Sorted(slices.Values(dirty)), both) {
 		t.Fatalf("dirty tree %v, commit with the same bytes %v; want the same order of %v", dirty, control, both)

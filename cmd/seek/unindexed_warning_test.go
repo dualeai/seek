@@ -135,6 +135,21 @@ func TestRun_WarnsOnlyForUnindexedExactFiles(t *testing.T) {
 		{"marker-lines.txt", binaryMarker + "\nreal text\n", false},
 		{"marker-only.txt", binaryMarker, false},
 	}
+
+	// One repository serves every Git case. No two files have the same base
+	// name, so a lookup of the wrong path finds no file. The committed cases
+	// only search, and the dirty cases come last.
+	setTestUserCache(t)
+	repo := initGitRepoFiles(t, map[string]string{
+		"nul.txt":        nul,
+		"tiny.bin":       "x",
+		"plain.txt":      "plain words here\n",
+		"Upper.bin":      nul,
+		"a/b/deep.bin":   nul,
+		"was-binary.txt": nul,
+		"was-text.txt":   "committed plain text\n",
+	})
+
 	for _, tc := range cases {
 		t.Run("exact file "+tc.name, func(t *testing.T) {
 			setTestUserCache(t)
@@ -175,11 +190,9 @@ func TestRun_WarnsOnlyForUnindexedExactFiles(t *testing.T) {
 	// A case-insensitive file system maps each operand to Upper.bin. A
 	// case-sensitive one has no upper.bin: each operand does not resolve.
 	t.Run("wrong-case operands", func(t *testing.T) {
-		setTestUserCache(t)
 		folder := t.TempDir()
 		writeFileAt(t, folder, "Upper.bin", nul)
 		typed := filepath.Join(folder, "upper.bin")
-		repo := initGitRepoNoRemote(t, "Upper.bin", nul)
 		if _, err := os.Stat(typed); err != nil {
 			for _, run := range []struct{ dir, operand string }{{t.TempDir(), typed}, {repo, "upper.bin"}} {
 				_, err := searchFrom(t, run.dir, absent, []string{run.operand})
@@ -219,76 +232,32 @@ func TestRun_WarnsOnlyForUnindexedExactFiles(t *testing.T) {
 		expectWarnings(t, runCapturingWarnings(t, t.TempDir(), absent, []string{folder, file}), file)
 	})
 
-	t.Run("git exact file", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initGitRepoNoRemote(t, "nul.txt", nul)
-		expectWarnings(t, runCapturingWarnings(t, repo, absent, []string{"nul.txt"}), filepath.Join(repo, "nul.txt"))
-	})
+	for _, tc := range []struct {
+		name, dir, term string
+		operands, want  []string
+	}{
+		{"exact file", "", absent, []string{"nul.txt"}, []string{"nul.txt"}},
+		{"unscoped search has no warning", "", absent, nil, nil},
+		{"subdirectory file from a subdirectory", "a", absent, []string{"b/deep.bin"}, []string{"a/b/deep.bin"}},
+		{"file inside a directory operand", "", absent, []string{"a", "a/b/deep.bin"}, []string{"a/b/deep.bin"}},
+		{"match in one operand still checks the other", "", "plain", []string{"plain.txt", "nul.txt"}, []string{"nul.txt"}},
+		{"two exact files", "", absent, []string{"nul.txt", "tiny.bin"}, []string{"nul.txt", "tiny.bin"}},
+	} {
+		t.Run("git "+tc.name, func(t *testing.T) {
+			want := make([]string, len(tc.want))
+			for i, rel := range tc.want {
+				want[i] = filepath.Join(repo, rel)
+			}
+			expectWarnings(t, runCapturingWarnings(t, filepath.Join(repo, tc.dir), tc.term, tc.operands), want...)
+		})
+	}
 
-	t.Run("git unscoped search has no warning", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initGitRepoNoRemote(t, "nul.txt", nul)
-		expectWarnings(t, runCapturingWarnings(t, repo, absent, nil))
-	})
-
-	t.Run("git subdirectory file from a subdirectory", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initEmptyGitRepoNoRemote(t)
-		if err := os.MkdirAll(filepath.Join(repo, "a", "b"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		file := filepath.Join(repo, "a", "b", "nul.txt")
-		writeFileAt(t, filepath.Dir(file), filepath.Base(file), nul)
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-m", "binary")
-		got := runCapturingWarnings(t, filepath.Join(repo, "a"), absent, []string{"b/nul.txt"})
-		expectWarnings(t, got, file)
-	})
-
-	t.Run("git file inside a directory operand", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initEmptyGitRepoNoRemote(t)
-		if err := os.MkdirAll(filepath.Join(repo, "a", "b"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		file := filepath.Join(repo, "a", "b", "nul.txt")
-		writeFileAt(t, filepath.Dir(file), filepath.Base(file), nul)
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-m", "binary")
-		expectWarnings(t, runCapturingWarnings(t, repo, absent, []string{"a", "a/b/nul.txt"}), file)
-	})
-
-	t.Run("git match in one operand still checks the other", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initGitRepoNoRemote(t, "plain.txt", "plain words here\n")
-		writeFileAt(t, repo, "nul.txt", nul)
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-m", "binary")
-		got := runCapturingWarnings(t, repo, "plain", []string{"plain.txt", "nul.txt"})
-		expectWarnings(t, got, filepath.Join(repo, "nul.txt"))
-	})
-
-	t.Run("git two exact files", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initGitRepoNoRemote(t, "one.bin", nul)
-		writeFileAt(t, repo, "two.bin", "x")
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-m", "second")
-		got := runCapturingWarnings(t, repo, absent, []string{"one.bin", "two.bin"})
-		expectWarnings(t, got, filepath.Join(repo, "one.bin"), filepath.Join(repo, "two.bin"))
-	})
-
+	writeFileAt(t, repo, "was-binary.txt", "now plain text\n")
+	writeFileAt(t, repo, "was-text.txt", nul)
 	t.Run("git dirty text over committed binary has no warning", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initGitRepoNoRemote(t, "data.txt", nul)
-		writeFileAt(t, repo, "data.txt", "now plain text\n")
-		expectWarnings(t, runCapturingWarnings(t, repo, absent, []string{"data.txt"}))
+		expectWarnings(t, runCapturingWarnings(t, repo, absent, []string{"was-binary.txt"}))
 	})
-
 	t.Run("git dirty binary over committed text", func(t *testing.T) {
-		setTestUserCache(t)
-		repo := initGitRepoNoRemote(t, "data.txt", "committed plain text\n")
-		writeFileAt(t, repo, "data.txt", nul)
-		expectWarnings(t, runCapturingWarnings(t, repo, absent, []string{"data.txt"}), filepath.Join(repo, "data.txt"))
+		expectWarnings(t, runCapturingWarnings(t, repo, absent, []string{"was-text.txt"}), filepath.Join(repo, "was-text.txt"))
 	})
 }

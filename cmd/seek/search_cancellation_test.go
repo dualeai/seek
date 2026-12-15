@@ -50,8 +50,20 @@ func (model *cancellationTestModel) ScoresWithSemanticQuery(
 // TestRunSearchCommandLexicalModelCancellation fails the model in query
 // preparation or in scoring, with an ordinary error or with a cancellation of
 // the command. An ordinary error prints the strict lexical result. A
-// cancellation prints nothing and returns context.Canceled.
+// cancellation prints nothing and returns context.Canceled. The cases share the
+// text index of the baseline search. No build publishes vectors, so each case
+// starts from the same cache.
 func TestRunSearchCommandLexicalModelCancellation(t *testing.T) {
+	requireTools(t)
+	setTestUserCache(t)
+	t.Chdir(t.TempDir())
+	strict, relaxed := t.TempDir(), t.TempDir()
+	writeFileAt(t, strict, "strict.go", "package sample\n// alpha beta\n")
+	writeFileAt(t, relaxed, "relaxed.go", "package sample\n// alpha only\n")
+	baseline, err := seek(t, "--lexical-only", "alpha beta", strict, relaxed)
+	if err != nil || !strings.Contains(baseline, "strict.go") || strings.Contains(baseline, "relaxed.go") {
+		t.Fatalf("strict baseline: output=%q error=%v", baseline, err)
+	}
 	for _, stage := range []string{"prepare", "score"} {
 		for _, cancelled := range []bool{false, true} {
 			name := stage + "/ordinary_error"
@@ -59,17 +71,6 @@ func TestRunSearchCommandLexicalModelCancellation(t *testing.T) {
 				name = stage + "/cancelled"
 			}
 			t.Run(name, func(t *testing.T) {
-				requireTools(t)
-				setTestUserCache(t)
-				t.Chdir(t.TempDir())
-				strict, relaxed := t.TempDir(), t.TempDir()
-				writeFileAt(t, strict, "strict.go", "package sample\n// alpha beta\n")
-				writeFileAt(t, relaxed, "relaxed.go", "package sample\n// alpha only\n")
-				baseline, err := seek(t, "--lexical-only", "alpha beta", strict, relaxed)
-				if err != nil || !strings.Contains(baseline, "strict.go") || strings.Contains(baseline, "relaxed.go") {
-					t.Fatalf("strict baseline: output=%q error=%v", baseline, err)
-				}
-
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				model := observeModel(&cancellationTestModel{

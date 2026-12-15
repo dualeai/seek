@@ -88,10 +88,8 @@ func TestSemanticFileFilterIsSearchRootRelative(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
 	for _, name := range []string{"gitA", "gitB"} {
-		repo := f.GitRepo("multi/"+name, "README.md", "readme\n")
-		writeFixtureFile(t, filepath.Join(repo, "net/retry.go"), "package net\n// backs off between tries\n")
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-q", "-m", "retry")
+		writeFixtureFile(t, f.path("multi/"+name+"/net/retry.go"), "package net\n// backs off between tries\n")
+		f.GitRepo("multi/"+name, "README.md", "readme\n")
 	}
 	setTestUserCache(t)
 	t.Chdir(f.path("multi"))

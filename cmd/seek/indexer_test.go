@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -2110,23 +2109,27 @@ func TestFileReadWorkerCount(t *testing.T) {
 	}
 }
 
+// TestStreamingMemoryBounded streams 50 files of 5 MiB and samples the heap. The
+// heap must grow by less than two thirds of the 250 MiB of input. The files are
+// sparse to limit fixture I/O, so the test also counts the bytes that the
+// reader sends.
 func TestStreamingMemoryBounded(t *testing.T) {
 	dir := t.TempDir()
 	const numFiles = 50
-	const fileSize = 5 * 1024 * 1024 // 5 MB each → 250 MB total on disk
+	const fileSize = 5 * 1024 * 1024
 	const parallelism = 4
 	files := make([]string, numFiles)
 	for i := range numFiles {
 		name := fmt.Sprintf("file_%03d.go", i)
 		files[i] = name
-		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte{'A' + byte(i%26)}, fileSize), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeSparseFile(t, filepath.Join(dir, name), fileSize)
 	}
 
 	tracker := newPeakHeapTracker()
 	documents, check := streamDirtyFilesAsTextIndex(t, t.Context(), dir, files, parallelism)
+	var sent int64
 	for fc := range documents {
+		sent += int64(len(fc.content))
 		// The consumer releases the readSemaphore weight of each fileContent.
 		// In production, indexDocuments releases it when Builder.Add returns,
 		// or after Finish for a document that fills a shard of its own. The
@@ -2140,59 +2143,15 @@ func TestStreamingMemoryBounded(t *testing.T) {
 	// A buffered reader would hold all content at once; backpressure keeps
 	// streaming well under that.
 	totalContent := int64(numFiles * fileSize)
+	if sent != totalContent {
+		t.Fatalf("the reader sent %d bytes of content, want %d", sent, totalContent)
+	}
 	budget := totalContent * 2 / 3
 	t.Logf("total content: %d MB, peak heap delta: %d MB, budget: %d MB",
 		totalContent/(1024*1024), heapDelta/(1024*1024), budget/(1024*1024))
 	if heapDelta > budget {
 		t.Fatalf("heap grew by %d MB, exceeds budget of %d MB — streaming is not bounded",
 			heapDelta/(1024*1024), budget/(1024*1024))
-	}
-}
-
-func TestStreamingMemoryDoesNotScaleWithInput(t *testing.T) {
-	const fileSize = 5 * 1024 * 1024 // 5 MB per file
-	const parallelism = 4
-
-	measurePeakHeap := func(numFiles int) int64 {
-		dir := t.TempDir()
-		files := make([]string, numFiles)
-		for i := range numFiles {
-			name := fmt.Sprintf("f%d.go", i)
-			files[i] = name
-			if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte{'x'}, fileSize), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		tracker := newPeakHeapTracker()
-		documents, check := streamDirtyFilesAsTextIndex(t, t.Context(), dir, files, parallelism)
-		for fc := range documents {
-			readSemaphore.Release(fc.weight)
-		}
-		peak := tracker.stop()
-		check()
-		return peak
-	}
-
-	const smallCount = 10
-	const largeCount = 50
-	small := measurePeakHeap(smallCount) // 10 × 5MB = 50MB total
-	large := measurePeakHeap(largeCount) // 50 × 5MB = 250MB total
-
-	t.Logf("%d files (%dMB total): peak delta %d MB", smallCount, smallCount*fileSize/(1024*1024), small/(1024*1024))
-	t.Logf("%d files (%dMB total): peak delta %d MB", largeCount, largeCount*fileSize/(1024*1024), large/(1024*1024))
-
-	// 5x more input should NOT cause 5x more heap; peak usage should remain
-	// bounded by streaming backpressure rather than total corpus size.
-	// The limit is the larger of two bounds, so the test fails only when
-	// large is above both:
-	//   - scaling: 3× small
-	//   - absolute: two thirds of the total input
-	largeTotalContent := int64(largeCount * fileSize)
-	floor := largeTotalContent * 2 / 3
-	limit := max(small*3, floor)
-	if large > limit {
-		t.Fatalf("memory scales with input: 10 files=%d MB, 50 files=%d MB, limit=%d MB",
-			small/(1024*1024), large/(1024*1024), limit/(1024*1024))
 	}
 }
 

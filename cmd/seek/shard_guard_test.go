@@ -48,35 +48,32 @@ func guardShardReport(t *testing.T, dir string) (int, map[string][]string) {
 	return wrapped, contents
 }
 
-// The guard tests scale Zoekt's limits down, so they index less than 1 MiB,
-// not tens of MiB. A document above guardShardMax that Zoekt keeps fills a
-// shard of its own, and a shard file above guardShardFormatLimit counts as
-// wrapped. A random-word shard takes about 12 bytes per content byte at 128
-// KiB and about 8.5 at 512 KiB. So the 128 KiB fits.txt makes about 1.5 MiB
-// and fits. The 512 KiB wraps.txt makes about 4.3 MiB and wraps.
-const (
-	// Below deltaShardMin (1 MiB), so a delta Builder uses it as its shard
-	// target too (deltaShardMax).
-	guardShardMax         = 1 << 16 // 64 KiB
-	guardShardFormatLimit = 5 << 19 // 2.5 MiB
-)
-
-// swapGuardLimitsForTest sets shardMax and shardFormatLimit to the guard
-// test values for one test.
+// swapGuardLimitsForTest lowers Zoekt's limits for one test, so a guard test
+// indexes KiB, not GiB: shardMax to 4 KiB and shardFormatLimit to 256 KiB. A
+// document above 4 KiB that Zoekt keeps fills a shard of its own, and a shard
+// file above 256 KiB counts as wrapped. A random-word shard takes about 14
+// bytes per content byte at these sizes. So the shard of 8 KiB of text takes
+// about 118 KiB and fits. The shard of 32 KiB takes about 446 KiB and wraps.
+// Small documents keep the builds short under -race.
 func swapGuardLimitsForTest(tb testing.TB) {
 	tb.Helper()
-	swapForTest(tb, &shardMax, guardShardMax)
-	swapForTest(tb, &shardFormatLimit, guardShardFormatLimit)
+	// Below deltaShardMin (1 MiB), so a delta Builder uses it as its shard
+	// target too (deltaShardMax).
+	swapForTest(tb, &shardMax, 1<<12)
+	swapForTest(tb, &shardFormatLimit, 1<<18)
 }
 
-// guardDocs returns the documents named in order, each above guardShardMax.
-// Zoekt skips bin.dat at Add (NUL bytes), so it does not flush. Under the
-// guard limits, fits.txt fits and wraps.txt wraps.
-func guardDocs(order ...string) []fileContent {
+// guardDocs sets the guard limits for one test (swapGuardLimitsForTest) and
+// returns the documents named in order, each above shardMax. Zoekt skips
+// bin.dat at Add (NUL bytes), so it does not flush. fits.txt fits, and
+// wraps.txt wraps.
+func guardDocs(tb testing.TB, order ...string) []fileContent {
+	tb.Helper()
+	swapGuardLimitsForTest(tb)
 	documents := map[string]fileContent{
-		"bin.dat":   {name: "bin.dat", content: make([]byte, 1<<17)},
-		"fits.txt":  {name: "fits.txt", content: randomWordText(3, 1<<17, "guard_fits_needle")},
-		"wraps.txt": {name: "wraps.txt", content: randomWordText(4, 1<<19, "guard_wraps_needle")},
+		"bin.dat":   {name: "bin.dat", content: make([]byte, 1<<13)},
+		"fits.txt":  {name: "fits.txt", content: randomWordText(3, 1<<13, "guard_fits_needle")},
+		"wraps.txt": {name: "wraps.txt", content: randomWordText(4, 1<<15, "guard_wraps_needle")},
 	}
 	docs := make([]fileContent, len(order))
 	for i, name := range order {
@@ -136,12 +133,11 @@ func TestGuardWrappedShards_SkippedDocumentDoesNotShiftMapping(t *testing.T) {
 			return err
 		},
 	}
-	swapGuardLimitsForTest(t)
 	for name, order := range orders {
 		for builderName, build := range builders {
 			t.Run(name+"/"+builderName, func(t *testing.T) {
 				dir := t.TempDir()
-				if err := build(dir, guardDocs(order...)); err != nil {
+				if err := build(dir, guardDocs(t, order...)); err != nil {
 					t.Fatal(err)
 				}
 				expectGuardedShards(t, dir)
