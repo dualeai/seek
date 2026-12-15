@@ -359,6 +359,20 @@ for arg do
 done
 `
 
+// gitShimHold is the shell function seek_test_hold of the Git shim prelude:
+// seek_test_hold MARKER LATE waits until MARKER exists, for 60 rounds of 1 s.
+// If MARKER does not exist after the last round, it makes LATE. So the test
+// fails with a message and does not hang.
+const gitShimHold = `seek_test_hold() {
+  rounds=0
+  while [ ! -e "$1" ] && [ "$rounds" -lt 60 ]; do
+    rounds=$((rounds + 1))
+    sleep 1
+  done
+  [ -e "$1" ] || touch "$2"
+}
+`
+
 // addTestSubmodule adds the repository source as a submodule at rel in parent
 // and commits it.
 func addTestSubmodule(t testing.TB, parent, source, rel string) {
@@ -368,8 +382,8 @@ func addTestSubmodule(t testing.TB, parent, source, rel string) {
 }
 
 // installGitShim puts a git script first on PATH until the test ends. The
-// script runs gitShimSubcommand, then body. SEEK_TEST_REAL_GIT names the real
-// Git, so body can pass a call on to it.
+// script runs gitShimSubcommand, defines gitShimHold, then runs body.
+// SEEK_TEST_REAL_GIT names the real Git, so body can pass a call on to it.
 func installGitShim(t *testing.T, body string) {
 	t.Helper()
 	realGit, err := exec.LookPath("git")
@@ -377,7 +391,7 @@ func installGitShim(t *testing.T, body string) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	writeExecutable(t, filepath.Join(dir, "git"), "#!/bin/sh\n"+gitShimSubcommand+body)
+	writeExecutable(t, filepath.Join(dir, "git"), "#!/bin/sh\n"+gitShimSubcommand+gitShimHold+body)
 	t.Setenv("SEEK_TEST_REAL_GIT", realGit)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

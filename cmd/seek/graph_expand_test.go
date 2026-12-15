@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -539,6 +540,120 @@ func TestGraphGitProcessCountCold(t *testing.T) {
 				if n := strings.Count(string(data), command); n != nodes {
 					t.Fatalf("%q ran %d times for %d Git nodes:\n%s", command, n, nodes, data)
 				}
+			}
+		})
+	}
+}
+
+// TestGraphChildJoinsAtParentListingEnd expands the graph of a parent
+// repository with submodules. A Git shim holds the parent's git status until a
+// child's git status ran (60 s at most). So a child that waits for the
+// parent's git status fails the test. A child of a parent whose git status
+// fails stays a node. A submodule outside the scope of the seed gets no
+// capture. With one slot and no hold, the expansion ends.
+func TestGraphChildJoinsAtParentListingEnd(t *testing.T) {
+	requireTools(t)
+	const marker = "zqlistingendmarker"
+	const shim = `dir=$(pwd -P)
+case "$subcommand $dir" in
+"status "*/sub)
+  if [ "$SEEK_TEST_CHILD_FAILS" = 1 ]; then
+    touch "$SEEK_TEST_CHILD_RAN"
+    echo forced-child-status-failure >&2
+    exit 43
+  fi
+  "$SEEK_TEST_REAL_GIT" "$@"
+  code=$?
+  touch "$SEEK_TEST_CHILD_RAN"
+  exit "$code"
+  ;;
+"status "*/parent)
+  if [ "$SEEK_TEST_HOLD" = 1 ]; then
+    seek_test_hold "$SEEK_TEST_CHILD_RAN" "$SEEK_TEST_LATE"
+  fi
+  if [ "$SEEK_TEST_PARENT_FAILS" = 1 ]; then
+    echo forced-parent-status-failure >&2
+    exit 42
+  fi
+  ;;
+esac
+exec "$SEEK_TEST_REAL_GIT" "$@"
+`
+	flag := func(on bool) string {
+		if on {
+			return "1"
+		}
+		return ""
+	}
+	for _, tc := range []struct {
+		name                    string
+		subs                    []string
+		operand                 string // below the parent; "" is its root
+		childFails, parentFails bool
+		oneSlot                 bool     // GOMAXPROCS=1 and no hold
+		roots                   []string // below the fixture root
+		warning                 string   // text of the one warning; "" for none
+		statuses                int      // git status runs that reach Git
+	}{
+		{name: "healthy child", subs: []string{"sub"}, roots: []string{"parent", "parent/sub"}, statuses: 2},
+		{name: "failed child", subs: []string{"sub"}, childFails: true, roots: []string{"parent"}, warning: "forced-child-status-failure", statuses: 1},
+		{name: "parent status fails", subs: []string{"sub"}, parentFails: true, roots: []string{"parent/sub"}, warning: "forced-parent-status-failure", statuses: 1},
+		{name: "scoped seed", subs: []string{"libs/sub", "other/sub"}, operand: "libs", roots: []string{"parent", "parent/libs/sub"}, statuses: 2},
+		{name: "one slot", subs: []string{"sub"}, oneSlot: true, roots: []string{"parent", "parent/sub"}, statuses: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGraphFixture(t)
+			parent := f.graphRepo("parent", "p.txt", marker)
+			for i, sub := range tc.subs {
+				addTestSubmodule(t, parent, f.graphRepo(fmt.Sprintf("source%d", i), "c.txt", marker), sub)
+			}
+			setTestUserCache(t)
+			marks := t.TempDir()
+			late, trace := filepath.Join(marks, "late"), filepath.Join(marks, "trace")
+			t.Setenv("SEEK_TEST_CHILD_RAN", filepath.Join(marks, "child-ran"))
+			t.Setenv("SEEK_TEST_LATE", late)
+			t.Setenv("SEEK_TEST_HOLD", flag(!tc.oneSlot))
+			t.Setenv("SEEK_TEST_CHILD_FAILS", flag(tc.childFails))
+			t.Setenv("SEEK_TEST_PARENT_FAILS", flag(tc.parentFails))
+			t.Setenv("GIT_TRACE", trace)
+			installGitShim(t, shim)
+			defer goroutineLeakGuard(t)()
+			if tc.oneSlot {
+				prev := runtime.GOMAXPROCS(1)
+				defer runtime.GOMAXPROCS(prev)
+			}
+			logs := captureTestLogs(t, slog.LevelWarn)
+			plans, err := planCorpora(t.Context(), []string{filepath.Join(parent, tc.operand)})
+			if _, statErr := os.Stat(late); statErr == nil {
+				t.Fatal("the parent's git status ended before the child's git status ran: the child did not join at the parent's git ls-files end")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := canonicalCorpusPath(f.root)
+			var roots []string
+			for _, plan := range plans {
+				rel, _ := filepath.Rel(root, plan.root)
+				roots = append(roots, filepath.ToSlash(rel))
+			}
+			if !slices.Equal(roots, tc.roots) {
+				t.Fatalf("roots=%q, want %q", roots, tc.roots)
+			}
+			records := logs.Records()
+			if tc.warning == "" && len(records) != 0 || tc.warning != "" && (len(records) != 1 || !logsMention(records, tc.warning)) {
+				t.Fatalf("warnings=%v, want one that names %q (or none)", records, tc.warning)
+			}
+			data, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// "status --porcelain" also matches a recursive status into a
+			// submodule (--porcelain=2), which must not run.
+			if n := strings.Count(string(data), "ls-files -z --stage"); n != 2 {
+				t.Fatalf("ls-files ran %d times, want 2 (no second capture, none out of scope):\n%s", n, data)
+			}
+			if n := strings.Count(string(data), "status --porcelain"); n != tc.statuses {
+				t.Fatalf("status ran %d times, want %d:\n%s", n, tc.statuses, data)
 			}
 		})
 	}

@@ -29,9 +29,10 @@ type externalGitRoot struct {
 	// operands are the canonical paths that the search covers.
 	operands []gitScopeOperand
 	// state and children are the node capture: its git status, and the
-	// nested repositories that git status and git ls-files listed. They hold
-	// data only when captured is true. A node that the expansion did not
-	// capture failed, and has no plan.
+	// nested repositories that git status and git ls-files listed. children
+	// holds the gitlinks of git ls-files once it ends, and all children once
+	// captured is true. state holds data only when captured is true. A node
+	// that the expansion did not capture failed, and has no plan.
 	state    repoState
 	children []string
 	// emitted holds the children that childrenInScope already returned.

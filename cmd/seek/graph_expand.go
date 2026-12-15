@@ -43,7 +43,8 @@ import (
 // names the Git directory of another work tree (foreignGitDir) also makes a
 // failed node. A failed node gives one warning, and no other node indexes its
 // files. A stray `.git` entry that names no repository (strayGitEntry) is not
-// a boundary. No walk indexes a `.git` entry.
+// a boundary. No walk indexes a `.git` entry. A child that git ls-files lists
+// stays a node when the git status of its parent fails (expandGitNode).
 
 // graphExpansion holds the nodes that the expansion found. Every task runs on
 // one errgroup; slots bounds the tasks that run Git or walk at the same time.
@@ -154,25 +155,72 @@ func (x *graphExpansion) addGitNode(paths gitPaths, operands []gitScopeOperand) 
 	}
 }
 
-// expandGitNode captures a Git node and adds the nested repositories inside
-// its scope.
+// expandGitNode captures a Git node with one git status and one git ls-files.
+// Then it adds the nested repositories inside its scope. They are the "? dir/"
+// entries and changed gitlinks of git status, and the gitlinks of git
+// ls-files. git ls-files only reads the index, so it runs while git status
+// runs. A refresh of the index by git status changes no entry that git
+// ls-files lists.
+//
+// The gitlinks join the graph when git ls-files ends. git status walks the
+// untracked files and takes most of the capture time. So the capture of a
+// child runs while the git status of its parent runs. A child that joined
+// stays a node when the git status of its parent fails, and gives its own
+// warnings.
+//
+// This task builds the git ls-files command before git status starts. The
+// build reads the repository config, so git status then finds the config in
+// the memo (readRepoGitConfig). The git ls-files task takes no slot: this task
+// holds a slot and waits for it. It is a group task, so the group counts it
+// while it starts the tasks of the children.
 func (x *graphExpansion) expandGitNode(node *externalGitRoot) error {
-	state, children, err := captureGitNode(x.ctx, node.paths)
-	x.mu.Lock()
-	if err == nil {
-		node.state = state
-		node.children = children
-		node.captured = true
+	root := canonicalCorpusPath(node.paths.RepoDir)
+	cmd := newGitCommand(x.ctx, node.paths.RepoDir, "ls-files", "-z", "--stage")
+	listed := make(chan error, 1)
+	x.group.Go(func() error {
+		out, err := gitOutput(x.ctx, cmd, "git ls-files")
+		if err == nil {
+			var gitlinks []string
+			for record := range strings.SplitSeq(string(out), "\x00") {
+				if _, rel, ok := strings.Cut(record, "\t"); ok && rel != "" && strings.HasPrefix(record, gitlinkMode+" ") {
+					gitlinks = append(gitlinks, filepath.Join(root, filepath.FromSlash(rel)))
+				}
+			}
+			x.addChildren(node, root, func() { node.children = append(node.children, gitlinks...) })
+		}
+		listed <- err
+		// The node gets the error: a failed node must not cancel the group.
+		return nil
+	})
+	state, err := gitRepoStateIn(x.ctx, node.paths.RepoDir)
+	// When both commands fail, the node reports the git status error.
+	if listErr := <-listed; err == nil {
+		err = listErr
 	}
-	inScope := node.childrenInScope()
-	x.mu.Unlock()
 	if err != nil {
 		return x.nodeError(node.paths.RepoDir, node.paths.RepoDir, gitNodeError(node.paths, err))
 	}
-	for _, child := range inScope {
-		x.addGitChild(canonicalCorpusPath(node.paths.RepoDir), child)
-	}
+	x.addChildren(node, root, func() {
+		node.state, node.captured = state, true
+		for _, rel := range state.Children {
+			if rel != "" {
+				node.children = append(node.children, filepath.Join(root, filepath.FromSlash(rel)))
+			}
+		}
+	})
 	return nil
+}
+
+// addChildren runs update under the expansion lock. Then it adds the children
+// of node inside its scope that it did not add before (childrenInScope).
+func (x *graphExpansion) addChildren(node *externalGitRoot, root string, update func()) {
+	x.mu.Lock()
+	update()
+	inScope := node.childrenInScope()
+	x.mu.Unlock()
+	for _, child := range inScope {
+		x.addGitChild(root, child)
+	}
 }
 
 // gitNodeError gives a capture failure the same context as an index failure:
@@ -325,13 +373,10 @@ func pathHolders(path string) []string {
 	return holders
 }
 
-// childrenInScope returns the captured children inside the operands of node
-// that it did not return before, so the expansion adds each child once. The
-// caller holds the expansion lock.
+// childrenInScope returns the known children inside the operands of node that
+// it did not return before. So the expansion adds each child once, also a
+// child that node.children holds twice. The caller holds the expansion lock.
 func (node *externalGitRoot) childrenInScope() []string {
-	if !node.captured {
-		return nil
-	}
 	var out []string
 	for _, child := range node.children {
 		if _, done := node.emitted[child]; done {
@@ -346,56 +391,6 @@ func (node *externalGitRoot) childrenInScope() []string {
 		}
 	}
 	return out
-}
-
-// captureGitNode runs one git status and one git ls-files for a Git node. It
-// returns the status and the directories of the nested repositories: the
-// "? dir/" entries and changed gitlinks of git status, and the gitlinks of git
-// ls-files. git ls-files only reads the index, so it runs while git status
-// runs. A refresh of the index by git status changes no entry that git
-// ls-files lists.
-func captureGitNode(ctx context.Context, paths gitPaths) (repoState, []string, error) {
-	cmd := newGitCommand(ctx, paths.RepoDir, "ls-files", "-z", "--stage")
-	type listing struct {
-		out []byte
-		err error
-	}
-	listed := make(chan listing, 1)
-	go func() {
-		out, err := gitOutput(ctx, cmd, "git ls-files")
-		listed <- listing{out, err}
-	}()
-	state, err := gitRepoStateIn(ctx, paths.RepoDir)
-	list := <-listed
-	if err != nil {
-		return repoState{}, nil, err
-	}
-	out, err := list.out, list.err
-	if err != nil {
-		return repoState{}, nil, err
-	}
-	root := canonicalCorpusPath(paths.RepoDir)
-	seen := make(map[string]struct{})
-	var children []string
-	add := func(rel string) {
-		if _, ok := seen[rel]; ok || rel == "" {
-			return
-		}
-		seen[rel] = struct{}{}
-		children = append(children, filepath.Join(root, filepath.FromSlash(rel)))
-	}
-	for _, rel := range state.Children {
-		add(rel)
-	}
-	for record := range strings.SplitSeq(string(out), "\x00") {
-		if !strings.HasPrefix(record, gitlinkMode+" ") {
-			continue
-		}
-		if _, rel, ok := strings.Cut(record, "\t"); ok {
-			add(rel)
-		}
-	}
-	return state, children, nil
 }
 
 // classifyGitDir decides whether dir, which holds a `.git` entry, is the root
