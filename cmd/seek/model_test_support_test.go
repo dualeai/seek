@@ -138,12 +138,12 @@ type observedScore struct {
 
 // observedModel passes every call to its model and records the call. Each
 // stage method counts the call and records its input before it does more, so
-// a test sees the input of a call that fails. Then the embed and score stages
-// run the hook of the stage if the test set one. A hook error that is not nil
-// is the result of the stage, and the model does not run. A hook can also act
-// during the call, for example edit a file, and return nil. The wrapper
-// changes no input and no result, so the inner model can be the real model
-// (sharedModel(t)) or a test model. Set the hooks before the search starts.
+// a test sees the input of a call that fails. Then the embed stage runs the
+// embed hook if the test set one. A hook error that is not nil is the result
+// of the stage, and the model does not run. The hook can also act during the
+// call, for example edit a file, and return nil. The wrapper changes no input
+// and no result, so the inner model can be the real model (sharedModel(t)) or
+// a test model. Set the hook before the search starts.
 //
 // Close counts the call and does nothing more, so the test controls the life
 // of the inner model. Each command closes its model at its end, and a test
@@ -154,7 +154,6 @@ type observedModel struct {
 	starts, prepares, embeds, scores, closes atomic.Int32
 
 	embed func(ctx context.Context, units []semanticUnit) error
-	score func(ctx context.Context, documents []rerankDocument) error
 
 	mu sync.Mutex
 	// queries holds the text of each prepared query. units holds a copy of
@@ -221,11 +220,6 @@ func (o *observedModel) ScoresWithSemanticQuery(
 		o.scored = append(o.scored, observedScore{document: document, score: float32(math.NaN())})
 	}
 	o.mu.Unlock()
-	if o.score != nil {
-		if err := o.score(ctx, documents); err != nil {
-			return nil, err
-		}
-	}
 	scores, err := o.semanticModel.ScoresWithSemanticQuery(ctx, prepared, documents)
 	if err == nil && len(scores) == len(documents) {
 		o.mu.Lock()
@@ -504,12 +498,11 @@ func printedFiles(output string) []string {
 func TestPrintedResultsReadsSearchOutput(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
-	repo := f.GitRepo("tree/repo", "README.md", "readme\n")
+	repo := f.path("tree/repo")
 	writeFixtureFile(t, filepath.Join(repo, "net", "retry file.go"), "package net\n// zqparse zqmark retry\n")
 	writeFixtureFile(t, filepath.Join(repo, "copy a.txt"), "zqparse zqmark copy\n")
 	writeFixtureFile(t, filepath.Join(repo, "copy b.txt"), "zqparse zqmark copy\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "parse")
+	f.GitRepo("tree/repo", "README.md", "readme\n") // commits the files above too
 	writeFixtureFile(t, filepath.Join(repo, "new file.go"), "package repo\n// zqparse zqmark new\n")
 	loose := f.path("tree/loose")
 	writeFixtureFile(t, filepath.Join(loose, "graph (v1).gv"), "digraph g {\n  // zqparse zqmark graph\n  a -> b\n}\n")

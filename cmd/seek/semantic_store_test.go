@@ -746,12 +746,14 @@ func TestExactSemanticSearchStableOrder(t *testing.T) {
 // TestExactSemanticSearchParallelMatchesSerialExpected scores 2,048 rows with
 // one query token. A worker takes 512 row-token pairs, so GOMAXPROCS 4 gives
 // four workers of 512 rows. Row 600 of the second worker scores below row
-// 1,024 of the third: the merge must sort the hits of all workers.
+// 1,024 of the third: the merge must sort the hits of all workers. Row 1,024 is
+// also the first row of its worker, so a split that loses a row fails. Each scan
+// runs with no row list, and with a list of every row as a filtered scan has.
 func TestExactSemanticSearchParallelMatchesSerialExpected(t *testing.T) {
 	vectors := make([]semanticFineF16Vectors, 2_048)
-	defaultVector := semanticVector{2: 1}
+	other := testSemanticStoredFineVectors(semanticVector{2: 1})
 	for row := range vectors {
-		vectors[row] = testSemanticStoredFineVectors(defaultVector)
+		vectors[row] = other
 	}
 	best := semanticVector{0: 1}
 	vectors[17] = testSemanticStoredFineVectors(best)
@@ -769,23 +771,25 @@ func TestExactSemanticSearchParallelMatchesSerialExpected(t *testing.T) {
 		{row: 2_047, score: half},
 	}
 
-	// The floor drops the 2,044 rows that score 0.
-	previous := runtime.GOMAXPROCS(1)
+	every := make([]uint64, len(vectors))
+	for row := range every {
+		every[row] = uint64(row)
+	}
+
+	previous := runtime.GOMAXPROCS(0)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	serial, err := exactSemanticSearch(t.Context(), vectors, query, nil, half)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtime.GOMAXPROCS(4)
-	parallel, err := exactSemanticSearch(t.Context(), vectors, query, nil, half)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(serial, want) {
-		t.Fatalf("serial hits=%+v, want %+v", serial, want)
-	}
-	if !reflect.DeepEqual(parallel, want) {
-		t.Fatalf("parallel hits=%+v, want %+v", parallel, want)
+	for _, workers := range []int{1, 4} {
+		runtime.GOMAXPROCS(workers)
+		for _, rows := range [][]uint64{nil, every} {
+			// The floor drops the 2,044 rows that score 0.
+			hits, err := exactSemanticSearch(t.Context(), vectors, query, rows, half)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(hits, want) {
+				t.Fatalf("%d workers, %d listed rows: hits=%+v, want %+v", workers, len(rows), hits, want)
+			}
+		}
 	}
 }
 

@@ -103,10 +103,9 @@ func TestDamagedVectorRowsAreRepairedOnce(t *testing.T) {
 				operands = []string{folder}
 				t.Chdir(t.TempDir())
 			} else {
-				repo := initGitRepo(t, "strict.go", "package sample\n// alpha beta\n")
+				repo := t.TempDir()
 				writeFileAt(t, repo, "semantic.go", "package sample\n// dispatches a request\n")
-				gitRunIn(t, repo, "add", ".")
-				gitRunIn(t, repo, "commit", "-q", "-m", "semantic")
+				initGitRepoNoRemoteAt(t, repo, "strict.go", "package sample\n// alpha beta\n")
 				t.Chdir(repo)
 			}
 			logs := captureTestLogs(t, slog.LevelWarn)
@@ -249,11 +248,11 @@ func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	}
 }
 
-// TestFileOfHalfTheShardFormatGetsNoVectorRows builds a folder under scaled
-// guard limits (a 2.5 MiB shard format). A shard takes at least 2 bytes for
-// each byte of content, so the shard of a 1.5 MiB file always passes the
+// TestFileOfHalfTheShardFormatGetsNoVectorRows builds a folder under the guard
+// test limits (a 256 KiB shard format). A shard takes at least 2 bytes for
+// each byte of content, so the shard of a 160 KiB file always passes the
 // format. The shard guard then keeps the file by name only, and the vector
-// build embeds none of it. A 512 KiB file gets its rows.
+// build embeds none of it. A 32 KiB file gets its rows.
 func TestFileOfHalfTheShardFormatGetsNoVectorRows(t *testing.T) {
 	requireTools(t)
 	swapGuardLimitsForTest(t)
@@ -262,8 +261,8 @@ func TestFileOfHalfTheShardFormatGetsNoVectorRows(t *testing.T) {
 	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\n// alpha beta\n")
 	line := "// dispatches a request\n"
-	writeFileAt(t, folder, "large.go", strings.Repeat(line, (3<<19)/len(line)+1))
-	writeFileAt(t, folder, "small.go", strings.Repeat(line, (1<<19)/len(line)))
+	writeFileAt(t, folder, "large.go", strings.Repeat(line, (5<<15)/len(line)+1))
+	writeFileAt(t, folder, "small.go", strings.Repeat(line, (1<<15)/len(line)))
 	output, scorer, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatalf("err=%v output:\n%s", err, output)

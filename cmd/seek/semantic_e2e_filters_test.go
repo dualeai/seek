@@ -351,14 +351,21 @@ func TestE2EFilterPathFilters(t *testing.T) {
 //   - an unknown prefix;
 //   - a plain OR;
 //   - a token with no letter or digit;
-//   - parentheses.
+//   - parentheses;
+//   - 130 words, which the model reads once, whole and in order.
 //
 // Each query takes the vector route on every node kind. The model reads the
-// hand-written text. With a model that accepts every row, the results are the
-// files that the filters keep.
+// hand-written text, with no filter text. With a model that accepts every row,
+// the results are the files that the filters keep. The test proves nothing
+// about how a long real query ranks files.
 func TestE2EFilterDescriptionAtomsReachTheModel(t *testing.T) {
 	requireTools(t)
 	e2eFilterPathTree(t)
+	words := make([]string, 130)
+	for index := range words {
+		words[index] = fmt.Sprintf("zqw%03d", index)
+	}
+	long := strings.Join(words, " ")
 	cases := []struct {
 		query string
 		model string
@@ -384,9 +391,14 @@ func TestE2EFilterDescriptionAtomsReachTheModel(t *testing.T) {
 		{"zqalpha zqbeta .", "zqalpha zqbeta", e2eFilterPathLive},
 		{`zqalpha zqbeta \.`, "zqalpha zqbeta", e2eFilterPathLive},
 		{"(zqalpha zqbeta) -file:_test", "zqalpha zqbeta", []string{"clean.go", "new.py", "loose.go", "other.go", "zqbare"}},
+		{long + " -file:_test", long, []string{"clean.go", "new.py", "loose.go", "other.go", "zqbare"}},
 	}
 	for index, test := range cases {
-		t.Run(test.query, func(t *testing.T) {
+		name := test.query
+		if test.model == long {
+			name = "130 words"
+		}
+		t.Run(name, func(t *testing.T) {
 			run := e2eFilterSearch(t, test.query, ".")
 			if run.err != nil {
 				t.Fatalf("%v\n%s", run.err, run.output)
@@ -528,38 +540,6 @@ func e2eFilterSemanticDirs(t *testing.T, root string) []string {
 		t.Fatal(err)
 	}
 	return dirs
-}
-
-// TestE2EFilterLongQueryKeepsEveryTerm runs a description of 130 words with a
-// -file: filter. The model reads the 130 words once, in order, with no filter
-// text. With a model that accepts every row, the results are the files that
-// the filter keeps, on every node kind. The test proves that a long
-// description reaches the model whole and that its filters stay out. It
-// proves nothing about how a long real query ranks files.
-func TestE2EFilterLongQueryKeepsEveryTerm(t *testing.T) {
-	requireTools(t)
-	e2eFilterPathTree(t)
-	words := make([]string, 130)
-	for index := range words {
-		words[index] = fmt.Sprintf("zqw%03d", index)
-	}
-	description := strings.Join(words, " ")
-	run := e2eFilterSearch(t, description+" -file:_test", ".")
-	if run.err != nil {
-		t.Fatalf("%v\n%s", run.err, run.output)
-	}
-	if got := run.modelQueries(); len(got) != 1 || got[0] != description {
-		t.Fatalf("the model read %q, want the 130 words", got)
-	}
-	want := []string{"clean.go", "loose.go", "new.py", "other.go", "zqbare"}
-	if got := e2eFilterNames(run.output); !slices.Equal(got, want) {
-		t.Fatalf("vector search printed %v, want %v:\n%s", got, want, run.output)
-	}
-	for _, name := range run.scoredNames() {
-		if !slices.Contains(want, name) {
-			t.Fatalf("the model scored %s, which -file:_test drops", name)
-		}
-	}
 }
 
 // TestE2EFilterTypeFilePrintsNamesOnly runs descriptions with type:file and

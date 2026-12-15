@@ -376,30 +376,36 @@ func e2eRouteBulk(pkg string, file, funcs int) string {
 // tree/repo. Each small file is one row. Every file holds zqrow for the text
 // oracle and the version mark zqv1. The rows come in path order:
 //
-//	README.md             1 row
-//	dense/d000-d299.py  300 Python rows
-//	few/extra.go          1 Go row
-//	few/f00.go-f19.go    20 Go rows
-//	filler/g0.go-g3.go 1808 Go rows (452 in each file)
-//	tools/t0.rb-t7.rb     8 Ruby rows
+//	README.md            1 row
+//	dense/d00-d11.py    12 Python rows
+//	few/extra.go         1 Go row
+//	few/f00.go-f11.go   12 Go rows
+//	filler/g0.go-g1.go 604 Go rows (302 in each file)
+//	tools/t0.rb-t3.rb    4 Ruby rows
+//
+// The test model gives a query two tokens, and a scan worker takes 512
+// row-token pairs (exactSemanticRowSelection). So with the filler rows, two
+// workers share the row list of a filtered scan. The tests of this fixture do
+// not check the filler rows. A row that the split loses fails
+// TestExactSemanticSearchParallelMatchesSerialExpected.
 func e2eRouteRepo(t *testing.T, f *graphFixture) string {
 	t.Helper()
 	repo := f.GitRepo("tree/repo", "README.md", "zqrow readme zqv1\n")
-	for index := range 20 {
+	for index := range 12 {
 		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("few/f%02d.go", index)),
 			fmt.Sprintf("package few\n// zqrow few %02d zqv1\n", index))
 	}
 	writeFixtureFile(t, filepath.Join(repo, "few/extra.go"), "package few\n// zqrow few extra zqv1\n")
-	for index := range 300 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("dense/d%03d.py", index)),
-			fmt.Sprintf("# zqrow dense %03d zqv1\n", index))
+	for index := range 12 {
+		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("dense/d%02d.py", index)),
+			fmt.Sprintf("# zqrow dense %02d zqv1\n", index))
 	}
-	for index := range 8 {
+	for index := range 4 {
 		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("tools/t%d.rb", index)),
 			fmt.Sprintf("# zqrow tool %d zqv1\n", index))
 	}
-	for index := range 4 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("filler/g%d.go", index)), e2eRouteBulk("filler", index, 450))
+	for index := range 2 {
+		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("filler/g%d.go", index)), e2eRouteBulk("filler", index, 300))
 	}
 	gitRunIn(t, repo, "add", ".")
 	gitRunIn(t, repo, "commit", "-q", "-m", "routes")
@@ -415,10 +421,10 @@ type e2eRouteRepoFiles struct {
 // newE2ERouteRepoFiles returns the files that e2eRouteRepo commits.
 func newE2ERouteRepoFiles() e2eRouteRepoFiles {
 	return e2eRouteRepoFiles{
-		dense:  e2eRouteFiles("dense/d%03d.py", 0, 299),
-		few:    slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 0, 19)),
-		filler: e2eRouteFiles("filler/g%d.go", 0, 3),
-		tools:  e2eRouteFiles("tools/t%d.rb", 0, 7),
+		dense:  e2eRouteFiles("dense/d%02d.py", 0, 11),
+		few:    slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 0, 11)),
+		filler: e2eRouteFiles("filler/g%d.go", 0, 1),
+		tools:  e2eRouteFiles("tools/t%d.rb", 0, 3),
 	}
 }
 
@@ -453,7 +459,7 @@ func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
 	notFew := slices.Concat([]string{"README.md"}, files.dense, files.filler, files.tools)
 	// -file:f0 drops few/f00.go to few/f09.go, and no filler file.
-	fewNoF0 := slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 10, 19))
+	fewNoF0 := slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 10, 11))
 	looseFiles := e2eRouteJoin(loose, slices.Concat([]string{"extra.go"}, e2eRouteFiles("l%d.go", 0, 5))...)
 	cases := []e2eRouteCase{
 		{"file/filtered-exact", "file:few/", []string{repo}, []string{"filtered-exact"}, at(files.few)},
@@ -528,15 +534,15 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(repo, "few/f02.go"), "package few\n// zqrow few 02 zqv2\n")
 	writeFixtureFile(t, filepath.Join(repo, "few/extra.go"), "package few\n// zqrow few extra zqv2\n")
 	writeFixtureFile(t, filepath.Join(repo, "few/u00.go"), "package few\n// zqrow few untracked zqv2\n")
-	writeFixtureFile(t, filepath.Join(repo, "tools/t8.rb"), "# zqrow tool untracked zqv2\n")
+	writeFixtureFile(t, filepath.Join(repo, "tools/t4.rb"), "# zqrow tool untracked zqv2\n")
 	edited := []string{"few/f00.go", "few/f02.go", "few/extra.go"}
 	gone := []string{"few/f01.go"}
 	// The work tree now has no few/f01.go, and it has few/u00.go and
-	// tools/t8.rb.
+	// tools/t4.rb.
 	files := newE2ERouteRepoFiles()
 	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
-	few := slices.Concat([]string{"few/extra.go", "few/f00.go"}, e2eRouteFiles("few/f%02d.go", 2, 19), []string{"few/u00.go"})
-	tools := e2eRouteFiles("tools/t%d.rb", 0, 8)
+	few := slices.Concat([]string{"few/extra.go", "few/f00.go"}, e2eRouteFiles("few/f%02d.go", 2, 11), []string{"few/u00.go"})
+	tools := e2eRouteFiles("tools/t%d.rb", 0, 4)
 	tree := slices.Concat([]string{"README.md"}, files.dense, few, files.filler, tools)
 	check := func(t *testing.T, test e2eRouteCase) e2eRouteRun {
 		t.Helper()
@@ -561,7 +567,7 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 		return run
 	}
 
-	// Four committed files are dirty: 2,134 base rows stay.
+	// Four committed files are dirty: 630 base rows stay.
 	for index, test := range []e2eRouteCase{
 		{"few-dirty/filtered-exact", "", []string{repo}, []string{"filtered-exact"}, at(tree)},
 		{"few-dirty-and-file/filtered-exact", "file:few/", []string{repo}, []string{"filtered-exact"}, at(few)},
@@ -606,11 +612,10 @@ func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 	fold := f.path("tree/fold")
 	writeFixtureFile(t, filepath.Join(fold, "radius/in.go"), "package radius\n// "+inside+" inside\n")
 	writeFixtureFile(t, filepath.Join(fold, "radius/out.go"), "package radius\n// "+outside+" outside\n")
-	writeFixtureFile(t, filepath.Join(fold, "filler/big.go"), e2eRouteBulk("filler", 0, 300))
+	writeFixtureFile(t, filepath.Join(fold, "filler/big.go"), e2eRouteBulk("filler", 0, 4))
 	repo := f.GitRepo("tree/repo", "README.md", "readme\n")
 	writeFixtureFile(t, filepath.Join(repo, "radius/cin.go"), "package radius\n// "+inside+" committed inside\n")
 	writeFixtureFile(t, filepath.Join(repo, "radius/cout.go"), "package radius\n// "+outside+" committed outside\n")
-	writeFixtureFile(t, filepath.Join(repo, "filler/big.go"), e2eRouteBulk("filler", 1, 300))
 	gitRunIn(t, repo, "add", ".")
 	gitRunIn(t, repo, "commit", "-q", "-m", "radius")
 	writeFixtureFile(t, filepath.Join(repo, "radius/uin.go"), "package radius\n// "+inside+" untracked inside\n")
@@ -664,6 +669,10 @@ func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 // no other file. A two-word description has one window, and on the
 // filtered-exact route it returns both kinds. The test chooses the cosines;
 // only the window count comes from the tokenizer.
+//
+// Each w file is one row. W is 5 with the bundled tokenizer, so the 321 rows are
+// enough work for three scan workers (exactSemanticRowSelection). So the search
+// with no filter also shows a row that the split between the workers loses.
 func TestE2ERouteLongQueryWindowsOnEveryRoute(t *testing.T) {
 	requireTools(t)
 	model := newE2ERouteModel(t)

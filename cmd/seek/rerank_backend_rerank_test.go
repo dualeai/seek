@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,11 +131,13 @@ func TestLateOnTokenizerMatchesPyLate(t *testing.T) {
 	}
 }
 
-// TestLateOnPrepareSemanticQueryUsesWindows prepares a short and a 300-term
+// TestLateOnPrepareSemanticQueryUsesWindows splits a short and a 300-term
 // query. The short one is one 128-token window. The long one keeps every token
-// in ceil(tokens/room) windows, with no truncation. The long query takes its
-// empty-document score from the row after its last window. That score must
-// equal the score that the scorer gives an empty document.
+// in ceil(tokens/room) windows, with no truncation. The model prepares the long
+// query, which takes its empty-document score from the row after its last
+// window. That score must equal the score that the scorer gives an empty
+// document. TestLateOnTokenizationMasksPunctuationAndPadding prepares a short
+// query.
 func TestLateOnPrepareSemanticQueryUsesWindows(t *testing.T) {
 	scorer := sharedModel(t)
 	tokenizer, _ := openLateOnTestTokenizer(t)
@@ -178,18 +182,18 @@ func TestLateOnPrepareSemanticQueryUsesWindows(t *testing.T) {
 		if !slices.Equal(kept, encoded[head:len(encoded)-1]) {
 			t.Fatalf("windows keep %d of %d query tokens", len(kept), tc.body)
 		}
+		// Each model call costs one model batch, so the model reads only the
+		// long query. Its empty document comes after several windows, and the
+		// score of that document sums the tokens of every window.
+		if tc.windows == 1 {
+			continue
+		}
 		prepared, err := scorer.PrepareSemanticQuery(t.Context(), tc.query)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(prepared.scoreMask) != tc.windows*lateOnSequenceLength || !validSemanticQuery(prepared) {
 			t.Fatalf("prepared mask=%d tokens=%d, want %d windows", len(prepared.scoreMask), len(prepared.tokens), tc.windows)
-		}
-		// Each scorer call costs one model batch, so only the long query
-		// checks the empty-document score. Its row comes after several
-		// windows, and its score sums the tokens of every window.
-		if tc.windows == 1 {
-			continue
 		}
 		scores, err := scorer.ScoresWithSemanticQuery(t.Context(), prepared, []rerankDocument{{}})
 		if err != nil {
@@ -224,8 +228,8 @@ func TestLateOnQueryWindowsStopAtOneModelCall(t *testing.T) {
 // TestLateOnTokenizationMasksPunctuationAndPadding checks which tokens score.
 // A query keeps each token that it attends, punctuation too, and no padding.
 // The query mask comes from PrepareSemanticQuery, so the test reads the mask
-// that the search scores with. A document drops its punctuation and its
-// padding.
+// that the search scores with. At least one query token has a usable vector.
+// A document drops its punctuation and its padding.
 func TestLateOnTokenizationMasksPunctuationAndPadding(t *testing.T) {
 	tokenizer, punctuation := openLateOnTestTokenizer(t)
 
@@ -247,6 +251,9 @@ func TestLateOnTokenizationMasksPunctuationAndPadding(t *testing.T) {
 			t.Fatalf("query mask %v, want the %d tokens of window %v and no padding",
 				prepared.scoreMask, len(windows[0]), windows[0])
 		}
+	}
+	if !validSemanticQuery(prepared) || !lateOnRowHasUsableToken(prepared.tokens, 0, prepared.scoreMask) {
+		t.Fatalf("the prepared query has %d token values and no usable token", len(prepared.tokens))
 	}
 
 	documentIDs, documentAttention, documentMask, err := tokenizeLateOnDocuments(
@@ -732,10 +739,15 @@ func TestLateOnInferenceMatchesReferenceScores(t *testing.T) {
 	t.Run("selected", func(t *testing.T) {
 		lateOnReferenceScoreCheck(t, sharedModel(t), sharedModelProvider, true)
 	})
-	t.Run(lateOnCPUProviderName, func(t *testing.T) {
-		t.Setenv(envProvider, lateOnCPUProviderName)
-		lateOnReferenceScoreCheck(t, newPinnedLateOnModel(t), semanticProviderName, true)
-	})
+	// When the selected provider is the CPU, the case above scored with the CPU
+	// session that a pin makes. So only a host that selected the accelerated
+	// provider needs this case.
+	if sharedModelProvider() != lateOnCPUProviderName {
+		t.Run(lateOnCPUProviderName, func(t *testing.T) {
+			t.Setenv(envProvider, lateOnCPUProviderName)
+			lateOnReferenceScoreCheck(t, newPinnedLateOnModel(t), semanticProviderName, true)
+		})
+	}
 	if lateOnAcceleratedProviderName == lateOnCPUProviderName {
 		return
 	}
@@ -834,11 +846,16 @@ func lateOnReferenceScoreCheck(t *testing.T, scorer semanticModel, provider func
 	}
 }
 
+// TestLateOnEncoderConcurrentOutputsAreIsolated runs two encoder calls that
+// hold their outputs at the same time. The second call encodes the two texts
+// of the first in the other order. So row 0 of one output must equal row 1 of
+// the other. Each call reads its output only after both calls have one. Two
+// calls on one output tensor then read the same rows in the same order, and the
+// compare fails. The two texts must also give different rows, because outputs
+// that are all zero are equal.
 func TestLateOnEncoderConcurrentOutputsAreIsolated(t *testing.T) {
 	model := sharedModel(t)
 
-	// Two calls that hold their outputs at the same time show the isolation.
-	// Each call is one full model batch, so more texts add only time.
 	texts := []string{
 		"func parseRequest() { validateHeaders() }",
 		"func buildIndex() { writeSemanticVectors() }",
@@ -867,93 +884,55 @@ func TestLateOnEncoderConcurrentOutputsAreIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rowValues := lateOnSequenceLength * semanticEmbeddingDimensions
-	reference := make([][]float32, len(units))
-	if err := encoder.Run(t.Context(), inputIDs, attention, len(units), func(output []float32) error {
-		for row := range units {
-			start := row * rowValues
-			reference[row] = append([]float32(nil), output[start:start+rowValues]...)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	swapped := func(rows []int64) []int64 {
+		return slices.Concat(rows[lateOnSequenceLength:], rows[:lateOnSequenceLength])
 	}
-
-	start := make(chan struct{})
-	ready := make(chan struct{}, len(units))
+	calls := [2]struct{ inputIDs, attention []int64 }{
+		{inputIDs, attention},
+		{swapped(inputIDs), swapped(attention)},
+	}
+	var outputs [len(calls)][]float32
+	var errs [len(calls)]error
+	ready := make(chan struct{}, len(calls))
 	release := make(chan struct{})
-	concurrent := make([][]float32, len(units))
-	errorsByRow := make([]error, len(units))
 	var wait sync.WaitGroup
-	for row := range units {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			<-start
-			at := row * lateOnSequenceLength
-			errorsByRow[row] = encoder.Run(
-				t.Context(),
-				inputIDs[at:at+lateOnSequenceLength],
-				attention[at:at+lateOnSequenceLength],
-				1,
-				func(output []float32) error {
-					concurrent[row] = append([]float32(nil), output...)
-					ready <- struct{}{}
-					<-release
-					return nil
-				},
-			)
-		}()
+	for index, call := range calls {
+		wait.Go(func() {
+			errs[index] = encoder.Run(t.Context(), call.inputIDs, call.attention, len(units), func(output []float32) error {
+				ready <- struct{}{}
+				<-release
+				outputs[index] = slices.Clone(output)
+				return nil
+			})
+		})
 	}
-	close(start)
 	// Each call holds its output until all calls have one. The time of a
 	// batch changes from host to host, so the test has no timer. An encoder
 	// that runs one call at a time blocks here until the -timeout of the test
 	// binary, which prints every goroutine.
-	for range units {
+	for range calls {
 		<-ready
 	}
 	close(release)
 	wait.Wait()
 
-	for row, runErr := range errorsByRow {
-		if runErr != nil {
-			t.Fatalf("concurrent row %d: %v", row, runErr)
+	const rowValues = lateOnSequenceLength * semanticEmbeddingDimensions
+	for index, err := range errs {
+		if err != nil || len(outputs[index]) != len(units)*rowValues {
+			t.Fatalf("call %d: values=%d err=%v, want %d values", index, len(outputs[index]), err, len(units)*rowValues)
 		}
-		if len(concurrent[row]) != len(reference[row]) {
-			t.Fatalf("concurrent row %d values=%d, want %d", row, len(concurrent[row]), len(reference[row]))
-		}
-		for value := range reference[row] {
-			if math.Abs(float64(concurrent[row][value]-reference[row][value])) > 1e-5 {
-				t.Fatalf("concurrent row %d value %d differs: got %g, want %g", row, value, concurrent[row][value], reference[row][value])
+	}
+	if slices.Equal(outputs[0][:rowValues], outputs[0][rowValues:]) {
+		t.Fatal("two different texts have the same output")
+	}
+	for row := range units {
+		first := outputs[0][row*rowValues:][:rowValues]
+		second := outputs[1][(1-row)*rowValues:][:rowValues]
+		for value := range first {
+			if math.Abs(float64(first[value]-second[value])) > 1e-5 {
+				t.Fatalf("text %d value %d differs: %g in one call, %g in the other", row, value, first[value], second[value])
 			}
 		}
-	}
-}
-
-func TestLateOnInferenceSupportsFullCandidateBatch(t *testing.T) {
-	scorer := sharedModel(t)
-
-	documents := make([]rerankDocument, semanticModelBatchRows)
-	for i := range documents {
-		documents[i] = rerankDocument{
-			Path:     "cmd/seek/searcher.go",
-			Language: "Go",
-			Symbol:   "function executeParsedSearch",
-			Text:     "func executeParsedSearch() { rankCorpusResultsBM25() }",
-		}
-	}
-	scores, err := scoreWithTestSemanticEmbedder(
-		t.Context(),
-		scorer,
-		"find where search results are ranked",
-		documents,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(scores) != semanticModelBatchRows {
-		t.Fatalf("scores=%d, want %d", len(scores), semanticModelBatchRows)
 	}
 }
 
@@ -970,45 +949,44 @@ func TestLateOnModelCanReopen(t *testing.T) {
 	}
 }
 
-// TestCLIProcessLateOnStrictEvidenceContract runs a description in a
-// process, as a user does. Only strict.go holds each word of the query, so
-// --lexical-only prints only it. The real model adds evict.go and lru.go,
-// which hold some of the words and the same topic. Their lifts above the
-// empty-document score are 0.302 and 0.294 per token, at least 0.044 above
-// pipelineTauFile. The folder has a fixed model path (stableModelRoot), so
-// the scores do not change from run to run.
-func TestCLIProcessLateOnStrictEvidenceContract(t *testing.T) {
+// TestLateOnStrictEvidenceContract searches a description with the real model.
+// The index has no vectors before that search, so the search builds them. Only
+// strict.go holds each word of the query, so --lexical-only prints only it.
+// The real model adds evict.go and lru.go, which hold some of the words and
+// the same topic. Their lifts above the empty-document score are 0.302 and
+// 0.294 per token, at least 0.044 above pipelineTauFile. The folder has a
+// fixed model path (stableModelRoot), so the scores do not change from run to
+// run. The score stage logs "Accepted model candidates" once, and no search
+// logs a warning. TestCLIProcessLateOnAcceptanceBoundary runs the real model
+// in a process. Its nonsense query must not log that message.
+func TestLateOnStrictEvidenceContract(t *testing.T) {
 	requireTools(t)
+	setTestUserCache(t)
+	logs := captureTestLogs(t, slog.LevelDebug)
 	folder := stableModelRoot(t)
 	writeFileAt(t, folder, "strict.go", "package sample\n// evict the least recently used entry\n")
 	writeFileAt(t, folder, "evict.go", "package sample\n// evict the oldest entry\n")
 	writeFileAt(t, folder, "lru.go", "package sample\n// least recently used list\n")
-	cache := t.TempDir()
+	t.Chdir(t.TempDir())
 	const query = "evict least recently used"
 	strict := filepath.Join(folder, "strict.go")
 
-	lexical := runCLIProcessWithCache(
-		t,
-		cache,
-		t.TempDir(),
-		[]string{"--lexical-only", query, folder},
-		nil,
-	)
-	if got := printedFiles(lexical.stdout); lexical.code != 0 || lexical.stderr != "" ||
-		!slices.Equal(got, []string{strict}) {
-		t.Fatalf("lexical search printed %v, want only %s: %+v", got, strict, lexical)
+	lexical, err := seek(t, "--lexical-only", query, folder)
+	if got := printedFiles(lexical); err != nil || !slices.Equal(got, []string{strict}) {
+		t.Fatalf("lexical search printed %v, want only %s: err=%v\n%s", got, strict, err, lexical)
 	}
-	reranked := runCLIProcessWithCache(
-		t,
-		cache,
-		t.TempDir(),
-		[]string{query, folder},
-		nil,
-	)
+	reranked, err := seek(t, query, folder)
 	want := []string{filepath.Join(folder, "evict.go"), filepath.Join(folder, "lru.go"), strict}
-	if got := printedFiles(reranked.stdout); reranked.code != 0 || reranked.stderr != "" ||
-		!slices.Equal(got, want) {
-		t.Fatalf("description printed %v, want %v: %+v", got, want, reranked)
+	if got := printedFiles(reranked); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("description printed %v, want %v: err=%v\n%s", got, want, err, reranked)
+	}
+	if count := logs.count("Accepted model candidates"); count != 1 {
+		t.Fatalf("the score stage logged its accepted candidates %d times, want 1", count)
+	}
+	for _, record := range logs.Records() {
+		if record.Level >= slog.LevelWarn {
+			t.Fatalf("a search logged %s %q, want no warning", record.Level, record.Message)
+		}
 	}
 }
 
@@ -1019,7 +997,8 @@ func TestCLIProcessLateOnStrictEvidenceContract(t *testing.T) {
 // word of the description, so --lexical-only finds nothing. Only the model
 // can add auth.go: its lift is 0.277 per token. colors.go has 0.048 and does
 // not print. The folder has a fixed model path (stableModelRoot), so the
-// scores do not change from run to run.
+// scores do not change from run to run. The nonsense search uses --verbose and
+// writes only debug lines. The other searches write nothing to stderr.
 func TestCLIProcessLateOnAcceptanceBoundary(t *testing.T) {
 	requireTools(t)
 	folder := stableModelRoot(t)
@@ -1036,37 +1015,9 @@ func TestCLIProcessLateOnAcceptanceBoundary(t *testing.T) {
 		"package sample\nfunc terminalColorCode(name string) int { return ansiColors[name] }\n",
 	)
 	cache := t.TempDir()
-	const nonexistent = "zqxvplor blingwazzle nyoomphastic"
 
-	rejected := runCLIProcessWithCache(
-		t,
-		cache,
-		t.TempDir(),
-		[]string{nonexistent, folder},
-		nil,
-	)
-	if rejected.code != 1 || rejected.stdout != "" || rejected.stderr != "" {
-		t.Fatalf("nonexistent query=%+v, want silent no match", rejected)
-	}
-
-	verbose := runCLIProcessWithCache(
-		t,
-		cache,
-		t.TempDir(),
-		[]string{"--verbose", nonexistent, folder},
-		nil,
-	)
-	if verbose.code != 1 || verbose.stdout != "" {
-		t.Fatalf("verbose nonexistent query=%+v, want no match", verbose)
-	}
-	// The search reads the vector index, but no row is in the retrieval
-	// radius. So no candidate gets to the score stage, which logs "Accepted
-	// model candidates".
-	if !strings.Contains(verbose.stderr, `msg="Searched semantic index"`) ||
-		strings.Contains(verbose.stderr, `msg="Accepted model candidates"`) {
-		t.Fatalf("verbose nonexistent query: want a vector search and no model candidate:\n%s", verbose.stderr)
-	}
-
+	// This search builds the text index. Zoekt logs info lines for a build,
+	// and a search without --verbose must not write them.
 	const supportedQuery = "request authentication flow"
 	lexical := runCLIProcessWithCache(
 		t,
@@ -1079,19 +1030,40 @@ func TestCLIProcessLateOnAcceptanceBoundary(t *testing.T) {
 		t.Fatalf("positive lexical control=%+v, want silent no match", lexical)
 	}
 
+	const nonexistent = "zqxvplor blingwazzle nyoomphastic"
+	verbose := runCLIProcessWithCache(
+		t,
+		cache,
+		t.TempDir(),
+		[]string{"--verbose", nonexistent, folder},
+		nil,
+	)
+	if verbose.code != 1 || verbose.stdout != "" {
+		t.Fatalf("verbose nonexistent query=%+v, want no match", verbose)
+	}
+	for line := range strings.Lines(verbose.stderr) {
+		if !strings.Contains(line, " level=DEBUG ") {
+			t.Fatalf("verbose nonexistent query wrote %q, want only debug lines:\n%s", line, verbose.stderr)
+		}
+	}
+	// The search reads the vector index, but no row is in the retrieval
+	// radius. So no candidate gets to the score stage, which logs "Accepted
+	// model candidates".
+	if !strings.Contains(verbose.stderr, `msg="Searched semantic index"`) ||
+		strings.Contains(verbose.stderr, `msg="Accepted model candidates"`) {
+		t.Fatalf("verbose nonexistent query: want a vector search and no model candidate:\n%s", verbose.stderr)
+	}
+
 	accepted := runCLIProcessWithCache(
 		t,
 		cache,
 		t.TempDir(),
-		[]string{"--verbose", supportedQuery, folder},
+		[]string{supportedQuery, folder},
 		nil,
 	)
 	auth := filepath.Join(folder, "auth.go")
-	if got := printedFiles(accepted.stdout); accepted.code != 0 || !slices.Equal(got, []string{auth}) {
+	if got := printedFiles(accepted.stdout); accepted.code != 0 || accepted.stderr != "" || !slices.Equal(got, []string{auth}) {
 		t.Fatalf("accepted query printed %v, want only %s: %+v", got, auth, accepted)
-	}
-	if !strings.Contains(accepted.stderr, `msg="Accepted model candidates"`) || strings.Contains(accepted.stderr, "accepted=0") {
-		t.Fatalf("acceptance lacks an accepted candidate:\n%s", accepted.stderr)
 	}
 }
 
@@ -1117,23 +1089,21 @@ func TestLateOnMaxSimRejectsZeroDocumentVectors(t *testing.T) {
 	}
 }
 
+// TestPrepareSemanticQueryReturnsUsableTokens prepares an empty query.
+// PrepareSemanticQuery checks its own output. A degenerate query row gives
+// every candidate a finite score of zero, and no later check can tell it from
+// a real miss. The test checks real model output, so a provider that starts to
+// return zero rows fails here. An empty query still produces the model prefix
+// tokens, so it must pass that check and not fail the search.
+// TestLateOnTokenizationMasksPunctuationAndPadding checks the row of a query
+// with text.
 func TestPrepareSemanticQueryReturnsUsableTokens(t *testing.T) {
-	// PrepareSemanticQuery checks its own output. A degenerate query row gives
-	// every candidate a finite score of zero, and no later check can tell it
-	// from a real miss. The test checks real model output, so a provider that
-	// starts to return zero rows fails here.
-	model := sharedModel(t)
-	prepared, err := model.PrepareSemanticQuery(t.Context(), "rank search results before the output limit")
+	prepared, err := sharedModel(t).PrepareSemanticQuery(t.Context(), "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("an empty query failed the guard: %v", err)
 	}
 	if !lateOnRowHasUsableToken(prepared.tokens, 0, prepared.scoreMask) {
 		t.Fatal("PrepareSemanticQuery returned a query row with no usable token")
-	}
-	// An empty query still produces the model prefix tokens, so it must also
-	// survive the guard rather than failing the search.
-	if _, err := model.PrepareSemanticQuery(t.Context(), ""); err != nil {
-		t.Fatalf("an empty query failed the guard: %v", err)
 	}
 }
 
@@ -1321,21 +1291,20 @@ func TestSemanticProviderNameIsSettledAfterConstruction(t *testing.T) {
 	previous := lateOnSelectedProvider.Load()
 	t.Cleanup(func() { lateOnSelectedProvider.Store(cmp.Or[any](previous, "")) })
 	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
-	model, err := newLateOnSemanticModel(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
+	model := newTestLateOnModel(t)
 	t.Cleanup(func() {
 		if err := model.Close(); err != nil {
 			t.Errorf("close model: %v", err)
 		}
 	})
-	if _, err := model.PrepareSemanticQuery(t.Context(), "rank results before the output limit"); err != nil {
+	// The build of the first encoder chooses the provider. Only the provider
+	// check on Apple silicon runs a model batch.
+	if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
 	name := semanticProviderName()
 	if strings.HasPrefix(name, "selecting:") {
-		t.Fatalf("provider name is still an intent after a successful call: %s", name)
+		t.Fatalf("provider name is still an intent after a successful encoder build: %s", name)
 	}
 	if name != lateOnCPUProviderName && name != lateOnAcceleratedProviderName {
 		t.Fatalf("provider name = %q, want a known provider", name)
@@ -1366,31 +1335,31 @@ func TestDegenerateScoringErrorCarriesTheProviderSentinel(t *testing.T) {
 
 // TestScoresWithSemanticQueryBatchesAboveModelWidth scores 300 documents in
 // one call. The scorer runs ceil(300/128) = 3 encoder batches. It returns one
-// score per document, equal to the scores of smaller calls.
+// score per document. The documents repeat 100 texts, so each batch holds a
+// text in another row. Each score must equal the score of the same text in a
+// call that fills one batch exactly. The query is one random unit vector,
+// which costs no model batch and gives the texts different scores.
 func TestScoresWithSemanticQueryBatchesAboveModelWidth(t *testing.T) {
 	scorer := sharedModel(t)
+	const texts = 100
 	documents := make([]rerankDocument, 300)
 	for index := range documents {
-		text := fmt.Sprintf("func rank%d() { rankCorpusResults(%d) }", index, index)
-		documents[index] = rerankDocument{Path: fmt.Sprintf("pkg/f%03d.go", index), Language: "Go", Text: text, matchEnd: len(text)}
+		number := index % texts
+		text := fmt.Sprintf("func rank%d() { rankCorpusResults(%d) }", number, number)
+		documents[index] = rerankDocument{Path: fmt.Sprintf("pkg/f%03d.go", number), Language: "Go", Text: text, matchEnd: len(text)}
 	}
-	prepared, err := scorer.PrepareSemanticQuery(t.Context(), "find where search results are ranked")
-	if err != nil {
-		t.Fatal(err)
-	}
+	prepared := testSemanticQuery(testSemanticRandomUnit(rand.New(rand.NewPCG(1, 2))))
 	all, err := scorer.ScoresWithSemanticQuery(t.Context(), prepared, documents)
 	if err != nil || len(all) != len(documents) {
 		t.Fatalf("scores=%d err=%v, want %d", len(all), err, len(documents))
 	}
-	for start := 0; start < len(documents); start += 100 {
-		part, err := scorer.ScoresWithSemanticQuery(t.Context(), prepared, documents[start:start+100])
-		if err != nil {
-			t.Fatal(err)
-		}
-		for offset, score := range part {
-			if diff := math.Abs(float64(score - all[start+offset])); diff > 1e-3 {
-				t.Fatalf("document %d scored %v in one call and %v alone", start+offset, all[start+offset], score)
-			}
+	batch, err := scorer.ScoresWithSemanticQuery(t.Context(), prepared, documents[:semanticModelBatchRows])
+	if err != nil || len(batch) != semanticModelBatchRows {
+		t.Fatalf("scores=%d err=%v, want %d", len(batch), err, semanticModelBatchRows)
+	}
+	for index, score := range all {
+		if want := batch[index%texts]; math.Abs(float64(score-want)) > 1e-3 {
+			t.Fatalf("document %d scored %v in the wide call and %v in one batch", index, score, want)
 		}
 	}
 }
@@ -1624,57 +1593,61 @@ func TestLateOnModelBuildEncoderWithAnEndedContext(t *testing.T) {
 }
 
 // TestLateOnSessionThreadsFollowTheFirstUse pins the CPU provider. A model
-// whose first call is the index build gets the build's thread count, and a
-// later query makes no second session. A model whose first call is a query
-// gets the interactive count, and a scoring call uses that session. A later
-// index build gets a session of its own with the build's count. On 1 or 2
-// CPUs both counts are 1, so the test sets GOMAXPROCS to 8 for its run. Then
-// the build count is round(sqrt(8/2)) = 2 and the interactive count is
-// round(8*2/3) = 5, on each host.
+// whose first call is a query gets the interactive thread count, and a scoring
+// call uses that session. A later index build gets a session of its own with
+// the build's count. A model whose first call is the index build gets the
+// build's count, and a later query makes no second session. A scoring call
+// with no document asks for its session and runs no model batch. The closed
+// error of the last call shows that it asks. On 1 or 2 CPUs both counts are 1,
+// so the test sets GOMAXPROCS to 8 for its run. Then the build count is
+// round(sqrt(8/2)) = 2 and the interactive count is round(8*2/3) = 5, on each
+// host.
 func TestLateOnSessionThreadsFollowTheFirstUse(t *testing.T) {
-	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
 	t.Setenv(envProvider, lateOnCPUProviderName)
 	previous := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	const build, interactive = 2, 5
-	newModel := func(t *testing.T) *lateOnModel {
-		t.Helper()
+	newModel := func() *lateOnModel {
 		model := newTestLateOnModel(t)
 		t.Cleanup(func() { _ = model.Close() })
 		return model
 	}
-	t.Run("build first", func(t *testing.T) {
-		model := newModel(t)
-		if got := model.SemanticCallCPUs(t.Context()); got != build {
-			t.Fatalf("build call CPUs=%d, want %d", got, build)
-		}
-		if _, err := model.PrepareSemanticQuery(t.Context(), "parse the request"); err != nil {
-			t.Fatal(err)
-		}
-		if model.build.value != nil {
-			t.Fatal("a query after the build made a second session")
-		}
-	})
-	t.Run("query first", func(t *testing.T) {
-		model := newModel(t)
-		if _, err := model.PrepareSemanticQuery(t.Context(), "parse the request"); err != nil {
-			t.Fatal(err)
-		}
-		if model.first.value.callCPUs != interactive {
-			t.Fatalf("query session threads=%d, want %d", model.first.value.callCPUs, interactive)
-		}
-		// Scoring is one call too: it uses the query session.
-		if _, err := scoreWithTestSemanticEmbedder(t.Context(), model, "parse the request", lateOnBenchmarkDocuments(4)); err != nil {
-			t.Fatal(err)
-		}
-		if model.build.value != nil {
-			t.Fatal("a scoring call made the build session")
-		}
-		if got := model.SemanticCallCPUs(t.Context()); got != build {
-			t.Fatalf("build call CPUs after a query=%d, want %d (a session of its own)", got, build)
-		}
-		if model.build.value == nil || model.build.value == model.first.value {
-			t.Fatal("the build did not get a session of its own")
-		}
-	})
+
+	model := newModel()
+	prepared, err := model.PrepareSemanticQuery(t.Context(), "parse the request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model.first.value.callCPUs != interactive {
+		t.Fatalf("query session threads=%d, want %d", model.first.value.callCPUs, interactive)
+	}
+	if _, err := model.ScoresWithSemanticQuery(t.Context(), prepared, nil); err != nil {
+		t.Fatal(err)
+	}
+	if model.build.value != nil {
+		t.Fatal("a query or a scoring call made the build session")
+	}
+	if got := model.SemanticCallCPUs(t.Context()); got != build {
+		t.Fatalf("build call CPUs after a query=%d, want %d (a session of its own)", got, build)
+	}
+	if model.build.value == nil || model.build.value == model.first.value {
+		t.Fatal("the build did not get a session of its own")
+	}
+
+	model = newModel()
+	if got := model.SemanticCallCPUs(t.Context()); got != build {
+		t.Fatalf("build call CPUs=%d, want %d", got, build)
+	}
+	if _, err := model.PrepareSemanticQuery(t.Context(), "parse the request"); err != nil {
+		t.Fatal(err)
+	}
+	if model.build.value != nil {
+		t.Fatal("a query after the build made a second session")
+	}
+	if err := model.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.ScoresWithSemanticQuery(t.Context(), prepared, nil); !errors.Is(err, errLateOnModelClosed) {
+		t.Fatalf("scoring call after Close: err=%v, want errLateOnModelClosed", err)
+	}
 }

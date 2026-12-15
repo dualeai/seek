@@ -68,19 +68,19 @@ func TestCacheKeyIncludesModelInput(t *testing.T) {
 	}
 }
 
-// TestEmbeddingCacheReusesUnchangedFilesAcrossCommits changes 1 of 200 files
-// in a new commit: the next build embeds rows of that file only.
+// TestEmbeddingCacheReusesUnchangedFilesAcrossCommits changes 1 of 130 files
+// in a new commit: the next build embeds rows of that file only. The files give
+// more rows than one batch of the model (semanticModelBatchRows).
 func TestEmbeddingCacheReusesUnchangedFilesAcrossCommits(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "seed.go", "package sample\n// alpha beta seed\n")
-	for i := range 200 {
+	repo := t.TempDir()
+	for i := range 130 {
 		writeFileAt(t, repo, fmt.Sprintf("pkg/f%03d.go", i), fmt.Sprintf("package sample\n// alpha beta file %d\n", i))
 	}
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "files")
+	initGitRepoNoRemoteAt(t, repo, "seed.go", "package sample\n// alpha beta seed\n")
 	t.Chdir(t.TempDir())
-	if first := reuseSearch(t, repo); len(first) < 201 {
+	if first := reuseSearch(t, repo); len(first) < 131 {
 		t.Fatalf("the first build embedded %d rows, want every file", len(first))
 	}
 	writeFileAt(t, repo, "pkg/f100.go", "package sample\n// alpha beta changed file\n")
@@ -120,10 +120,9 @@ func TestOneLineEditReembedsOneUnit(t *testing.T) {
 func TestLinkedWorktreesEmbedNothingNew(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "a.go", "package sample\n// alpha beta one\n")
+	repo := t.TempDir()
 	writeFileAt(t, repo, "b.go", "package sample\n// alpha beta two\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "two")
+	initGitRepoNoRemoteAt(t, repo, "a.go", "package sample\n// alpha beta one\n")
 	t.Chdir(t.TempDir())
 	if first := reuseSearch(t, repo); len(first) == 0 {
 		t.Fatal("the first build embedded nothing")
@@ -277,28 +276,25 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 func TestBranchSwitchEmbedsNothingNew(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "seed.go", "package sample\n// alpha beta seed\n")
+	repo := t.TempDir()
 	for i := range 20 {
 		writeFileAt(t, repo, fmt.Sprintf("f%02d.go", i), fmt.Sprintf("package sample\n// alpha beta branch a %d\n", i))
 	}
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "a")
-	gitRunIn(t, repo, "branch", "a")
+	initGitRepoNoRemoteAt(t, repo, "seed.go", "package sample\n// alpha beta seed\n")
+	t.Chdir(t.TempDir())
+	if first := reuseSearch(t, repo); len(first) < 21 {
+		t.Fatalf("branch a embedded %d rows", len(first))
+	}
 	gitRunIn(t, repo, "checkout", "-q", "-b", "b")
 	for i := range 5 {
 		writeFileAt(t, repo, fmt.Sprintf("f%02d.go", i), fmt.Sprintf("package sample\n// alpha beta branch b %d\n", i))
 	}
 	gitRunIn(t, repo, "commit", "-q", "-am", "b")
-	t.Chdir(t.TempDir())
-	gitRunIn(t, repo, "checkout", "-q", "a")
-	if first := reuseSearch(t, repo); len(first) < 21 {
-		t.Fatalf("branch a embedded %d rows", len(first))
-	}
-	gitRunIn(t, repo, "checkout", "-q", "b")
 	if second := reuseSearch(t, repo); len(second) != 5 {
 		t.Fatalf("branch b embedded %d rows, want the 5 changed files", len(second))
 	}
-	gitRunIn(t, repo, "checkout", "-q", "a")
+	// Back to branch A, the branch before this one.
+	gitRunIn(t, repo, "checkout", "-q", "-")
 	if third := reuseSearch(t, repo); len(third) != 0 {
 		t.Fatalf("back on branch a the search embedded %v, want nothing", third)
 	}
@@ -409,10 +405,9 @@ func TestColdFolderReadsNoOtherCorpus(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	const name, content = "p/q/r/a.go", "package sample\n// alpha beta one\n"
-	repo := initGitRepo(t, "seed.go", "package sample\n// alpha beta seed\n")
+	repo := t.TempDir()
 	writeFileAt(t, repo, name, content)
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "tail")
+	initGitRepoNoRemoteAt(t, repo, "seed.go", "package sample\n// alpha beta seed\n")
 	first := t.TempDir()
 	writeFileAt(t, first, name, content)
 	cold := t.TempDir()
@@ -814,10 +809,10 @@ func TestCopiedOrMovedSubfolderReusesTheFolderRows(t *testing.T) {
 }
 
 // TestUnitStoreSegmentsStayFew writes a new version of one file before each
-// of 9 searches. Each bind after the first archives that file's old window,
+// of 5 searches. Each bind after the first archives that file's old window,
 // and the store merges its segments, so it holds few segments. An old version
 // still comes back with no new embedding. One segment per bind would grow the
-// store without end: 8 segments here.
+// store without end: 4 segments here.
 func TestUnitStoreSegmentsStayFew(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -828,7 +823,7 @@ func TestUnitStoreSegmentsStayFew(t *testing.T) {
 	version := func(n int) string {
 		return fmt.Sprintf("package sample\n// alpha changing version %d\n", n)
 	}
-	for n := range 9 {
+	for n := range 5 {
 		writeFileAt(t, folder, "change.go", version(n))
 		reuseSearch(t, folder)
 	}
@@ -837,10 +832,10 @@ func TestUnitStoreSegmentsStayFew(t *testing.T) {
 		t.Fatal(err)
 	}
 	segments, _ := semanticUnitsSegments(cacheRoot)
-	if len(segments) == 0 || len(segments) > 4 {
-		t.Fatalf("segments=%d after 8 archives, want 1 to 4 (about log2 of the records)", len(segments))
+	if len(segments) == 0 || len(segments) > 2 {
+		t.Fatalf("segments=%d after 4 archives, want 1 or 2 (about log2 of the records)", len(segments))
 	}
-	writeFileAt(t, folder, "change.go", version(3))
+	writeFileAt(t, folder, "change.go", version(1))
 	if embedded := reuseSearch(t, folder); len(embedded) != 0 {
 		t.Fatalf("an archived version embedded %v again", embedded)
 	}

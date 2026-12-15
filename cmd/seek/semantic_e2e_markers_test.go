@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -696,6 +698,64 @@ func e2eMarkerRetryBlock(pad int, tag string) string {
 	return builder.String()
 }
 
+// e2eMarkerOnceModel is a model that computes each query and each score once.
+// A score depends only on the query and the document
+// (TestScoresWithSemanticQueryBatchesAboveModelWidth). So a later search that
+// sends the same query and documents gets the values of the first search, with
+// no model batch. A new query text, a score call with a new document, and
+// every unit to embed go to the inner model.
+type e2eMarkerOnceModel struct {
+	semanticModel
+
+	mu      sync.Mutex
+	queries map[string]*semanticQueryEmbedding
+	scores  map[e2eMarkerScoreInput]float32
+}
+
+// e2eMarkerScoreInput is the input of one score of e2eMarkerOnceModel.
+type e2eMarkerScoreInput struct {
+	query    *semanticQueryEmbedding
+	document rerankDocument
+}
+
+func (m *e2eMarkerOnceModel) PrepareSemanticQuery(ctx context.Context, query string) (*semanticQueryEmbedding, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if prepared, ok := m.queries[query]; ok {
+		return prepared, nil
+	}
+	prepared, err := m.semanticModel.PrepareSemanticQuery(ctx, query)
+	if err == nil {
+		m.queries[query] = prepared
+	}
+	return prepared, err
+}
+
+func (m *e2eMarkerOnceModel) ScoresWithSemanticQuery(
+	ctx context.Context,
+	query *semanticQueryEmbedding,
+	documents []rerankDocument,
+) ([]float32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	known := make([]float32, 0, len(documents))
+	for _, document := range documents {
+		if score, ok := m.scores[e2eMarkerScoreInput{query, document}]; ok {
+			known = append(known, score)
+		}
+	}
+	if len(known) == len(documents) {
+		return known, nil
+	}
+	scores, err := m.semanticModel.ScoresWithSemanticQuery(ctx, query, documents)
+	if err == nil && len(scores) == len(documents) {
+		for index, document := range documents {
+			m.scores[e2eMarkerScoreInput{query, document}] = scores[index]
+		}
+	}
+	return scores, err
+}
+
 // TestE2EMarkerRealModelFindsTheRetryFunction searches with the real model for
 // e2eMarkerRetryQuery in a Git node and a folder node. Four files hold
 // e2eMarkerRetryFunction as the third of 4 units:
@@ -725,14 +785,20 @@ func e2eMarkerRetryBlock(pad int, tag string) string {
 //     its new line. The build embeds nothing: it copies the rows of the
 //     overlay by key.
 //
+// The cold search runs every stage of the real model. The three later searches
+// send the same query text and the same documents, so they get the values of
+// the cold search (e2eMarkerOnceModel). A document that differs gets a new
+// score from the real model.
+//
 // Each lift (S - S0) / T below is of the best row of a file, from runs on
 // 2026-10-22. The Core ML and the CPU providers agree within 0.0004. A fine
 // lift is the same value from the fine vectors of retrieval. The retry files:
 // 0.294 to 0.314, at least 0.044 above tau_file. util/backoff.go: 0.154,
 // 0.095 under tau_file, with a fine lift 0.020 above the radius. The other
 // decoys: fine lifts of at most 0.091, 0.043 under the radius. The test costs
-// about 11 model batches. A failure prints the provider and the raw score of
-// each scored document.
+// 5 model batches. The query and the scores take one each, and so do the rows
+// of the commit, of the overlay and of the folder. A failure prints the
+// provider and the raw score of each scored document.
 func TestE2EMarkerRealModelFindsTheRetryFunction(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -756,9 +822,14 @@ func TestE2EMarkerRealModelFindsTheRetryFunction(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(folder, "folder.go"), e2eMarkerRetryFile(2, "folder"))
 	setTestUserCache(t)
 
+	model := &e2eMarkerOnceModel{
+		semanticModel: sharedModel(t),
+		queries:       map[string]*semanticQueryEmbedding{},
+		scores:        map[e2eMarkerScoreInput]float32{},
+	}
 	search := func(label string, args ...string) (string, *observedModel) {
 		t.Helper()
-		obs := observeModel(sharedModel(t))
+		obs := observeModel(model)
 		output, err := seekWith(t, obs.factory(), args...)
 		if err != nil {
 			_, report := obs.scoredPaths()

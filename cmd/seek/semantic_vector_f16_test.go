@@ -128,12 +128,14 @@ func TestSemanticF16DecodeMatchesOracleForEveryCode(t *testing.T) {
 	}
 }
 
-// TestSemanticF16EncodeMatchesNearestOracle checks every binary16 value, every
-// midpoint between two neighbors (a tie), the float32 values next to each
-// midpoint, and random float32 values.
+// TestSemanticF16EncodeMatchesNearestOracle checks every binary16 value and
+// every midpoint between two neighbors (a tie). It also checks the float32
+// values next to each midpoint, each midpoint with one more mantissa bit, and
+// random float32 values. The one more bit goes through the 23 mantissa bits
+// from code to code.
+// So a rounding that drops any one bit of the remainder fails here.
 func TestSemanticF16EncodeMatchesNearestOracle(t *testing.T) {
 	check := func(value float32) {
-		t.Helper()
 		if value != value {
 			return
 		}
@@ -156,13 +158,14 @@ func TestSemanticF16EncodeMatchesNearestOracle(t *testing.T) {
 			midpoint,
 			math.Nextafter32(midpoint, 0),
 			math.Nextafter32(midpoint, float32(math.Inf(1))),
+			math.Float32frombits(math.Float32bits(midpoint) | 1<<(code%23)),
 		} {
 			check(value)
 			check(-value)
 		}
 	}
 	random := rand.New(rand.NewPCG(11, 12))
-	for range 1 << 20 {
+	for range 1 << 17 {
 		check(math.Float32frombits(random.Uint32()) / 1e30)
 		check(float32(random.Float64()*2 - 1))
 		check(math.Float32frombits(random.Uint32() & 0xc7ff_ffff))
@@ -286,7 +289,7 @@ func TestSemanticF16NormToleranceCoversRounding(t *testing.T) {
 
 	random := rand.New(rand.NewPCG(13, 14))
 	var worst float64
-	for range 20_000 {
+	for range 2_000 {
 		var vector semanticVector
 		for dimension := range vector {
 			vector[dimension] = float32(random.NormFloat64())

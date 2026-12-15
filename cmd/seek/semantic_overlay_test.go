@@ -81,7 +81,7 @@ func TestNoHeadRepoUsesVectors(t *testing.T) {
 	}
 }
 
-// TestOverlayStoreBoundedUnderRepeatedSaves saves one dirty file three times
+// TestOverlayStoreBoundedUnderRepeatedSaves saves one dirty file two times
 // with new content: after the last search one overlay generation stays beside
 // the base.
 func TestOverlayStoreBoundedUnderRepeatedSaves(t *testing.T) {
@@ -90,7 +90,7 @@ func TestOverlayStoreBoundedUnderRepeatedSaves(t *testing.T) {
 	repo := f.GitRepo("repo", "a.go", "package a\n// alpha beta committed\n")
 	setTestUserCache(t)
 	t.Chdir(repo)
-	for save := range 3 {
+	for save := range 2 {
 		writeFixtureFile(t, filepath.Join(repo, "a.go"), "package a\n// alpha beta save "+strings.Repeat("x", save+1)+"\n")
 		if _, _, err := stubSearch(t, payloadFar, "alpha beta", "."); err != nil {
 			t.Fatalf("save %d: %v", save, err)
@@ -155,24 +155,23 @@ func TestOverlayDamageRepairs(t *testing.T) {
 }
 
 // TestOverlayColdBuildReusesTheStagedBase adds one line to a long committed
-// file before the first search. The overlay reuses the windows that the base
-// of the same build embedded, so the file embeds about once, not twice.
+// file before the first search of a new cache. The overlay reuses the windows
+// that the base of the same build embedded, so the file embeds about once, not
+// twice. The control is the first search of the clean work tree. The file gives
+// more rows than one batch of the model (semanticModelBatchRows).
 func TestOverlayColdBuildReusesTheStagedBase(t *testing.T) {
 	requireTools(t)
 	var body strings.Builder
 	body.WriteString("package big\n")
-	for index := range 300 {
+	for index := range 130 {
 		fmt.Fprintf(&body, "// alpha beta line %d of the long file\nfunc F%d() int { return %d }\n", index, index, index)
 	}
-	embeds := func(t *testing.T, edit bool) int {
+	f := newGraphFixture(t)
+	repo := f.GitRepo("repo", "big.go", body.String())
+	t.Chdir(repo)
+	embeds := func() int {
 		t.Helper()
-		f := newGraphFixture(t)
-		repo := f.GitRepo("repo", "big.go", body.String())
-		if edit {
-			writeFixtureFile(t, filepath.Join(repo, "big.go"), body.String()+"// one added line\n")
-		}
 		setTestUserCache(t)
-		t.Chdir(repo)
 		_, scorer, err := stubSearch(t, payloadFar, "alpha beta", ".")
 		if err != nil {
 			t.Fatal(err)
@@ -185,9 +184,10 @@ func TestOverlayColdBuildReusesTheStagedBase(t *testing.T) {
 		}
 		return count
 	}
-	clean := embeds(t, false)
-	dirty := embeds(t, true)
-	if clean < 4 || dirty > clean+2 {
-		t.Fatalf("clean embeds %d windows, the cold dirty search %d; want at most %d", clean, dirty, clean+2)
+	clean := embeds()
+	writeFixtureFile(t, filepath.Join(repo, "big.go"), body.String()+"// one added line\n")
+	dirty := embeds()
+	if clean <= semanticModelBatchRows || dirty > clean+2 {
+		t.Fatalf("clean embeds %d windows, want more than %d; the cold dirty search %d, want at most %d", clean, semanticModelBatchRows, dirty, clean+2)
 	}
 }

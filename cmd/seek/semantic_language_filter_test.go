@@ -20,13 +20,11 @@ import (
 func languageFilterFixture(t *testing.T) string {
 	t.Helper()
 	f := newGraphFixture(t)
-	repo := f.GitRepo("tree/repo", "committed.go", "package repo\n// zqlangmark committed go\n")
-	writeFixtureFile(t, filepath.Join(repo, "committed.py"), "# zqlangmark committed python\n")
+	writeFixtureFile(t, f.path("tree/repo/committed.py"), "# zqlangmark committed python\n")
 	// Zoekt finds the language of this file from its shebang line.
-	writeFixtureFile(t, filepath.Join(repo, "script"),
+	writeFixtureFile(t, f.path("tree/repo/script"),
 		"#!/usr/bin/env python3\n# zqlangmark committed script\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "languages")
+	repo := f.GitRepo("tree/repo", "committed.go", "package repo\n// zqlangmark committed go\n")
 	writeFixtureFile(t, filepath.Join(repo, "dirty.go"), "package repo\n// zqlangmark dirty go\n")
 	writeFixtureFile(t, filepath.Join(repo, "dirty.py"), "# zqlangmark dirty python\n")
 	writeFixtureFile(t, f.path("tree/loose/loose.go"), "package loose\n// zqlangmark folder go\n")
@@ -46,6 +44,11 @@ func languageFilterFixture(t *testing.T) string {
 // The cases are lang:go, lang:python, lang:Python, -lang:go, and lang:go with
 // file:loose. The first case runs again on the built vectors and must print
 // the same output.
+//
+// The last case is lang:rust, a language that no file has. The cases before it
+// built the rows of every file, so only the filter can keep the rows out.
+// Vector search returns nothing, the model scores nothing, and the command
+// reports no match.
 func TestLanguageFilterKeepsTheVectorHitsOfThatLanguage(t *testing.T) {
 	requireTools(t)
 	tree := languageFilterFixture(t)
@@ -102,18 +105,10 @@ func TestLanguageFilterKeepsTheVectorHitsOfThatLanguage(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestLanguageFilterWithNoFileOfThatLanguage gives a description a language
-// that no file has. The test model accepts every row, so only the filter can
-// keep the rows out. Vector search returns nothing, the model scores nothing,
-// and the command reports no match.
-func TestLanguageFilterWithNoFileOfThatLanguage(t *testing.T) {
-	requireTools(t)
-	tree := languageFilterFixture(t)
-	t.Chdir(t.TempDir())
-	output, scorer, err := stubSearch(t, payloadAccept, "zqalpha zqbeta lang:rust", tree)
-	if !errors.Is(err, errNoMatch) || output != "" || scorer.scores.Load() != 0 {
-		t.Fatalf("err=%v score calls=%d output:\n%s", err, scorer.scores.Load(), output)
-	}
+	t.Run("no file of that language", func(t *testing.T) {
+		output, scorer, err := stubSearch(t, payloadAccept, "zqalpha zqbeta lang:rust", tree)
+		if !errors.Is(err, errNoMatch) || output != "" || scorer.scores.Load() != 0 {
+			t.Fatalf("err=%v score calls=%d output:\n%s", err, scorer.scores.Load(), output)
+		}
+	})
 }
