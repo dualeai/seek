@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -143,6 +144,50 @@ func TestDamagedVectorRowsAreRepairedOnce(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDamagedVectorRowsOfAFileRootAreRepairedOnce damages the rows of a node
+// whose root is one file. The read finds the file on disk from its model
+// path, not from the root joined to the name. The test model accepts every
+// row, and the file holds no query word. So the file prints exactly when the
+// search binds its rows. The first search repairs the shards and then the
+// vectors, with one warning of each. The next two searches print the file
+// with no warning.
+func TestDamagedVectorRowsOfAFileRootAreRepairedOnce(t *testing.T) {
+	requireTools(t)
+	home := setTestUserCache(t)
+	t.Chdir(t.TempDir())
+	root := filepath.Join(t.TempDir(), "semantic.go")
+	writeFixtureFile(t, root, "package sample\n// dispatches a request\n")
+	logs := captureTestLogs(t, slog.LevelWarn)
+	search := func() string {
+		t.Helper()
+		output, _, err := stubSearch(t, payloadAccept, "alpha beta", root)
+		if err != nil && !errors.Is(err, errNoMatch) {
+			t.Fatalf("err=%v output:\n%s", err, output)
+		}
+		return output
+	}
+	if output := search(); !strings.Contains(output, "semantic.go") {
+		t.Fatalf("warm-up has no vector hit:\n%s", output)
+	}
+	if damageVectorRows(t, home, "semantic.go") == 0 {
+		t.Fatal("no row of semantic.go to damage")
+	}
+	from := len(logs.Records())
+	output := search()
+	shards, vectors, skips, next := repairWarnings(logs, from)
+	if shards != 1 || vectors != 1 || skips != 0 || strings.Contains(output, "semantic.go") {
+		t.Fatalf("first search: shard repairs=%d vector repairs=%d skips=%d, want 1, 1, 0 and no hit:\n%s",
+			shards, vectors, skips, output)
+	}
+	for run := 2; run <= 3; run++ {
+		output := search()
+		shards, vectors, skips, next = repairWarnings(logs, next)
+		if shards+vectors+skips != 0 || !strings.Contains(output, "semantic.go") {
+			t.Fatalf("search %d: warnings %d/%d/%d, want none and the vector hit:\n%s", run, shards, vectors, skips, output)
+		}
 	}
 }
 

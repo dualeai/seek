@@ -181,7 +181,10 @@ func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind 
 		if entry.Name != name {
 			continue
 		}
-		candidate, regular, err := lstatFolderCandidate(name, filepath.Join(plan.root, filepath.FromSlash(name)))
+		// The model path is the file's absolute path, also for a file root,
+		// whose root is the file itself.
+		path := filepath.FromSlash(semanticModelPath(plan.modelPathBase(), name))
+		candidate, regular, err := lstatFolderCandidate(name, path)
 		if err != nil || !regular || !folderManifestFileMatchesCandidate(entry, candidate) {
 			return mismatchChangedAgain
 		}
