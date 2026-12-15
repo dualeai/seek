@@ -172,30 +172,6 @@ func TestParseRepoGitConfigPartialClone(t *testing.T) {
 	}
 }
 
-// TestSearchReadsDriverListOncePerRepo searches a folder with three
-// repositories: the command reads the driver list of each repository once.
-func TestSearchReadsDriverListOncePerRepo(t *testing.T) {
-	requireTools(t)
-	const marker = "zqdriverreadmarker"
-	f := newGraphFixture(t)
-	for _, rel := range []string{"a", "b", "c"} {
-		f.graphRepo("folder/"+rel, "x.txt", marker)
-	}
-	setTestUserCache(t)
-	trace := filepath.Join(t.TempDir(), "trace")
-	t.Setenv("GIT_TRACE", trace)
-	if got := graphSearch(t, marker, f.path("folder")); len(got) != 3 {
-		t.Fatalf("found %v, want 3 files", got)
-	}
-	data, err := os.ReadFile(trace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reads := strings.Count(string(data), "config --show-scope"); reads != 3 {
-		t.Fatalf("driver list read %d times for 3 repositories, want 3", reads)
-	}
-}
-
 // TestLinkedWorktreeRunsNoRepoConfiguredCommands searches a linked worktree of
 // a hostile repository. The config lives in the common directory and must stay
 // off there too.

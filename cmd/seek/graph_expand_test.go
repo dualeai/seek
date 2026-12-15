@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // graphSearch runs a search and returns each fixture path that a match line
@@ -45,33 +46,34 @@ func graphSearch(t *testing.T, marker string, operands ...string) map[string]str
 	return hits
 }
 
-// TestGraphEdgeTable searches "." from the root of the graph that edgeGraph
-// builds. The search finds each file of each edge kind once, with its corpus
-// tag. The files of a Git-ignored folder, which holds a repository, and the
-// files behind a symlink stay absent.
-func TestGraphEdgeTable(t *testing.T) {
-	requireTools(t)
-	const marker = "zqgraphedgemarker"
-	f := newGraphFixture(t)
-	want := f.edgeGraph(marker)
-	setTestUserCache(t)
-	t.Chdir(f.root)
-	if got := graphSearch(t, marker, "."); !maps.Equal(got, want) {
-		t.Fatalf("found %v\nwant %v", got, want)
-	}
-}
-
-// TestGraphExpandDotFromEveryFolder searches "." from each folder of the graph
-// that edgeGraph builds. A search finds every file below its folder, except
-// the files below a Git-ignored folder, which only a search from inside that
-// folder finds.
+// TestGraphExpandDotFromEveryFolder searches "." from the root and from each
+// folder of the graph that edgeGraph builds. The search from the root finds
+// each file of each edge kind once, with its corpus tag. The files of a
+// Git-ignored folder, which holds a repository, and the files behind a symlink
+// stay absent. A search from a folder finds every file below that folder. Only
+// a search from inside a Git-ignored folder, or with that folder as the
+// operand, finds the files below it.
 func TestGraphExpandDotFromEveryFolder(t *testing.T) {
 	requireTools(t)
 	const marker = "zqgraphdotmarker"
 	f := newGraphFixture(t)
-	all := slices.Collect(maps.Keys(f.edgeGraph(marker)))
-	all = append(all, "repoA/ignored/loose.txt", "repoA/ignored/repoE/m.txt")
+	tags := f.edgeGraph(marker)
 	setTestUserCache(t)
+	t.Run("root", func(t *testing.T) {
+		t.Chdir(f.root)
+		if got := graphSearch(t, marker, "."); !maps.Equal(got, tags) {
+			t.Fatalf("found %v\nwant %v", got, tags)
+		}
+	})
+
+	ignored := []string{"repoA/ignored/loose.txt", "repoA/ignored/repoE/m.txt"}
+	t.Run("operand repoA/ignored", func(t *testing.T) {
+		if got := slices.Sorted(maps.Keys(graphSearch(t, marker, f.path("repoA/ignored")))); !slices.Equal(got, ignored) {
+			t.Fatalf("found %q, want %q", got, ignored)
+		}
+	})
+
+	all := slices.AppendSeq(slices.Clone(ignored), maps.Keys(tags))
 	for _, dir := range []string{
 		".config", ".ssh", "folder1", "folder1/folder2", "folder1/folder2/repoC", "folder1/wt",
 		"repoA", "repoA/sub", "repoA/sub/folder", "repoA/sub/folder/repoD",
@@ -95,23 +97,11 @@ func TestGraphExpandDotFromEveryFolder(t *testing.T) {
 	}
 }
 
-// TestGraphIgnoredFolderSearchedFromInside names a Git-ignored folder as the
-// operand: the search finds its loose file and the repository inside it.
-func TestGraphIgnoredFolderSearchedFromInside(t *testing.T) {
-	requireTools(t)
-	const marker = "zqgraphignoredmarker"
-	f := newGraphFixture(t)
-	f.edgeGraph(marker)
-	setTestUserCache(t)
-	got := slices.Sorted(maps.Keys(graphSearch(t, marker, f.path("repoA/ignored"))))
-	if want := []string{"repoA/ignored/loose.txt", "repoA/ignored/repoE/m.txt"}; !slices.Equal(got, want) {
-		t.Fatalf("found %q, want %q", got, want)
-	}
-}
-
 // TestGraphParentStateStableWhenChildChanges changes a submodule and an
 // untracked nested repository. The children are their own nodes, so the parent
-// state does not change, and Seek does not rebuild the parent.
+// state does not change, and Seek does not rebuild the parent. The submodule
+// holds an untracked file from the start. That file does not stop the search of
+// the parent, and the search finds it in the submodule.
 func TestGraphParentStateStableWhenChildChanges(t *testing.T) {
 	requireTools(t)
 	const marker = "zqgraphchildmarker"
@@ -119,10 +109,14 @@ func TestGraphParentStateStableWhenChildChanges(t *testing.T) {
 	child := f.graphRepo("source", "c.txt", marker)
 	parent := f.graphRepo("parent", "p.txt", marker)
 	addTestSubmodule(t, parent, child, "sub")
+	f.graphFile("parent/sub/dirty.txt", marker)
 	nested := f.graphRepo("parent/nested", "n.txt", marker)
 	setTestUserCache(t)
 
-	graphSearch(t, marker, parent)
+	first := slices.Sorted(maps.Keys(graphSearch(t, marker, parent)))
+	if want := []string{"parent/nested/n.txt", "parent/p.txt", "parent/sub/dirty.txt", "source/c.txt"}; !slices.Equal(first, want) {
+		t.Fatalf("found %q, want %q", first, want)
+	}
 	plan, err := planGitCorpus(gitPaths{RepoDir: parent, CommonDir: filepath.Join(parent, ".git")}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -195,382 +189,283 @@ func TestGraphBareRepoRunsNoGit(t *testing.T) {
 	}
 }
 
-// TestGraphAmbiguousBoundaryAsksGit covers `.git` files that the file-system
-// check cannot confirm: Git decides, and each repository is its own node.
+// TestGraphAmbiguousBoundaryAsksGit covers `.git` entries that the file-system
+// check cannot confirm: Git decides, and each repository is its own node. One
+// fixture holds every layout. The folder "work" holds the work trees that own
+// their Git directory. The folder "dl" holds `.git` entries that name the Git
+// directory of another work tree.
 func TestGraphAmbiguousBoundaryAsksGit(t *testing.T) {
 	requireTools(t)
 	const marker = "zqgraphambiguousmarker"
+	f := newGraphFixture(t)
+	source := f.graphRepo("source", "c.txt", marker)
 
-	t.Run("separate Git directory and its submodule", func(t *testing.T) {
-		f := newGraphFixture(t)
-		child := f.graphRepo("source", "c.txt", marker)
-		repo := f.path("work/sep")
-		if err := os.MkdirAll(f.path("meta"), 0o755); err != nil {
+	// separate makes a repository at rel with its Git directory at gitDir. The
+	// search must find the committed file name and hide the ignored ign.txt.
+	separate := func(rel, gitDir, name string) string {
+		t.Helper()
+		repo := f.path(rel)
+		if err := os.MkdirAll(filepath.Dir(gitDir), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		gitRunIn(t, f.root, "init", "-q", "--separate-git-dir", f.path("meta/sep.git"), repo)
-		f.graphFile("work/sep/s.txt", marker)
+		gitRunIn(t, f.root, "init", "-q", "--separate-git-dir", gitDir, repo)
+		f.graphFile(rel+"/"+name, marker)
 		writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "ign.txt\n")
-		gitRunIn(t, repo, "add", "s.txt", ".gitignore")
-		gitRunIn(t, repo, "commit", "-m", "content")
-		addTestSubmodule(t, repo, child, "sub")
-		f.graphFile("work/sep/ign.txt", marker)
-		setTestUserCache(t)
+		gitRunIn(t, repo, "add", name, ".gitignore")
+		gitRunIn(t, repo, "commit", "-q", "-m", "content")
+		f.graphFile(rel+"/ign.txt", marker)
+		return repo
+	}
+	// symlinked is separate with a `.git` symlink in place of the `.git` file.
+	symlinked := func(rel, gitDir, name string) string {
+		t.Helper()
+		repo := separate(rel, gitDir, name)
+		if err := os.Remove(filepath.Join(repo, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(gitDir, filepath.Join(repo, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		return repo
+	}
 
-		out, err := seek(t, "--lexical-only", marker, f.path("work"))
+	parent := f.graphRepo("work/parent", "p.txt", marker)
+	addTestSubmodule(t, parent, source, "sub")
+	worktree := f.path("work/wt")
+	gitRunIn(t, parent, "worktree", "add", "-q", "-b", "wt", worktree)
+	gitRunIn(t, worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
+	separate("work/parent/nested", f.path("meta/nested.git"), "n.txt")
+	addTestSubmodule(t, separate("work/sep", f.path("meta/sep.git"), "s.txt"), source, "sub")
+	// A store of Git directories, or a Git directory inside the work tree, is
+	// no other work tree.
+	symlinked("work/stored", f.path("store/repo/.git"), "r.txt")
+	symlinked("work/inside", f.path("work/inside/meta/.git"), "r.txt")
+	linked := symlinked("work/mid/symgit", f.path("store/x.git"), "inner.txt")
+	// A case-insensitive file system maps ".GIT" to the Git directory, so Git
+	// hides the ignored file. On a case-sensitive file system, ".GIT" is no
+	// Git entry: the folder walk shows each file.
+	writeFixtureFile(t, f.path("work/upper/.gitignore"), "ign.txt\n")
+	upper := f.graphRepo("work/upper", "u.txt", marker)
+	if err := os.Rename(filepath.Join(upper, ".git"), filepath.Join(upper, ".GIT")); err != nil {
+		t.Fatal(err)
+	}
+	f.graphFile("work/upper/ign.txt", marker)
+	setTestUserCache(t)
+
+	// found returns the path below the fixture root of each printed file.
+	found := func(t *testing.T, operand string) []string {
+		t.Helper()
+		out, err := seek(t, "--lexical-only", marker, operand)
 		if err != nil {
-			t.Fatalf("run: %v\n%s", err, out)
+			t.Fatalf("run %q: %v\n%s", operand, err, out)
 		}
-		for _, want := range []string{filepath.Join(repo, "s.txt"), filepath.Join(repo, "sub", "c.txt")} {
-			if !strings.Contains(out, want) {
-				t.Fatalf("missing %s in output:\n%s", want, out)
-			}
-		}
-		if strings.Contains(out, "ign.txt") {
-			t.Fatalf("Git-ignored file found:\n%s", out)
-		}
-	})
-
-	t.Run("pointer to another project's submodule", func(t *testing.T) {
-		f := newGraphFixture(t)
-		child := f.graphRepo("source", "private.txt", marker)
-		victim := f.graphRepo("victim", "v.txt", marker)
-		addTestSubmodule(t, victim, child, "sec")
-		evil := f.path("dl/evil")
-		writeFixtureFile(t, filepath.Join(evil, ".git"), "gitdir: "+filepath.Join(victim, ".git", "modules", "sec")+"\n")
-		f.graphFile("dl/evil/local.txt", marker)
-		f.graphFile("dl/loose.txt", marker)
-		setTestUserCache(t)
-		logs := captureTestLogs(t, slog.LevelWarn)
-
-		got := graphSearch(t, marker, f.path("dl"))
-		if _, ok := got["source/private.txt"]; ok {
-			t.Fatalf("another project's file found: %v", got)
-		}
-		if _, ok := got["dl/loose.txt"]; !ok {
-			t.Fatalf("loose file not found: %v", got)
-		}
-		if records := logs.Records(); len(records) == 0 {
-			t.Fatal("no warning for the pointer that Git does not use for this directory")
-		}
-	})
-
-	// A `.git` entry below a folder root can name the Git directory of
-	// another work tree, in any form. Its node fails, and the files of the
-	// other repository stay absent.
-	for _, form := range []string{"file pointer", "pointer through a symlink", ".git symlink", "another worktree's admin dir", ".git directory with commondir"} {
-		t.Run("foreign Git directory: "+form, func(t *testing.T) {
-			f := newGraphFixture(t)
-			victim := f.graphRepo("victim", "v.txt", marker)
-			// A skip-worktree file is clean for Git in any work tree, so a
-			// search that accepted the pointer would show its committed
-			// content under dl/evil.
-			gitRunIn(t, victim, "update-index", "--skip-worktree", "v.txt")
-			indexBefore, err := os.ReadFile(filepath.Join(victim, ".git", "index"))
+		paths := printedFiles(out)
+		for i, path := range paths {
+			rel, err := filepath.Rel(f.root, path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			evil := f.path("dl/evil")
-			if err := os.MkdirAll(evil, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			gitFile := filepath.Join(evil, ".git")
-			switch form {
-			case "file pointer":
-				writeFixtureFile(t, gitFile, "gitdir: "+filepath.Join(victim, ".git")+"\n")
-			case "pointer through a symlink":
-				if err := os.Symlink(filepath.Join(victim, ".git"), f.path("dl/alias")); err != nil {
-					t.Fatal(err)
-				}
-				writeFixtureFile(t, gitFile, "gitdir: ../alias\n")
-			case ".git symlink":
-				if err := os.Symlink(filepath.Join(victim, ".git"), gitFile); err != nil {
-					t.Fatal(err)
-				}
-			case "another worktree's admin dir":
-				gitRunIn(t, victim, "worktree", "add", "-q", "-b", "wt", f.path("victim-wt"))
-				writeFixtureFile(t, gitFile, "gitdir: "+filepath.Join(victim, ".git", "worktrees", "victim-wt")+"\n")
-			case ".git directory with commondir":
-				// Objects and refs from another repository.
-				writeGitTriadAt(t, gitFile)
-				writeFixtureFile(t, filepath.Join(gitFile, "commondir"), filepath.Join(victim, ".git")+"\n")
-			}
-			f.graphFile("dl/loose.txt", marker)
-			setTestUserCache(t)
-			logs := captureTestLogs(t, slog.LevelWarn)
-
-			got := slices.Sorted(maps.Keys(graphSearch(t, marker, f.path("dl"))))
-			if want := []string{"dl/loose.txt"}; !slices.Equal(got, want) {
-				t.Fatalf("found %q, want %q", got, want)
-			}
-			// The skipped node gets one WARN record whose cause names the
-			// foreign Git directory, not a Git failure.
-			var skipped []slog.Record
-			for _, record := range logs.Records() {
-				if record.Message == "Skipped a search node; its results are missing" {
-					skipped = append(skipped, record)
-				}
-			}
-			if len(skipped) != 1 || !logsMention(skipped, "points to the Git directory of") {
-				t.Fatalf("%d skip warnings, want one foreign-directory warning for a .git entry of another work tree: %v",
-					len(skipped), logs.Records())
-			}
-			if indexAfter, err := os.ReadFile(filepath.Join(victim, ".git", "index")); err != nil || !bytes.Equal(indexAfter, indexBefore) {
-				t.Fatalf("the search rewrote the other repository's index (err=%v)", err)
-			}
-		})
+			paths[i] = filepath.ToSlash(rel)
+		}
+		return paths
 	}
 
-	// A `.git` symlink to a store of Git directories, or to a Git directory
-	// kept inside the work tree, is the work tree's own.
-	for _, layout := range []string{"external store", "inside the work tree"} {
-		t.Run(".git symlink to "+layout, func(t *testing.T) {
-			f := newGraphFixture(t)
-			repo := f.path("folder/repo")
-			gitDir := f.path("store/repo/.git")
-			if layout == "inside the work tree" {
-				gitDir = filepath.Join(repo, "meta", ".git")
+	t.Run("own Git directory", func(t *testing.T) {
+		want := []string{
+			"work/inside/r.txt",
+			"work/mid/symgit/inner.txt",
+			"work/parent/nested/n.txt",
+			"work/parent/p.txt",
+			"work/parent/sub/c.txt",
+			"work/sep/s.txt",
+			"work/sep/sub/c.txt",
+			"work/stored/r.txt",
+			"work/upper/u.txt",
+			"work/wt/p.txt",
+			"work/wt/sub/c.txt",
+		}
+		if _, err := os.Stat(filepath.Join(upper, ".git")); err != nil {
+			want = append(want, "work/upper/ign.txt")
+			slices.Sort(want)
+		}
+		if got := found(t, f.path("work")); !slices.Equal(got, want) {
+			t.Fatalf("found %q\nwant %q", got, want)
+		}
+		// The repository as the operand, and from the folder above it.
+		for _, operand := range []string{linked, filepath.Dir(linked)} {
+			if got := found(t, operand); !slices.Equal(got, []string{"work/mid/symgit/inner.txt"}) {
+				t.Fatalf("operand %s: found %q, want the file of the repository", operand, got)
 			}
-			if err := os.MkdirAll(filepath.Dir(gitDir), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(repo, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			gitRunIn(t, f.root, "init", "-q", "--separate-git-dir", gitDir, repo)
-			if err := os.Remove(filepath.Join(repo, ".git")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(gitDir, filepath.Join(repo, ".git")); err != nil {
-				t.Fatal(err)
-			}
-			f.graphFile("folder/repo/r.txt", marker)
-			gitRunIn(t, repo, "add", "r.txt")
-			gitRunIn(t, repo, "commit", "-q", "-m", "content")
-			setTestUserCache(t)
-			if got := slices.Sorted(maps.Keys(graphSearch(t, marker, f.path("folder")))); !slices.Equal(got, []string{"folder/repo/r.txt"}) {
-				t.Fatalf("found %q, want the repository's file", got)
-			}
-		})
-	}
+		}
+	})
 
 	// On a case-sensitive file system, the parent typed in another case
 	// names no file.
 	t.Run("nested repository below a parent typed in another case", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.graphRepo("repoC", "c.txt", marker)
-		upper := filepath.Join(filepath.Dir(repo), "REPOC")
-		// A separate Git directory makes the nested repository one that Git
-		// classifies.
-		if err := os.MkdirAll(f.path("meta"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		nested := filepath.Join(repo, "nested")
-		gitRunIn(t, f.root, "init", "-q", "--separate-git-dir", f.path("meta/nested.git"), nested)
-		f.graphFile("repoC/nested/n.txt", marker)
-		gitRunIn(t, nested, "add", "n.txt")
-		gitRunIn(t, nested, "commit", "-q", "-m", "nested")
-		setTestUserCache(t)
-		if _, err := os.Stat(upper); err != nil {
-			requireMissingOperand(t, upper)
+		typed := f.path("work/PARENT")
+		if _, err := os.Stat(typed); err != nil {
+			requireMissingOperand(t, typed)
 			return
 		}
-		got := slices.Sorted(maps.Keys(graphSearch(t, marker, upper)))
-		if want := []string{"repoC/c.txt", "repoC/nested/n.txt"}; !slices.Equal(got, want) {
+		got := slices.Sorted(maps.Keys(graphSearch(t, marker, typed)))
+		if want := []string{"source/c.txt", "work/parent/nested/n.txt", "work/parent/p.txt"}; !slices.Equal(got, want) {
 			t.Fatalf("found %q, want %q", got, want)
 		}
 	})
 
-	// A case-insensitive file system maps ".GIT" to the Git directory, so Git
-	// hides the ignored file. On a case-sensitive file system, ".GIT" is no
-	// Git entry: the folder walk shows each file.
-	t.Run("upper-case .GIT", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.graphRepo("folder/repo", "r.txt", marker)
-		if err := os.Rename(filepath.Join(repo, ".git"), filepath.Join(repo, ".GIT")); err != nil {
-			t.Fatal(err)
-		}
-		writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "ign.txt\n")
-		want := []string{"folder/repo/ign.txt", "folder/repo/r.txt"}
-		if _, err := os.Stat(filepath.Join(repo, ".git")); err == nil {
-			gitRunIn(t, repo, "add", ".gitignore")
-			gitRunIn(t, repo, "commit", "-q", "-m", "ignore")
-			want = []string{"folder/repo/r.txt"}
-		}
-		f.graphFile("folder/repo/ign.txt", marker)
-		setTestUserCache(t)
-		got := slices.Sorted(maps.Keys(graphSearch(t, marker, f.path("folder"))))
-		if !slices.Equal(got, want) {
-			t.Fatalf("found %q, want %q", got, want)
-		}
-	})
-
-	t.Run("symlinked .git from each ancestor", func(t *testing.T) {
-		f := newGraphFixture(t)
-		repo := f.path("outer/mid/symgit")
-		if err := os.MkdirAll(f.path("store"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(repo), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		gitRunIn(t, f.root, "init", "-q", "--separate-git-dir="+f.path("store/x.git"), repo)
-		if err := os.Remove(filepath.Join(repo, ".git")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(f.path("store/x.git"), filepath.Join(repo, ".git")); err != nil {
-			t.Fatal(err)
-		}
-		f.graphFile("outer/mid/symgit/inner.txt", marker)
-		writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "ign.txt\n")
-		gitRunIn(t, repo, "add", "inner.txt", ".gitignore")
-		gitRunIn(t, repo, "commit", "-m", "content")
-		f.graphFile("outer/mid/symgit/ign.txt", marker)
-		setTestUserCache(t)
-		for _, operand := range []string{repo, f.path("outer/mid"), f.path("outer")} {
-			got := slices.Sorted(maps.Keys(graphSearch(t, marker, operand)))
-			if want := []string{"outer/mid/symgit/inner.txt"}; !slices.Equal(got, want) {
-				t.Fatalf("operand %s: found %q, want %q", operand, got, want)
-			}
-		}
-	})
-
-	t.Run("submodule of a linked worktree", func(t *testing.T) {
-		f := newGraphFixture(t)
-		child := f.graphRepo("source", "c.txt", marker)
-		parent := f.graphRepo("work/parent", "p.txt", marker)
-		addTestSubmodule(t, parent, child, "sub")
-		worktree := f.path("work/wt")
-		gitRunIn(t, parent, "worktree", "add", "-q", "-b", "wt", worktree)
-		gitRunIn(t, worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
-		setTestUserCache(t)
-
-		out, err := seek(t, "--lexical-only", marker, f.path("work"))
+	// Each repository below "dl" fails, with one warning that gives the cause.
+	// Its files, and those of the other repository, stay absent. The folder
+	// "dl" itself does not fail.
+	t.Run("Git directory of another work tree", func(t *testing.T) {
+		// A skip-worktree file is clean for Git in any work tree, so a search
+		// that accepted a pointer would show its committed content below "dl".
+		gitRunIn(t, parent, "update-index", "--skip-worktree", "p.txt")
+		parentGit := filepath.Join(parent, ".git")
+		indexBefore, err := os.ReadFile(filepath.Join(parentGit, "index"))
 		if err != nil {
-			t.Fatalf("run: %v\n%s", err, out)
+			t.Fatal(err)
 		}
-		for _, want := range []string{filepath.Join(parent, "sub", "c.txt"), filepath.Join(worktree, "sub", "c.txt")} {
-			if !strings.Contains(out, want) {
-				t.Fatalf("missing %s in output:\n%s", want, out)
+		pointer := func(target string) func(gitFile string) {
+			return func(gitFile string) { writeFixtureFile(t, gitFile, "gitdir: "+target+"\n") }
+		}
+		symlink := func(target, link string) {
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
 			}
+		}
+		const foreign = "%s points to the Git directory of "
+		forms := []struct {
+			name  string
+			cause string // a format for the path of the `.git` entry
+			point func(gitFile string)
+		}{
+			{"file", foreign, pointer(parentGit)},
+			{"file-through-symlink", foreign, pointer("../alias")},
+			{"symlink", foreign, func(gitFile string) { symlink(parentGit, gitFile) }},
+			{"worktree-admin", foreign, pointer(filepath.Join(parentGit, "worktrees", "wt"))},
+			{"commondir", foreign, func(gitFile string) {
+				// Objects and refs from another repository.
+				writeGitTriadAt(t, gitFile)
+				writeFixtureFile(t, filepath.Join(gitFile, "commondir"), parentGit+"\n")
+			}},
+			{"submodule", "git does not use %s", pointer(filepath.Join(parentGit, "modules", "sub"))},
+		}
+		f.graphFile("dl/loose.txt", marker)
+		symlink(parentGit, f.path("dl/alias"))
+		for _, form := range forms {
+			f.graphFile("dl/"+form.name+"/local.txt", marker)
+			form.point(f.path("dl/" + form.name + "/.git"))
+		}
+		logs := captureTestLogs(t, slog.LevelWarn)
+
+		if got := found(t, f.path("dl")); !slices.Equal(got, []string{"dl/loose.txt"}) {
+			t.Fatalf("found %q, want dl/loose.txt only", got)
+		}
+		records := logs.Records()
+		if len(records) != len(forms) {
+			t.Errorf("%d warnings for %d failed nodes: %v", len(records), len(forms), records)
+		}
+		for _, form := range forms {
+			cause := fmt.Sprintf(form.cause, filepath.Join(canonicalCorpusPath(f.root), "dl", form.name, ".git"))
+			if !slices.ContainsFunc(records, func(record slog.Record) bool {
+				return record.Message == "Skipped a search node; its results are missing" && logsMention([]slog.Record{record}, cause)
+			}) {
+				t.Errorf("%s: no warning with %q: %v", form.name, cause, records)
+			}
+		}
+		if indexAfter, err := os.ReadFile(filepath.Join(parentGit, "index")); err != nil || !bytes.Equal(indexAfter, indexBefore) {
+			t.Fatalf("the search rewrote the other repository's index (err=%v)", err)
 		}
 	})
 }
 
-// TestGraphGitProcessCount runs a warm search over a folder with three
-// repositories, one of them with a submodule. The command runs one git status
-// and one git ls-files --stage per Git node. No status recurses into a
-// submodule.
+// TestGraphGitProcessCount counts the Git processes of a search. The folder
+// holds a repository and a parent repository with a submodule. A cold search
+// and a warm search each run one git status and one git ls-files --stage per
+// Git node. So a cold build runs no second status. No status recurses into a
+// submodule. The command reads the filter drivers of each repository once. A
+// cold search that also builds vectors runs the same commands for its one node.
 func TestGraphGitProcessCount(t *testing.T) {
 	requireTools(t)
 	const marker = "zqgraphprocessmarker"
 	f := newGraphFixture(t)
 	child := f.graphRepo("source", "c.txt", marker)
-	for _, rel := range []string{"a", "b"} {
-		f.graphRepo("folder/"+rel, "x.txt", marker)
-	}
+	repo := f.graphRepo("folder/a", "x.txt", marker)
 	parent := f.graphRepo("folder/parent", "p.txt", marker)
 	addTestSubmodule(t, parent, child, "sub")
 	setTestUserCache(t)
-	const nodes = 4 // a, b, parent, parent/sub
-	if got := graphSearch(t, marker, f.path("folder")); len(got) != nodes {
-		t.Fatalf("cold search found %v, want %d files", got, nodes)
-	}
-
-	trace := filepath.Join(t.TempDir(), "trace")
-	t.Setenv("GIT_TRACE", trace)
-	if got := graphSearch(t, marker, f.path("folder")); len(got) != nodes {
-		t.Fatalf("warm search found %v, want %d files", got, nodes)
-	}
-	data, err := os.ReadFile(trace)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// requireCounts runs search and checks that it ran one git status and one
+	// git ls-files --stage per node. It returns the trace of the Git processes.
 	// "status --porcelain" also matches Git's own recursive call into a
 	// submodule (--porcelain=2), which must not run.
-	for _, command := range []string{"status --porcelain", "ls-files -z --stage"} {
-		if n := strings.Count(string(data), command); n != nodes {
-			t.Fatalf("%q ran %d times for %d Git nodes:\n%s", command, n, nodes, data)
+	requireCounts := func(t *testing.T, nodes int, search func(t *testing.T)) string {
+		t.Helper()
+		trace := filepath.Join(t.TempDir(), "trace")
+		t.Setenv("GIT_TRACE", trace)
+		search(t)
+		data, err := os.ReadFile(trace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range []string{"status --porcelain", "ls-files -z --stage"} {
+			if n := strings.Count(string(data), command); n != nodes {
+				t.Fatalf("%q ran %d times for %d Git nodes:\n%s", command, n, nodes, data)
+			}
+		}
+		return string(data)
+	}
+	const nodes = 3 // a, parent, parent/sub
+	searchFolder := func(t *testing.T) {
+		t.Helper()
+		if got := graphSearch(t, marker, f.path("folder")); len(got) != nodes {
+			t.Fatalf("found %v, want %d files", got, nodes)
 		}
 	}
-}
-
-// TestGraphGitProcessCountCold counts Git processes on a cold search of a
-// folder with two repositories. It runs with and without vectors; the vector
-// run searches one of the repositories. Each Git node gets one status and one
-// index listing, and the cold build runs no second status.
-func TestGraphGitProcessCountCold(t *testing.T) {
-	requireTools(t)
-	const marker = "zqgraphcoldprocessmarker"
-	for _, vectors := range []bool{false, true} {
-		t.Run(fmt.Sprintf("vectors=%t", vectors), func(t *testing.T) {
-			f := newGraphFixture(t)
-			for _, rel := range []string{"a", "b"} {
-				f.graphRepo("folder/"+rel, "x.txt", marker+" "+marker)
-			}
-			setTestUserCache(t)
-			trace := filepath.Join(t.TempDir(), "trace")
-			t.Setenv("GIT_TRACE", trace)
-			t.Chdir(t.TempDir())
-			query := marker
-			search := func() error {
-				_, err := seek(t, "--lexical-only", query, f.path("folder"))
-				return err
-			}
-			if vectors {
-				// The vector run searches one Git node.
-				query = marker + " " + marker
-				search = func() error {
-					_, _, err := stubSearch(t, payloadFar, query, f.path("folder/a"))
-					return err
-				}
-			}
-			if err := search(); err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(trace)
+	trace := requireCounts(t, nodes, searchFolder)
+	if reads := strings.Count(trace, "config --show-scope"); reads != nodes {
+		t.Fatalf("driver list read %d times for %d Git nodes, want one each", reads, nodes)
+	}
+	t.Run("warm", func(t *testing.T) { requireCounts(t, nodes, searchFolder) })
+	t.Run("cold with vectors", func(t *testing.T) {
+		setTestUserCache(t)
+		requireCounts(t, 1, func(t *testing.T) {
+			_, model, err := stubSearch(t, payloadFar, marker+" "+marker, repo)
 			if err != nil {
 				t.Fatal(err)
 			}
-			nodes := 2
-			if vectors {
-				nodes = 1
-			}
-			for _, command := range []string{"status --porcelain", "ls-files -z --stage"} {
-				if n := strings.Count(string(data), command); n != nodes {
-					t.Fatalf("%q ran %d times for %d Git nodes:\n%s", command, n, nodes, data)
-				}
+			if model.embeds.Load() == 0 {
+				t.Fatal("the semantic build did not run, so the test proves nothing")
 			}
 		})
-	}
+	})
 }
 
 // TestGraphChildJoinsAtParentListingEnd expands the graph of a parent
-// repository with submodules. A Git shim holds the parent's git status until a
+// repository with a submodule. A Git shim holds the parent's git status until a
 // child's git status ran (60 s at most). So a child that waits for the
 // parent's git status fails the test. A child of a parent whose git status
-// fails stays a node. A submodule outside the scope of the seed gets no
-// capture. With one slot and no hold, the expansion ends.
+// fails stays a node. With one slot and no hold, the expansion ends. With an
+// operand below the parent, the child inside the operand is a whole node, and a
+// submodule outside the operand gets no capture.
 func TestGraphChildJoinsAtParentListingEnd(t *testing.T) {
 	requireTools(t)
 	const marker = "zqlistingendmarker"
+	// SEEK_TEST_CHILD_RAN names the FIFO of the hold, or is empty for no hold.
 	const shim = `dir=$(pwd -P)
 case "$subcommand $dir" in
 "status "*/sub)
   if [ "$SEEK_TEST_CHILD_FAILS" = 1 ]; then
-    touch "$SEEK_TEST_CHILD_RAN"
     echo forced-child-status-failure >&2
-    exit 43
+    code=43
+  else
+    "$SEEK_TEST_REAL_GIT" "$@"
+    code=$?
   fi
-  "$SEEK_TEST_REAL_GIT" "$@"
-  code=$?
-  touch "$SEEK_TEST_CHILD_RAN"
+  [ -z "$SEEK_TEST_CHILD_RAN" ] || echo ran >"$SEEK_TEST_CHILD_RAN"
   exit "$code"
   ;;
 "status "*/parent)
-  if [ "$SEEK_TEST_HOLD" = 1 ]; then
-    seek_test_hold "$SEEK_TEST_CHILD_RAN" "$SEEK_TEST_LATE"
-  fi
+  [ -z "$SEEK_TEST_CHILD_RAN" ] || read -r ran <"$SEEK_TEST_CHILD_RAN"
   if [ "$SEEK_TEST_PARENT_FAILS" = 1 ]; then
     echo forced-parent-status-failure >&2
     exit 42
@@ -585,34 +480,43 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 		}
 		return ""
 	}
+	f := newGraphFixture(t)
+	source := f.graphRepo("source", "c.txt", marker)
+	parent := f.graphRepo("parent", "p.txt", marker)
+	addTestSubmodule(t, parent, source, "libs/sub")
 	for _, tc := range []struct {
 		name                    string
-		subs                    []string
-		operand                 string // below the parent; "" is its root
 		childFails, parentFails bool
 		oneSlot                 bool     // GOMAXPROCS=1 and no hold
+		scoped                  bool     // the operand libs, and a second submodule outside it
 		roots                   []string // below the fixture root
 		warning                 string   // text of the one warning; "" for none
 		statuses                int      // git status runs that reach Git
 	}{
-		{name: "healthy child", subs: []string{"sub"}, roots: []string{"parent", "parent/sub"}, statuses: 2},
-		{name: "failed child", subs: []string{"sub"}, childFails: true, roots: []string{"parent"}, warning: "forced-child-status-failure", statuses: 1},
-		{name: "parent status fails", subs: []string{"sub"}, parentFails: true, roots: []string{"parent/sub"}, warning: "forced-parent-status-failure", statuses: 1},
-		{name: "scoped seed", subs: []string{"libs/sub", "other/sub"}, operand: "libs", roots: []string{"parent", "parent/libs/sub"}, statuses: 2},
-		{name: "one slot", subs: []string{"sub"}, oneSlot: true, roots: []string{"parent", "parent/sub"}, statuses: 2},
+		{name: "healthy child", roots: []string{"parent", "parent/libs/sub"}, statuses: 2},
+		{name: "failed child", childFails: true, roots: []string{"parent"}, warning: "forced-child-status-failure", statuses: 1},
+		{name: "parent status fails", parentFails: true, roots: []string{"parent/libs/sub"}, warning: "forced-parent-status-failure", statuses: 1},
+		{name: "one slot", oneSlot: true, roots: []string{"parent", "parent/libs/sub"}, statuses: 2},
+		// The last row: its second submodule stays in the parent.
+		{name: "scoped seed", scoped: true, roots: []string{"parent", "parent/libs/sub"}, statuses: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newGraphFixture(t)
-			parent := f.graphRepo("parent", "p.txt", marker)
-			for i, sub := range tc.subs {
-				addTestSubmodule(t, parent, f.graphRepo(fmt.Sprintf("source%d", i), "c.txt", marker), sub)
+			operand := parent
+			if tc.scoped {
+				addTestSubmodule(t, parent, source, "other/sub")
+				operand = filepath.Join(parent, "libs")
 			}
 			setTestUserCache(t)
 			marks := t.TempDir()
-			late, trace := filepath.Join(marks, "late"), filepath.Join(marks, "trace")
-			t.Setenv("SEEK_TEST_CHILD_RAN", filepath.Join(marks, "child-ran"))
-			t.Setenv("SEEK_TEST_LATE", late)
-			t.Setenv("SEEK_TEST_HOLD", flag(!tc.oneSlot))
+			trace, childRan := filepath.Join(marks, "trace"), ""
+			if !tc.oneSlot {
+				childRan = filepath.Join(marks, "child-ran")
+				// The shim of the child opens the gate. The FIFO keeps its line
+				// until the parent reads it, so a child never waits for the
+				// parent.
+				shimGate(t, childRan)
+			}
+			t.Setenv("SEEK_TEST_CHILD_RAN", childRan)
 			t.Setenv("SEEK_TEST_CHILD_FAILS", flag(tc.childFails))
 			t.Setenv("SEEK_TEST_PARENT_FAILS", flag(tc.parentFails))
 			t.Setenv("GIT_TRACE", trace)
@@ -623,9 +527,11 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 				defer runtime.GOMAXPROCS(prev)
 			}
 			logs := captureTestLogs(t, slog.LevelWarn)
-			plans, err := planCorpora(withCommandWarnings(t.Context()), []string{filepath.Join(parent, tc.operand)})
-			if _, statErr := os.Stat(late); statErr == nil {
-				t.Fatal("the parent's git status ended before the child's git status ran: the child did not join at the parent's git ls-files end")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			plans, err := planCorpora(withCommandWarnings(ctx), []string{operand})
+			if ctx.Err() != nil {
+				t.Fatal("the child's git status did not run during the parent's git status: the child did not join at the parent's git ls-files end")
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -635,6 +541,9 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 			for _, plan := range plans {
 				rel, _ := filepath.Rel(root, plan.root)
 				roots = append(roots, filepath.ToSlash(rel))
+				if isParent := plan.root == canonicalCorpusPath(parent); (plan.scope != nil) != (isParent && tc.scoped) {
+					t.Errorf("%s: scope=%#v, want a scope only for the parent of the scoped seed", rel, plan.scope)
+				}
 			}
 			if !slices.Equal(roots, tc.roots) {
 				t.Fatalf("roots=%q, want %q", roots, tc.roots)
@@ -722,19 +631,16 @@ func TestGitNodeSkipsUntrackedBareRepo(t *testing.T) {
 
 // TestGraphFailedChildWarnsOnce reaches a repository with a broken submodule
 // twice: through a scoped operand and through a folder walk that widens the
-// scope. The broken child warns once.
+// scope. The broken child warns once. Its `.git` file names a missing Git
+// directory, so Git never reads the commit that the gitlink names.
 func TestGraphFailedChildWarnsOnce(t *testing.T) {
 	requireTools(t)
 	const marker = "zqwarnoncemarker"
 	f := newGraphFixture(t)
-	child := f.graphRepo("source", "c.txt", marker)
 	parent := f.graphRepo("folder/parent", "p.txt", marker)
-	if err := os.MkdirAll(filepath.Join(parent, "libs"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	addTestSubmodule(t, parent, child, "libs/sub")
-	sub := filepath.Join(parent, "libs", "sub")
-	writeFixtureFile(t, filepath.Join(sub, ".git"), "gitdir: ../../missing\n")
+	gitRunIn(t, parent, "update-index", "--add", "--cacheinfo", gitlinkMode+","+strings.Repeat("a1", 20)+",libs/sub")
+	gitRunIn(t, parent, "commit", "-q", "-m", "add a gitlink")
+	writeFixtureFile(t, filepath.Join(parent, "libs", "sub", ".git"), "gitdir: ../../missing\n")
 	setTestUserCache(t)
 	for range 5 {
 		logs := captureTestLogs(t, slog.LevelWarn)

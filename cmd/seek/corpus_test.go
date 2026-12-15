@@ -290,7 +290,8 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 	requireGit(t)
 	setTestUserCache(t)
 
-	currentRepo := initGitRepo(t, "current.go", "package current\n")
+	currentRepo := initGitRepo(t, "nested/file.go", "package nested\n")
+	externalRepo := initGitRepo(t, "external.go", "package external\n")
 	cases := []struct {
 		name        string
 		target      func(t *testing.T) string
@@ -301,17 +302,8 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 	}{
 		{
 			name: "current git exact tracked file",
-			target: func(t *testing.T) string {
-				target := filepath.Join(currentRepo, "nested", "file.go")
-				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(target, []byte("package nested\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				gitRunIn(t, currentRepo, "add", ".")
-				gitRunIn(t, currentRepo, "commit", "-m", "nested")
-				return target
+			target: func(*testing.T) string {
+				return filepath.Join(currentRepo, "nested", "file.go")
 			},
 			wantKind:    corpusKindGit,
 			wantRoot:    func(string) string { return currentRepo },
@@ -334,8 +326,7 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 		},
 		{
 			name: "external git exact tracked file",
-			target: func(t *testing.T) string {
-				externalRepo := initGitRepo(t, "external.go", "package external\n")
+			target: func(*testing.T) string {
 				return filepath.Join(externalRepo, "external.go")
 			},
 			// The repository root is the directory of the file.
@@ -347,7 +338,6 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 		{
 			name: "external git non-root directory",
 			target: func(t *testing.T) string {
-				externalRepo := initGitRepo(t, "external.go", "package external\n")
 				target := filepath.Join(externalRepo, "nested")
 				if err := os.MkdirAll(target, 0o755); err != nil {
 					t.Fatal(err)
@@ -546,45 +536,6 @@ func TestPlanCorpora_GitDirectoryOperandDiscoversVisibleNestedGit(t *testing.T) 
 	}
 	if childPlan.scope != nil {
 		t.Fatalf("visible nested Git plan should own the whole child root, got %#v", childPlan.scope)
-	}
-}
-
-func TestPlanCorpora_GitDirectoryOperandDiscoversSubmoduleGitlink(t *testing.T) {
-	requireGit(t)
-	setTestUserCache(t)
-
-	currentRepo := initGitRepo(t, "current.go", "package current\n")
-	scope := filepath.Join(currentRepo, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, currentRepo, "add", "scope")
-	gitRunIn(t, currentRepo, "commit", "-m", "add scope")
-
-	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n")
-	addTestSubmodule(t, currentRepo, subSrc, filepath.Join("scope", "sub"))
-	submoduleRoot := filepath.Join(scope, "sub")
-
-	plans, err := planCorpora(context.Background(), []string{scope})
-	if err != nil {
-		t.Fatalf("planCorpora: %v", err)
-	}
-
-	var childPlan *node
-	for i := range plans {
-		if plans[i].root == resolvedPath(t, submoduleRoot) {
-			childPlan = &plans[i]
-			break
-		}
-	}
-	if childPlan == nil {
-		t.Fatalf("expected submodule Git plan, got %#v", plans)
-	}
-	if childPlan.scope != nil {
-		t.Fatalf("submodule Git plan should own the whole child root, got %#v", childPlan.scope)
 	}
 }
 

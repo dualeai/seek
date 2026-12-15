@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,28 +95,6 @@ func TestRun_EmptyGitRepoReturnsNoMatch(t *testing.T) {
 	_, err := seek(t, "--lexical-only", "absent_empty_repo_marker")
 	if !errors.Is(err, errNoMatch) {
 		t.Fatalf("expected no match for empty git repo, got %v", err)
-	}
-}
-
-// TestIntegration_StagedButNotCommitted verifies that git status lists a file
-// that is staged (git add) but not committed, and that the search finds it.
-func TestIntegration_StagedButNotCommitted(t *testing.T) {
-	requireTools(t)
-
-	dir := initGitRepo(t, "app.go", "package main\n// original\n")
-
-	// Create new file and stage it
-	if err := os.WriteFile(filepath.Join(dir, "staged.go"), []byte("package main\n// staged_only_marker\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, dir, "add", "staged.go")
-
-	files, err := runSeekInRepo(t, dir, "staged_only_marker")
-	if err != nil {
-		t.Fatalf("search failed: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for staged-but-not-committed file")
 	}
 }
 
@@ -436,32 +415,32 @@ func TestIntegration_GitignoredFileNotIndexed(t *testing.T) {
 	}
 }
 
-// TestIntegration_EmptyFileCommittedAndUncommitted verifies that empty files
-// (0 bytes) don't cause issues in either committed or uncommitted paths.
-func TestIntegration_EmptyFileCommittedAndUncommitted(t *testing.T) {
+// TestIntegration_StagedAndEmptyFiles searches a repository with a file that
+// is staged (git add) but not committed. The repository also has two empty
+// files (0 bytes), one committed and one untracked. Git status lists the staged
+// file, and the search finds it. The empty files do not stop the search of the
+// other files.
+func TestIntegration_StagedAndEmptyFiles(t *testing.T) {
 	requireTools(t)
 
-	dir := initGitRepo(t, "app.go", "package main\n// has_content\n")
+	dir := t.TempDir()
+	writeFixtureFile(t, filepath.Join(dir, "empty.go"), "")
+	initGitRepoNoRemoteAt(t, dir, "app.go", "package main\n// has_content\n")
+	writeFixtureFile(t, filepath.Join(dir, "staged.go"), "package main\n// staged_only_marker\n")
+	gitRunIn(t, dir, "add", "staged.go")
+	writeFixtureFile(t, filepath.Join(dir, "empty_new.go"), "")
 
-	// Create empty committed file
-	if err := os.WriteFile(filepath.Join(dir, "empty.go"), []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, dir, "add", "empty.go")
-	gitRunIn(t, dir, "commit", "-m", "add empty file")
-
-	// Create empty untracked file
-	if err := os.WriteFile(filepath.Join(dir, "empty_new.go"), []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Should not crash; search should still work for the content file
-	files, err := runSeekInRepo(t, dir, "has_content")
-	if err != nil {
-		t.Fatalf("search failed with empty files present: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for content file when empty files exist")
+	for _, tc := range []struct{ pattern, file string }{
+		{"has_content", "app.go"},
+		{"staged_only_marker", "staged.go"},
+	} {
+		files, err := runSeekInRepo(t, dir, tc.pattern)
+		if err != nil {
+			t.Fatalf("search %s: %v", tc.pattern, err)
+		}
+		if !slices.Equal(files, []string{tc.file}) {
+			t.Fatalf("search %s: files=%q, want %s", tc.pattern, files, tc.file)
+		}
 	}
 }
 
@@ -533,52 +512,6 @@ func TestIntegration_MergeConflictState(t *testing.T) {
 	}
 	if len(files) != 1 || files[0] != "app.go" {
 		t.Fatalf("files=%q, want the unmerged work-tree app.go", files)
-	}
-}
-
-// TestIntegration_SubmoduleDirtySkipped verifies that a submodule with an
-// untracked file does not stop a search of the host repository. Git status
-// (--ignore-submodules=dirty) does not list the submodule, so the host's
-// dirty-file reader never meets it.
-func TestIntegration_SubmoduleDirtySkipped(t *testing.T) {
-	requireTools(t)
-
-	dir := initGitRepo(t, "app.go", "package main\n// submodule_host_marker\n")
-
-	// Create a sub-repo to use as submodule source
-	subSrc := t.TempDir()
-	for _, args := range [][]string{
-		{"git", "init"},
-		{"git", "config", "user.email", "test@test.com"},
-		{"git", "config", "user.name", "Test"},
-	} {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Dir = subSrc
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v failed: %v\n%s", args, err, out)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(subSrc, "sub.go"), []byte("package sub\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, subSrc, "add", ".")
-	gitRunIn(t, subSrc, "commit", "-m", "sub initial")
-
-	// Allow local file transport and add submodule
-	addTestSubmodule(t, dir, subSrc, "mysub")
-
-	// Make the submodule dirty
-	if err := os.WriteFile(filepath.Join(dir, "mysub", "dirty.go"), []byte("package sub\n// dirty\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// The dirty submodule is its own node: the host search must not fail on it.
-	files, err := runSeekInRepo(t, dir, "submodule_host_marker")
-	if err != nil {
-		t.Fatalf("search with dirty submodule failed: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for host repo content")
 	}
 }
 
