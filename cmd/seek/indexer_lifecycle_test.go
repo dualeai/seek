@@ -203,18 +203,20 @@ func TestIndexDeltaDocuments_BuilderInitFail_ReleasesWeight(t *testing.T) {
 	}
 }
 
-// TestIndexDocuments_StressNoLeakUnderRace reads 12 MiB of files with the
-// dirty reader into indexDocuments, under a read budget of 4 MiB. The readers
+// TestIndexDocuments_StressNoLeakUnderRace reads 1.5 MiB of files with the
+// dirty reader into indexDocuments, under a read budget of 512 KiB. The readers
 // queue their Acquires, and the whole budget must return at the end.
-// swapReadSemaphoreForTest sets the small budget, so 12 MiB of files fill it
-// 3 times.
+// swapReadSemaphoreForTest sets the small budget, so 1.5 MiB of files fill it
+// 3 times. The content is above the 1.25 MiB shardMax, so the build starts a
+// shard while the readers run.
 func TestIndexDocuments_StressNoLeakUnderRace(t *testing.T) {
 	requireTools(t)
+	swapForTest(t, &shardMax, 1280*1024)
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 4 * 1024 * 1024 // 4 MiB
-	const fileSize = 256 * 1024              // 48 files of 256 KiB: 12 MiB
+	const testBudget int64 = 512 * 1024 // 512 KiB
+	const fileSize = 32 * 1024          // 48 files of 32 KiB: 1.5 MiB
 	const numFiles = 48
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()

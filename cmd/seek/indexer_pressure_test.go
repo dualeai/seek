@@ -18,16 +18,17 @@ import (
 // on. A consumer that keeps the weight until Finish blocks every goroutine of
 // the synctest bubble, and synctest.Test fails with a deadlock.
 //
-// swapReadSemaphoreForTest sets a 4 MiB budget, so 12 MiB of content is
+// swapReadSemaphoreForTest sets a 512 KiB budget, so 1.5 MiB of content is
 // enough. The default budget is at least 600 MiB.
 func TestIndexDocuments_ReadsBeyondTheBudget(t *testing.T) {
 	requireTools(t)
+	swapForTest(t, &shardMax, 1280*1024)
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 4 * 1024 * 1024 // 4 MiB
-	const chunk int64 = 1 * 1024 * 1024      // 1 MiB
-	const totalDocs = 12                     // 12 MiB cumulative > 4 MiB budget
+	const testBudget int64 = 512 * 1024 // 512 KiB
+	const chunk int64 = 128 * 1024      // 128 KiB
+	const totalDocs = 12                // 1.5 MiB cumulative > 512 KiB budget
 
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
@@ -72,8 +73,8 @@ func TestIndexDocuments_ReadsBeyondTheBudget(t *testing.T) {
 		if got := availableWeight(readSemaphore); got != testBudget {
 			t.Fatalf("semaphore leak after indexDocuments: got=%d want=%d", got, testBudget)
 		}
-		// With 12 MiB of content and the 10 MiB shardMax, the build makes at
-		// least two shards.
+		// With 1.5 MiB of content and the 1.25 MiB shardMax, the build makes
+		// at least two shards.
 		if n := repositoryShardCount(indexDir, "pressure_repo"); n < 2 {
 			t.Fatalf("expected >= 2 shards, got %d", n)
 		}
@@ -85,6 +86,7 @@ func TestIndexDocuments_ReadsBeyondTheBudget(t *testing.T) {
 // so Zoekt cannot write the shard of the document.
 func TestIndexDocuments_ReleasesWeightOnShardWriteError(t *testing.T) {
 	requireTools(t)
+	swapForTest(t, &shardMax, 64*1024)
 	done := withReadSemLock(t)
 	defer done()
 
@@ -100,13 +102,10 @@ func TestIndexDocuments_ReleasesWeightOnShardWriteError(t *testing.T) {
 	}
 	source := t.TempDir()
 
-	// One document of 11 MiB is above shardMax (10 MiB), so Add flushes it to
+	// One document of 72 KiB is above shardMax (64 KiB), so Add flushes it to
 	// a shard of its own. The shard write fails in the read-only indexDir, and
 	// Add returns the error.
-	payload := make([]byte, 11*1024*1024)
-	for i := range payload {
-		payload[i] = byte('p')
-	}
+	payload := bytes.Repeat([]byte("p"), 72*1024)
 	ch := make(chan fileContent, 1)
 	ch <- makeFileContent(t, "big.go", payload)
 	close(ch)

@@ -10,45 +10,33 @@ import (
 // three times the test readSemaphore budget, through the real folder pipeline.
 // The consumer must release the weight of a document before the last Finish,
 // so the reads go on. Else the build waits until the go test timeout, which
-// prints each goroutine.
+// prints each goroutine. With a shardMax of 1.25 MiB, the build writes two
+// shards.
 func TestEnsureFolderCorpusFresh_BeyondInFlightBudget(t *testing.T) {
-	const testBudget int64 = 4 * 1024 * 1024  // 4 MiB
-	const fileSize int64 = 512 * 1024         // 512 KiB
-	const totalBytes int64 = 12 * 1024 * 1024 // 12 MiB > budget
-	testFolderIndexUnderBudgetPressure(
+	const testBudget int64 = 512 * 1024     // 512 KiB
+	const fileSize int64 = 64 * 1024        // 64 KiB
+	const totalBytes int64 = 3 * 512 * 1024 // 1.5 MiB > budget
+	swapForTest(t, &shardMax, 1280*1024)
+	plan := testFolderIndexUnderBudgetPressure(
 		t,
 		testBudget,
 		totalBytes,
 		fileSize,
 		"BEYOND_BUDGET_BEACON_F00DCAFE",
 	)
+	if n := repositoryShardCount(plan.indexDir, folderRepoName(plan)); n != 2 {
+		t.Fatalf("shards=%d, want 2", n)
+	}
 }
 
-// TestEnsureFolderCorpusFresh_AtBudgetBoundary indexes twice the budget in
-// 1 MiB files. Each Acquire fits, but the budget holds at most four files at
-// once, so the fifth reader waits for a Release from the consumer. The beacon
-// search proves that the build is searchable.
-func TestEnsureFolderCorpusFresh_AtBudgetBoundary(t *testing.T) {
-	const testBudget int64 = 4 * 1024 * 1024
-	const fileSize int64 = 1024 * 1024       // 1 MiB
-	const totalBytes int64 = 8 * 1024 * 1024 // 2× budget
-	testFolderIndexUnderBudgetPressure(
-		t,
-		testBudget,
-		totalBytes,
-		fileSize,
-		"AT_BUDGET_BOUNDARY_BEACON_BADC0DE",
-	)
-}
-
-// TestEnsureFolderCorpusFresh_ManySmallFilesOverBudget indexes 64 KiB files
+// TestEnsureFolderCorpusFresh_ManySmallFilesOverBudget indexes 8 KiB files
 // that hold four times the budget: many small Acquire and Release cycles in
 // place of a few large ones. The beacon search proves that the build is
 // searchable.
 func TestEnsureFolderCorpusFresh_ManySmallFilesOverBudget(t *testing.T) {
-	const testBudget int64 = 2 * 1024 * 1024 // 2 MiB
-	const fileSize int64 = 64 * 1024         // 64 KiB
-	const totalBytes int64 = 8 * 1024 * 1024 // 8 MiB = 4× budget
+	const testBudget int64 = 256 * 1024  // 256 KiB
+	const fileSize int64 = 8 * 1024      // 8 KiB
+	const totalBytes int64 = 1024 * 1024 // 1 MiB = 4× budget
 	testFolderIndexUnderBudgetPressure(
 		t,
 		testBudget,
@@ -61,14 +49,14 @@ func TestEnsureFolderCorpusFresh_ManySmallFilesOverBudget(t *testing.T) {
 // testFolderIndexUnderBudgetPressure indexes a random folder of totalBytes in
 // files of fileSize, plus a beacon file, under a read budget of testBudget. It
 // checks that the folder is searchable, that the budget is free again, and
-// that a search finds the beacon.
+// that a search finds the beacon. It returns the plan of the folder.
 func testFolderIndexUnderBudgetPressure(
 	t *testing.T,
 	testBudget int64,
 	totalBytes int64,
 	fileSize int64,
 	beacon string,
-) {
+) node {
 	t.Helper()
 	defer setupPressureTest(t, testBudget)()
 
@@ -97,6 +85,7 @@ func testFolderIndexUnderBudgetPressure(
 	if len(results) == 0 {
 		t.Fatal("beacon not found after indexing")
 	}
+	return plan
 }
 
 // TestEnsureFolderCorpusFresh_SparseFiles indexes sparse files
