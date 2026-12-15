@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -12,6 +13,51 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Every lock of seek, and every wait for another process or for a gate in
+// the lock order, goes through this module: lock.go, lock_table.go,
+// lock_corpus.go, lock_wait_darwin.go, lock_wait_linux.go, and
+// lock_netfs_*.go. A row in lock_table.go declares a lock. The calls in this
+// file take it, wait for it, and release it. No other file calls flock, opens
+// a lock file, or waits for another process.
+//
+// The primitive is flock(2) on a regular file in the cache. The kernel
+// releases a flock when the last descriptor of its open file closes, also
+// when the holder crashes or gets SIGKILL, and a power loss leaves no lock.
+// So seek has no lock server, no lease, and no check for a stale lock, and
+// its processes share no state other than the cache. A lock excludes the
+// processes of one kernel.
+//
+// A lock has one of two jobs, and the comment of its row says which. A lock
+// that stops duplicate work can fail to exclude: a network file system with
+// local locks, a lost NFS lock, or a lock file that GC moved. Its holders then
+// do the same work twice and no more, because each writes a file or folder of
+// its own and publishes it with one rename or link. A lock that keeps the
+// output correct (corpusLock) fails closed: a flock error that is not "held"
+// stops the step, each acquire checks that the lock file still has its path
+// (lockHold.checkPath), and no corpus folder is shared by two kernels (the
+// corpus ID holds the device and inode of the root).
+//
+// Every wait follows one rule (beginWait). It starts only after a try finds
+// the lock held, counts itself, and then writes its line. It ends when it
+// gets the lock, at the first interrupt that comes while it runs, when the
+// command ends, or when its caller's context ends. It has no time limit: only
+// the user can tell a slow holder from a hung one. The kernel wakes it at the
+// release (kernelLockWait); on a network file system, where no local event
+// comes, it polls (pollUntil).
+//
+// A caller never holds an unlocked lock file: one call opens and locks, and
+// after any error this module closes the file. A hold releases once.
+
+// lockMode is the mode of a flock.
+type lockMode int
+
+const (
+	lockShared    lockMode = syscall.LOCK_SH
+	lockExclusive lockMode = syscall.LOCK_EX
 )
 
 // lockWaits lets the user end the lock waits of one command. A wait has no
@@ -21,20 +67,30 @@ import (
 // time (watchInterrupts). The search skips each such node with one warning, as
 // it skips a failed node, and the others print. A wait that starts later, such
 // as the publish of a build that was running, waits as usual. ended records
-// that a wait ended this way (noMatchOrInterrupted).
+// that a wait ended this way (noMatchOrInterrupted). The end of the command
+// ends every wait, also a wait whose context has no cancel
+// (context.WithoutCancel).
 type lockWaits struct {
 	mu      sync.Mutex
-	end     chan struct{}
+	command context.Context         // SIGTERM and a later interrupt cancel it
+	end     context.Context         // a child of command; the first interrupt cancels it
+	cancel  context.CancelCauseFunc // cancels end
 	running int
 	ended   atomic.Bool
 }
 
-func newLockWaits() *lockWaits {
-	return &lockWaits{end: make(chan struct{})}
+// newLockWaits returns the lock waits of the command whose context is
+// command.
+func newLockWaits(command context.Context) *lockWaits {
+	waits := &lockWaits{command: command}
+	waits.end, waits.cancel = context.WithCancelCause(command)
+	return waits
 }
 
-// start counts a wait and returns the channel that ends it.
-func (waits *lockWaits) start() <-chan struct{} {
+// start counts a wait and returns the context that ends it: the first
+// interrupt that comes while it runs (cause errLockWaitEnded), or the end of
+// the command.
+func (waits *lockWaits) start() context.Context {
 	waits.mu.Lock()
 	defer waits.mu.Unlock()
 	waits.running++
@@ -49,15 +105,15 @@ func (waits *lockWaits) stop() {
 }
 
 // endRunning ends the waits that run now, and reports whether one ran. Later
-// waits get a new channel.
+// waits get a new context.
 func (waits *lockWaits) endRunning() bool {
 	waits.mu.Lock()
 	defer waits.mu.Unlock()
 	if waits.running == 0 {
 		return false
 	}
-	close(waits.end)
-	waits.end = make(chan struct{})
+	waits.cancel(errLockWaitEnded)
+	waits.end, waits.cancel = context.WithCancelCause(waits.command)
 	return true
 }
 
@@ -89,197 +145,325 @@ func lockWaitsOf(ctx context.Context) *lockWaits {
 	return waits
 }
 
-// errCorpusEvicted is the error of acquirePublishLock and publishGeneration
-// when the corpus directory no longer exists. GC can remove it during a build
-// outside the publish lock. The caller discards its temporary build and does
-// not make the lock file again. The read of a Git node opens .lock with
-// O_CREATE, finds no shard, and repairs. So the same command builds the node
-// again, with an "Index damage detected" warning. The search skips a folder
-// node whose read cannot open .lock, with a warning, and the next search
-// builds it (TestEvictionDuringBuildPerKind).
+// errCorpusEvicted is the gone error of corpusLock: the error of
+// corpusLock.waitExisting, and so of publishGeneration, when the corpus folder
+// no longer holds the locked .lock. GC can move the folder to its trash during
+// a build, outside the corpus lock. The caller discards its temporary build
+// and does not make the lock file again. The read of a Git node opens .lock
+// with O_CREATE, finds no shard, and repairs. So the same command builds the
+// node again, with an "Index damage detected" warning. The search skips a
+// folder node whose read cannot open .lock, with a warning, and the next
+// search builds it (TestEvictionDuringBuildPerKind).
 var errCorpusEvicted = errors.New("corpus evicted during build")
 
-// The build and publish locks have separate scopes:
-//
-//   - acquireBuildLock holds an exclusive cacheDir/.build.lock for the complete
-//     build. Readers do not take this lock.
-//   - acquirePublishLock holds an exclusive cacheDir/.lock while data is
-//     published. It opens an existing file so an evicted corpus returns
-//     errCorpusEvicted.
-//   - acquireReadLock: shared lock on cacheDir/.lock, held while the reader
-//     lists, opens, and searches shards.
-//
-// Every wait lasts until the lock is free or the user cancels: a search waits
-// for another process's build of the same node. This lock order keeps every
-// wait finite. A goroutine that holds a read lock never waits for a build or a
-// publish lock. withReadLockHeld marks its context, and such a wait fails as a
-// Seek defect. The pipeline prepares a node, which builds and publishes, before
-// its read takes the read lock. A retry prepares again only after the read
-// returned the lock (openNode). So each read lock is free again after a search
-// of bounded time. Each build wait ends when the build before it publishes or
-// fails, in this process and across processes. flock keeps no queue: a publish
-// waits while readers overlap. That delays a new index only: a search of a node
-// that has shards reads them and never waits for its build.
+// errLockOrder is the error of a wait that could wait forever: its goroutine
+// holds a lock of the same or a later rank. It is a seek defect.
+var errLockOrder = fmt.Errorf("%w: a lock wait at or below the rank of a held lock", errInvariant)
 
-// The reasons of the three lock waits. pollLock writes the reason as the
-// message of the wait's debug line, with the lock path in its "lock"
-// attribute. Tests find a wait by this message and path.
-const (
-	lockWaitBuild   = "Waiting for another build of the node"
-	lockWaitReaders = "Waiting for the readers of the node"
-	lockWaitPublish = "Waiting for a publish of the node"
-)
+type heldRankKey struct{}
 
-type readLockHeldKey struct{}
-
-// withReadLockHeld marks a context whose goroutine holds a read lock.
-func withReadLockHeld(ctx context.Context) context.Context {
-	return context.WithValue(ctx, readLockHeldKey{}, true)
+// heldRank returns the highest rank that ctx holds (lockHold.held).
+func heldRank(ctx context.Context) lockRank {
+	rank, _ := ctx.Value(heldRankKey{}).(lockRank)
+	return rank
 }
 
-// errLockOrder reports a build or publish wait under a read lock: the one
-// order that could wait forever.
-var errLockOrder = fmt.Errorf("%w: build or publish lock wait while a read lock is held", errInvariant)
-
-// checkLockOrder returns errLockOrder when ctx is marked by withReadLockHeld.
-func checkLockOrder(ctx context.Context) error {
-	if held, _ := ctx.Value(readLockHeldKey{}).(bool); held {
-		return errLockOrder
+// checkRank fails a wait for name at rank when ctx holds that rank or a later
+// one.
+func checkRank(ctx context.Context, name string, rank lockRank) error {
+	if held := heldRank(ctx); held >= rank {
+		return fmt.Errorf("%w: a wait for %s (rank %s) while rank %s is held", errLockOrder, name, rank, held)
 	}
 	return nil
 }
 
-// acquireBuildLock holds an exclusive cacheDir/.build.lock for the complete
-// build. If another builder holds it and any shard exists, it returns
-// (nil, false, nil), and the caller uses the current shards. A corpus with no
-// shards waits for the lock so its first build is not skipped.
-func (store corpusStore) acquireBuildLock(ctx context.Context) (*os.File, bool, error) {
-	if err := checkLockOrder(ctx); err != nil {
-		return nil, false, err
-	}
-	lockPath := filepath.Join(store.cacheDir, buildLockFile)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, false, fmt.Errorf("open build lock file: %w", err)
-	}
-	if err := lockFileExclusive(f); err != nil {
-		if !lockHeld(err) {
-			// Only a held lock means another builder.
-			_ = f.Close()
-			return nil, false, fmt.Errorf("lock %s: %w", lockPath, err)
-		}
-		if shardsExist(store.indexDir) {
-			_ = f.Close()
-			return nil, false, nil
-		}
-		if perr := pollLock(ctx, lockPath, lockWaitBuild, func() error { return lockFileExclusive(f) }, buildLockPollMax); perr != nil {
-			_ = f.Close()
-			return nil, false, perr
-		}
-	}
-	// Make sure that the publish lock file exists. acquirePublishLock opens it
-	// without O_CREATE, so it can tell a first build (the file is present) from
-	// a corpus that gc evicted (no file: errCorpusEvicted).
-	if lf, lerr := os.OpenFile(filepath.Join(store.cacheDir, lockFile), os.O_CREATE|os.O_RDWR, 0o644); lerr == nil {
-		_ = lf.Close()
-	}
-	// Mark the corpus as used when the build starts. Then a concurrent gc does
-	// not evict it between the release of this lock and the search's open of
-	// the publish lock. An open in the trashed directory fails with ENOENT. gc
-	// keeps a corpus whose readUsedAt time is after the time of its list
-	// (evictCorpus).
-	touchUsed(store.cacheDir)
-	return f, true, nil
+// lockHold is a held lock: a flock on an open lock file, or a weight of a
+// gate. Only the lock files read its fields. Release it once, with
+// defer h.release() on the line after the error check; a second release, and
+// a release of nil, do nothing. One owner holds it at a time. The owner can
+// keep it in a struct, or give it to another owner in this process (move; the
+// new owner marks its context with held).
+type lockHold struct {
+	name   string // the lock path, or the gate's name: lines and errors name it
+	rank   lockRank
+	f      *os.File // nil for a gate
+	gone   error    // the row's gone
+	gate   *gateLock
+	weight int64
+	done   bool
 }
 
-// tryBuildLock tries a non-blocking LOCK_EX on cacheDir/.build.lock. It returns
-// (fd, true, nil) when it gets the lock. It returns (nil, false, nil) when a
-// builder holds it or flock fails, and the error when the lock file does not
-// open. gc and removeDamagedVectors use it to skip a corpus whose build runs.
-func tryBuildLock(cacheDir string) (*os.File, bool, error) {
-	lockPath := filepath.Join(cacheDir, buildLockFile)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, false, fmt.Errorf("open build lock file: %w", err)
+// release frees the lock of h. The kernel also frees a flock when the file
+// closes, so a crash of the owner leaves no lock.
+func (h *lockHold) release() {
+	if h == nil || h.done {
+		return
 	}
-	if err := lockFileExclusive(f); err != nil {
-		_ = f.Close()
-		return nil, false, nil
+	h.done = true
+	if h.gate != nil {
+		h.gate.sem.Release(h.weight)
+		return
 	}
-	return f, true, nil
+	_ = syscall.Flock(int(h.f.Fd()), syscall.LOCK_UN)
+	_ = h.f.Close()
 }
 
-// lockBuild takes the build lock of the store and repairs a swap that a crash,
-// or a failed move back, left (recoverIncompleteSwap). With acquired false, a
-// peer builds and shards exist: the caller serves the current shards.
-func (store corpusStore) lockBuild(ctx context.Context) (unlock func(), acquired bool, err error) {
-	buildFd, acquired, err := store.acquireBuildLock(ctx)
-	if err != nil || !acquired {
-		if err == nil {
-			slog.Debug("Another process is indexing; serving current index")
-		}
-		return nil, false, err
+// held returns ctx marked with the rank of h. The work under h runs with it,
+// so a wait in that work that breaks the lock order fails (errLockOrder). A
+// wait returns its context marked; a try hold, and a hold from another owner
+// (move), need this call. held of nil returns ctx.
+func (h *lockHold) held(ctx context.Context) context.Context {
+	if h == nil || h.rank <= heldRank(ctx) {
+		return ctx
 	}
-	// Repair a half-published swap before the build trusts the state.
-	store.recoverIncompleteSwap()
-	return func() { releaseLock(buildFd) }, true, nil
+	return context.WithValue(ctx, heldRankKey{}, h.rank)
 }
 
-// servesStale reports whether a node whose update failed with err serves its
-// published shards. When shards exist, it writes the stale-index warning once.
-// With no shard, the error fails the node.
-func (store corpusStore) servesStale(err error) bool {
-	if !shardsExist(store.indexDir) {
-		return false
-	}
-	reportStaleIndexWarning(err)
-	return true
-}
-
-// acquirePublishLock takes the brief publish lock (LOCK_EX on cacheDir/.lock).
-// O_RDWR without O_CREATE: a missing lock file means the corpus was evicted, so
-// it returns errCorpusEvicted and does not make the corpus again.
-func acquirePublishLock(ctx context.Context, cacheDir string) (*os.File, error) {
-	if err := checkLockOrder(ctx); err != nil {
-		return nil, err
-	}
-	lockPath := filepath.Join(cacheDir, lockFile)
-	f, err := os.OpenFile(lockPath, os.O_RDWR, 0o644)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, errCorpusEvicted
-		}
-		return nil, fmt.Errorf("open publish lock file: %w", err)
-	}
-	if err := lockFileExclusive(f); err == nil {
-		return f, nil
-	}
-	if err := pollLock(ctx, lockPath, lockWaitReaders, func() error { return lockFileExclusive(f) }, readLockPollMax); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
-// acquireReadLock takes the shared lock on the open cacheDir/.lock file. The
-// caller holds it while it lists, opens, and searches shards, and marks its
-// context with withReadLockHeld. A publish in progress makes it wait until the
-// publish ends or the user cancels; the wait writes one debug line.
-func acquireReadLock(ctx context.Context, f *os.File) error {
-	if err := lockFileSharedNB(f); err == nil {
+// move gives h to a new owner: it returns a hold of the same lock, and h holds
+// nothing after it, so a deferred h.release() does nothing.
+func (h *lockHold) move() *lockHold {
+	if h == nil || h.done {
 		return nil
 	}
-	return pollLock(ctx, f.Name(), lockWaitPublish, func() error { return lockFileSharedNB(f) }, readLockPollMax)
+	moved := *h
+	h.done = true
+	return &moved
 }
 
-// lockFileExclusive attempts a non-blocking exclusive lock on f.
-func lockFileExclusive(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+// checkPath returns an error that wraps the row's gone when the lock's path no
+// longer names the locked file: GC moved its folder to the trash, or a person
+// removed it. Another stat error returns with the path.
+func (h *lockHold) checkPath() error {
+	if h == nil || h.done || h.f == nil || h.gone == nil {
+		return fmt.Errorf("%w: a path check of a lock with no path rule", errInvariant)
+	}
+	var held, now unix.Stat_t
+	if err := unix.Fstat(int(h.f.Fd()), &held); err != nil {
+		return fmt.Errorf("lock %s: %w", h.name, err)
+	}
+	err := unix.Stat(h.name, &now)
+	switch {
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+		return fmt.Errorf("lock %s: %w", h.name, h.gone)
+	case err != nil:
+		return fmt.Errorf("lock %s: %w", h.name, err)
+	case held.Dev != now.Dev || held.Ino != now.Ino:
+		return fmt.Errorf("lock %s: %w", h.name, h.gone)
+	}
+	return nil
 }
 
-// lockFileSharedNB attempts a non-blocking shared lock on f.
-func lockFileSharedNB(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+// path returns the lock file of l in dir.
+func (l *fileLock) path(dir string) string { return filepath.Join(dir, l.name) }
+
+// waitLine returns the debug line of a wait in mode; "" when the row has none.
+func (l *fileLock) waitLine(mode lockMode) string {
+	if mode == lockShared {
+		return l.waitSH
+	}
+	return l.waitEX
+}
+
+// try takes l in mode at dir with no wait. ok is false, with no error, when
+// another open file holds a lock that excludes mode; the module then writes
+// one debug line with the path. Any other error names the path. A try takes
+// no context: it cannot block, and it checks no lock order.
+func (l *fileLock) try(dir string, mode lockMode) (h *lockHold, ok bool, err error) {
+	return l.take(context.Background(), dir, mode, false, false)
+}
+
+// wait takes l in mode at dir. It fails with errLockOrder when ctx holds l's
+// rank or a later one, also when the lock is free. It tries once; when
+// another holder has the lock, it waits under the one wait rule (beginWait).
+// held is ctx marked with l's rank. On error the module owns and closes the
+// file.
+func (l *fileLock) wait(ctx context.Context, dir string, mode lockMode) (h *lockHold, held context.Context, err error) {
+	h, _, err = l.take(ctx, dir, mode, true, false)
+	if err != nil {
+		return nil, ctx, err
+	}
+	return h, h.held(ctx), nil
+}
+
+// waitExisting is wait on a lock file that must exist: a missing or moved
+// file returns an error that wraps l.gone (the publish of a corpus that GC
+// evicted).
+func (l *fileLock) waitExisting(ctx context.Context, dir string, mode lockMode) (*lockHold, context.Context, error) {
+	h, _, err := l.take(ctx, dir, mode, true, true)
+	if err != nil {
+		return nil, ctx, err
+	}
+	return h, h.held(ctx), nil
+}
+
+// makeFile makes the lock file of l in dir, with no lock, when it is missing.
+func (l *fileLock) makeFile(dir string) error {
+	f, err := openLockFile(l.path(dir), true)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// take is the one body of try, wait, and waitExisting. With wait it checks
+// the rank first, then tries, then waits after a held try. With existing it
+// opens the file with no create. For a row with gone it checks the path after
+// each lock: a moved file of an acquire that may create the file opens again.
+func (l *fileLock) take(ctx context.Context, dir string, mode lockMode, wait, existing bool) (*lockHold, bool, error) {
+	path := l.path(dir)
+	line := l.waitLine(mode)
+	if wait {
+		if line == "" {
+			return nil, false, fmt.Errorf("%w: the lock %s has no wait in mode %d", errInvariant, path, mode)
+		}
+		if err := checkRank(ctx, path, l.rank); err != nil {
+			return nil, false, err
+		}
+	}
+	for {
+		f, err := openLockFile(path, !existing)
+		if err != nil {
+			if existing && l.gone != nil && errors.Is(err, fs.ErrNotExist) {
+				return nil, false, fmt.Errorf("lock %s: %w", path, l.gone)
+			}
+			return nil, false, err // *fs.PathError: it names the path
+		}
+		ok, err := flockTry(f, mode)
+		switch {
+		case err != nil:
+			_ = f.Close()
+			return nil, false, fmt.Errorf("lock %s: %w", path, err)
+		case !ok && !wait:
+			_ = f.Close()
+			slog.Debug("Skipped a lock that another holder has", "lock", path)
+			return nil, false, nil
+		case !ok:
+			waitCtx, done := beginWait(ctx, line, path)
+			err = awaitFlock(waitCtx, f, mode, l.poll) // owns f on error
+			done(err)
+			if err != nil {
+				return nil, false, fmt.Errorf("lock %s: %w", path, err)
+			}
+		}
+		h := &lockHold{name: path, rank: l.rank, f: f, gone: l.gone}
+		if l.gone == nil {
+			return h, true, nil
+		}
+		err = h.checkPath()
+		if err == nil {
+			return h, true, nil
+		}
+		h.release()
+		if existing || !errors.Is(err, l.gone) {
+			return nil, false, err
+		}
+		// GC moved the folder between the open and the lock: open again. The
+		// open fails when the folder is gone, or locks the file of a new one.
+	}
+}
+
+// wait takes weight of g, at least 1 and at most g.size, under the one wait
+// rule. It fails with errLockOrder when ctx holds g's rank or a later one.
+// held is ctx marked with g's rank.
+func (g *gateLock) wait(ctx context.Context, weight int64) (*lockHold, context.Context, error) {
+	weight = min(max(weight, 1), g.size)
+	if err := checkRank(ctx, g.name, g.rank); err != nil {
+		return nil, ctx, err
+	}
+	if !g.sem.TryAcquire(weight) {
+		wait, done := beginWait(ctx, g.line, g.name)
+		err := g.sem.Acquire(wait, weight)
+		if err != nil {
+			err = context.Cause(wait) // Acquire returns ctx.Err(), which loses the cause
+		}
+		done(err)
+		if err != nil {
+			return nil, ctx, fmt.Errorf("%s: %w", g.name, err)
+		}
+	}
+	h := &lockHold{name: g.name, rank: g.rank, gate: g, weight: weight}
+	return h, h.held(ctx), nil
+}
+
+// retry calls call until it returns nil or an error that lockHeld does not
+// report as held. After the first held error it waits under the one wait
+// rule; path is the "lock" attribute of its lines. A call error returns as it
+// is; an ended wait returns its cause with the row's name and path.
+func (w *retryWait) retry(ctx context.Context, path string, call func() error) error {
+	err := call()
+	if err == nil || !lockHeld(err) {
+		return err
+	}
+	if err := checkRank(ctx, path, w.rank); err != nil {
+		return err
+	}
+	wait, done := beginWait(ctx, w.line, path)
+	err = pollUntil(wait, w.first, w.max, call)
+	ended := err != nil && wait.Err() != nil
+	done(err)
+	if ended {
+		return fmt.Errorf("%s %s: %w", w.name, path, err)
+	}
+	return err
+}
+
+// beginWait starts a wait that a try found held. It counts the wait in the
+// command's lock waits, then writes line with name in its "lock" attribute,
+// so an interrupt sent after a reader sees the line ends this wait. The
+// returned context ends with ctx, at the first interrupt that comes while the
+// wait runs (cause errLockWaitEnded), or when the command ends, also when ctx
+// has no cancel (context.WithoutCancel). done ends the count and writes the
+// end line with the wait time and err.
+func beginWait(ctx context.Context, line, name string) (wait context.Context, done func(err error)) {
+	wait, cancel := context.WithCancelCause(ctx)
+	stop := func() bool { return false }
+	waits := lockWaitsOf(ctx)
+	if waits != nil {
+		end := waits.start()
+		stop = context.AfterFunc(end, func() { cancel(context.Cause(end)) })
+	}
+	slog.Debug(line, "lock", name)
+	start := time.Now()
+	return wait, func(err error) {
+		stop()
+		if waits != nil {
+			if errors.Is(err, errLockWaitEnded) {
+				waits.ended.Store(true)
+			}
+			waits.stop()
+		}
+		cancel(nil)
+		if err != nil {
+			slog.Debug("Waited for the lock", "lock", name, "waited", time.Since(start), "error", err)
+			return
+		}
+		slog.Debug("Waited for the lock", "lock", name, "waited", time.Since(start))
+	}
+}
+
+// openLockFile opens the lock file at path read-write: Linux NFS takes an
+// exclusive flock only on a descriptor open for writing. With create it makes
+// the file.
+func openLockFile(path string, create bool) (*os.File, error) {
+	flag := os.O_RDWR
+	if create {
+		flag |= os.O_CREATE
+	}
+	return os.OpenFile(path, flag, 0o644)
+}
+
+// flockTry takes mode on f with no wait. ok is false, with no error, when the
+// lock is held (lockHeld). Any other error (ENOLCK or ENOTSUP on a mount with
+// no lock support, EIO) returns.
+func flockTry(f *os.File, mode lockMode) (bool, error) {
+	err := syscall.Flock(int(f.Fd()), int(mode)|syscall.LOCK_NB)
+	switch {
+	case err == nil:
+		return true, nil
+	case lockHeld(err):
+		return false, nil
+	}
+	return false, err
 }
 
 // lockHeld reports a flock error that means another holder, or a signal: the
@@ -289,79 +473,54 @@ func lockHeld(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR)
 }
 
-// unlockFile releases the lock on f.
-func unlockFile(f *os.File) {
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+// awaitFlock waits for mode on f after a try found it held. It returns nil
+// only with mode held, and context.Cause(wait) at once when wait ends. On
+// error it owns f: it closes f now, or, for a Linux kernel wait that it left,
+// when that wait returns.
+func awaitFlock(wait context.Context, f *os.File, mode lockMode, poll time.Duration) error {
+	if !cacheOnNetworkFS() {
+		return kernelLockWait(wait, f, mode)
+	}
+	err := pollUntil(wait, lockPollFirst, poll, func() error {
+		return syscall.Flock(int(f.Fd()), int(mode)|syscall.LOCK_NB)
+	})
+	if err != nil {
+		_ = f.Close()
+	}
+	return err
 }
 
-// The sleeps between the tries of a lock wait. A blocking flock cannot stop
-// when the user cancels, so a wait tries a non-blocking flock and sleeps. It
-// sees a free lock at most one sleep, plus jitter, late. Each try costs about
-// 30 to 70 µs of CPU, most of it the timer wakeup. Two processes on an
-// 18-core Mac gave these numbers (100 waits each, 20 s for the CPU):
-//
-//   - A build wait sleeps from 1 ms up to buildLockPollMax. It sees the free
-//     lock 6.5 ms late (median), 15 ms at most, and uses 0.35% of one core.
-//     The peer build uses every core, so the CPU of each try delays that
-//     build. A 2 ms maximum sees the lock 5 ms sooner but uses 1.2% of one
-//     core. On 18 cores, that CPU delays a build of 11 s or more by more than
-//     the 5 ms that it saves.
-//   - A read or publish wait sleeps from 1 ms up to readLockPollMax. It waits
-//     for a publish of some milliseconds, or for searches, so a short delay
-//     comes first: 1.4 ms (median), 3.5 ms at most, and 1.2% of one core.
-const (
-	lockPollFirst    = time.Millisecond
-	buildLockPollMax = 10 * time.Millisecond
-	readLockPollMax  = 2 * time.Millisecond
-)
-
-// pollLock retries lockFn with exponential backoff and jitter until it
-// succeeds, ctx ends, or the user ends the command's lock waits (lockWaits).
-// The sleep starts at lockPollFirst and doubles up to maxBackoff. It counts
-// the wait before it writes reason as one debug line, so an interrupt after
-// that line ends this wait. Jitter (up to 50% of backoff) keeps processes that
-// poll the same lock from retrying at the same time. It retries only a held
-// lock: any other flock error does not clear, so it returns at once.
-func pollLock(ctx context.Context, path, reason string, lockFn func() error, maxBackoff time.Duration) error {
-	var ended <-chan struct{}
-	waits := lockWaitsOf(ctx)
-	if waits != nil {
-		ended = waits.start()
-		defer waits.stop()
-	}
-	slog.Debug(reason, "lock", path)
-	backoff := lockPollFirst
+// pollUntil calls try until it returns nil or an error that lockHeld does
+// not report as held, or until wait ends (context.Cause). It sleeps from
+// first, doubling up to longest, with jitter up to half the sleep, so
+// processes that poll one lock do not try at the same time.
+func pollUntil(wait context.Context, first, longest time.Duration, try func() error) error {
+	backoff := first
 	for {
-		err := lockFn()
-		if err == nil {
-			return nil
+		err := try()
+		if err == nil || !lockHeld(err) {
+			return err
 		}
-		if !lockHeld(err) {
-			return fmt.Errorf("lock %s: %w", path, err)
-		}
-
-		jitter := time.Duration(rand.Int64N(int64(backoff) / 2))
+		jitter := time.Duration(rand.Int64N(int64(backoff)/2 + 1))
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ended:
-			waits.ended.Store(true)
-			return fmt.Errorf("lock %s: %w", path, errLockWaitEnded)
+		case <-wait.Done():
+			return context.Cause(wait)
 		case <-time.After(backoff + jitter):
 		}
-
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
+		backoff = min(2*backoff, longest)
 	}
 }
 
-// releaseLock releases the flock and closes the file.
-func releaseLock(f *os.File) {
-	if f == nil {
-		return
-	}
-	unlockFile(f)
-	_ = f.Close()
+// cacheOnNetworkFS reports whether the cache root is on a network or FUSE
+// file system (onNetworkFS), once per process. It decides the policy (no GC,
+// no budget eviction, no .used) and the wait engine: no local event reports a
+// release there, so a lock wait polls. A root that seek cannot find counts as
+// local. Tests replace it.
+var cacheOnNetworkFS = sync.OnceValue(checkCacheOnNetworkFS)
+
+// checkCacheOnNetworkFS reports whether the cache root is on a network or
+// FUSE file system.
+func checkCacheOnNetworkFS() bool {
+	root, err := seekUserCacheRoot()
+	return err == nil && onNetworkFS(root)
 }

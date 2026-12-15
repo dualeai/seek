@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -182,8 +183,8 @@ func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	// it twice with different bytes.
 	var versions atomic.Int32
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
-		file, err := realOpen(path)
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
+		file, err := realOpen(ctx, path)
 		if err == nil && filepath.Base(path) == "writer.log" {
 			writeFileAt(t, folder, "writer.log", "version "+strings.Repeat("x", int(versions.Add(1)))+"\n")
 		}
@@ -244,15 +245,12 @@ func TestDamagedRowsRepairWaitsForNoBuild(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(generation, semanticRowsFile), "rows\n")
 	writeFixtureFile(t, filepath.Join(cacheDir, lockFile), "")
 	writeFixtureFile(t, filepath.Join(cacheDir, joinedGenerationFile), "{}\n")
-	build, ok, err := tryBuildLock(cacheDir)
-	if err != nil || !ok {
-		t.Fatalf("take the build lock: ok=%v err=%v", ok, err)
-	}
+	release := holdLock(t, buildLock, cacheDir, lockExclusive)
 	removeDamagedVectors(t.Context(), plan)
 	if _, err := os.Stat(generation); err != nil {
 		t.Fatalf("the repair removed a generation while a build ran: %v", err)
 	}
-	releaseLock(build)
+	release()
 	removeDamagedVectors(t.Context(), plan)
 	if _, err := os.Stat(generation); !os.IsNotExist(err) {
 		t.Fatalf("the repair kept the damaged generation with no build: %v", err)

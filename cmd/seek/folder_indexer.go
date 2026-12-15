@@ -157,12 +157,7 @@ func ensureFolderCorpusFreshWithExecution(
 		return corpusSearchable, folderCorpusError(plan, fmt.Errorf("create folder index directory: %w", err))
 	}
 
-	release, err := acquireBuildSlot(ctx)
-	if err != nil {
-		return corpusSearchable, err
-	}
-	defer release()
-	unlock, acquired, err := plan.lockBuild(ctx)
+	unlock, ctx, acquired, err := plan.lockBuild(ctx)
 	if err != nil {
 		return corpusSearchable, folderCorpusError(plan, err)
 	}
@@ -380,7 +375,7 @@ func ensureFolderCorpusFreshWithExecution(
 			return corpusSearchable, folderCorpusError(plan, err)
 		}
 	} else if semanticRequired && (build.semantic || !plan.joinedGenerationsMatch(stateHash, semanticSource, "")) {
-		pub, publishErr := acquirePublishLock(ctx, plan.cacheDir)
+		pub, _, publishErr := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 		if publishErr != nil {
 			if errors.Is(publishErr, errCorpusEvicted) {
 				return corpusSearchable, nil
@@ -390,7 +385,7 @@ func ensureFolderCorpusFreshWithExecution(
 		if readStateFile(plan.cacheDir) == stateHash && folderFamilyUsable(plan.indexDir) {
 			activateSemantic()
 		}
-		releaseLock(pub)
+		pub.release()
 	}
 
 	if semanticErr != nil && !build.lexical {
@@ -553,7 +548,7 @@ func indexFolderDocumentsDelta(
 			return false, 0, nil, errDeltaCompaction
 		}
 		var err error
-		changedDocs, changedPaths, err = changedFolderDocumentsFromManifest(selected, manifest, indexWindow(ctx))
+		changedDocs, changedPaths, err = changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindow(ctx))
 		if err != nil {
 			return false, 0, nil, err
 		}
@@ -575,7 +570,7 @@ func indexFolderDocumentsDelta(
 		if deltaNeedsCompaction(shardBytes-folderLiveBytesWithNames(selected, markers), folderLiveBytes(selected, markers)) {
 			return false, 0, nil, errDeltaCompaction
 		}
-		changedDocs, changedPaths, err = changedFolderDocuments(selected, oldChecksums, markers, indexWindow(ctx))
+		changedDocs, changedPaths, err = changedFolderDocuments(ctx, selected, oldChecksums, markers, indexWindow(ctx))
 		if err != nil {
 			return false, 0, nil, err
 		}
@@ -720,7 +715,7 @@ func enumerateIndexedFolderChecksums(ctx context.Context, indexDir, repoName str
 // the content that they hold reaches window, as the manifest path does
 // (changedFolderDocumentsFromManifest). The one delta Builder holds them all
 // until its Finish.
-func changedFolderDocuments(selected []folderCandidate, oldChecksums map[string]uint64, markers []int64, window int64) ([]fileContent, []string, error) {
+func changedFolderDocuments(ctx context.Context, selected []folderCandidate, oldChecksums map[string]uint64, markers []int64, window int64) ([]fileContent, []string, error) {
 	changedDocs := make([]fileContent, 0, 1)
 	changedPaths := make([]string, 0, 1)
 	seen := make(map[string]struct{}, len(selected))
@@ -736,7 +731,7 @@ func changedFolderDocuments(selected []folderCandidate, oldChecksums map[string]
 
 	for i, candidate := range selected {
 		seen[candidate.name] = struct{}{}
-		doc, err := readFolderDocument(candidate)
+		doc, err := readFolderDocument(ctx, candidate)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, err
 		}
@@ -864,6 +859,7 @@ func writeFolderManifest(cacheDir, state string, selected []folderCandidate, dea
 // caller then uses a windowed full rebuild. A file removed after the walk
 // gives only its path; another read error stops the comparison.
 func changedFolderDocumentsFromManifest(
+	ctx context.Context,
 	selected []folderCandidate,
 	manifest folderManifest,
 	window int64,
@@ -885,7 +881,7 @@ func changedFolderDocumentsFromManifest(
 			}
 		}
 		changedPaths = append(changedPaths, candidate.name)
-		doc, err := readFolderDocument(candidate)
+		doc, err := readFolderDocument(ctx, candidate)
 		if err == nil {
 			changedDocs = append(changedDocs, doc)
 		} else if !errors.Is(err, fs.ErrNotExist) {
@@ -1083,7 +1079,7 @@ func readOneFolderFileStreaming(
 			return 0 // ctx cancelled.
 		}
 	}
-	doc, err := readWeightedFolderDocument(candidate, weight)
+	doc, err := readWeightedFolderDocument(ctx, candidate, weight)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		// Removed after the walk: the next search's delta drops it.
@@ -1106,8 +1102,8 @@ func readOneFolderFileStreaming(
 // readWeightedFolderDocument reads candidate (readFolderDocument) with its
 // readSemaphore weight already taken. A document with content keeps the
 // weight; any other outcome releases it.
-func readWeightedFolderDocument(candidate folderCandidate, weight int64) (fileContent, error) {
-	doc, err := readFolderDocument(candidate)
+func readWeightedFolderDocument(ctx context.Context, candidate folderCandidate, weight int64) (fileContent, error) {
+	doc, err := readFolderDocument(ctx, candidate)
 	if err == nil && doc.skipReason == index.SkipReasonNone {
 		doc.weight = weight
 		return doc, nil
@@ -1144,7 +1140,7 @@ func streamFolderFilesInOrder(
 	for range workers {
 		wg.Go(func() {
 			for job := range work {
-				doc, err := readWeightedFolderDocument(job.candidate, job.weight)
+				doc, err := readWeightedFolderDocument(ctx, job.candidate, job.weight)
 				switch {
 				case errors.Is(err, fs.ErrNotExist):
 					// Removed after the walk: the next search's delta drops it.
@@ -1207,14 +1203,14 @@ func streamFolderFilesInOrder(
 // for a lasting reason (folderReadIsLasting), or starts with binary content. A
 // file removed after the walk returns an fs.ErrNotExist error. A read error
 // that can pass returns a folderReadError.
-func readFolderDocument(candidate folderCandidate) (fileContent, error) {
+func readFolderDocument(ctx context.Context, candidate folderCandidate) (fileContent, error) {
 	if candidate.dataless {
 		return fileContent{name: candidate.name, skipReason: seekNoBytesReason}, nil
 	}
 	if !documentContentFits(candidate.size) {
 		return fileContent{name: candidate.name, skipReason: index.SkipReasonTooLarge}, nil
 	}
-	content, binary, err := readFolderFile(candidate)
+	content, binary, err := readFolderFile(ctx, candidate)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fileContent{}, err
 	}
@@ -1268,8 +1264,8 @@ func folderReadIsLasting(err error) bool {
 // that shrank returns the bytes that the read found, and a file that grew
 // returns errFolderFileGrew. The caller first checks that the size fits the
 // index (documentContentFits).
-func readFolderFile(candidate folderCandidate) (content []byte, binary bool, err error) {
-	file, err := folderOpenFile(candidate.path)
+func readFolderFile(ctx context.Context, candidate folderCandidate) (content []byte, binary bool, err error) {
+	file, err := folderOpenFile(ctx, candidate.path)
 	if err != nil {
 		return nil, false, err
 	}

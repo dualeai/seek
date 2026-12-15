@@ -1176,7 +1176,7 @@ func BenchmarkChangedFolderDocumentsFromManifest_1000Files_1Changed(b *testing.B
 
 	b.ReportAllocs()
 	for b.Loop() {
-		changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(selected, manifest, indexWindowBytes)
+		changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindowBytes)
 		if len(changedDocs) != 1 || len(changedPaths) != 1 {
 			b.Fatalf("changed docs=%d paths=%d, want 1 each", len(changedDocs), len(changedPaths))
 		}
@@ -1310,7 +1310,7 @@ func BenchmarkFolderCorpus_DirtyReindexPhases_1File(b *testing.B) {
 	if err != nil {
 		b.Fatalf("folder state: %v", err)
 	}
-	changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(selected, manifest, indexWindowBytes)
+	changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindowBytes)
 	if len(changedDocs) != 1 || len(changedPaths) != 1 {
 		b.Fatalf("changed docs=%d paths=%d, want 1 each", len(changedDocs), len(changedPaths))
 	}
@@ -1345,7 +1345,7 @@ func BenchmarkFolderCorpus_DirtyReindexPhases_1File(b *testing.B) {
 	b.Run("changedDocumentsFromManifest", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			docs, paths, _ := changedFolderDocumentsFromManifest(selected, manifest, indexWindowBytes)
+			docs, paths, _ := changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindowBytes)
 			if len(docs) != 1 || len(paths) != 1 {
 				b.Fatalf("changed docs=%d paths=%d, want 1 each", len(docs), len(paths))
 			}
@@ -1829,7 +1829,8 @@ func BenchmarkLargeRepo_Phases(b *testing.B) {
 	})
 
 	// It times the read lock that each node search takes and releases: a
-	// node read that loads no shard.
+	// node read that loads no shard. It keeps its old name, so its series
+	// compares with the runs before the lock module.
 	b.Run("acquireSearchLock_uncontended", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -2102,8 +2103,8 @@ func BenchmarkSearchTombstoneCost(b *testing.B) {
 //   - the dry-run table: reportGCPlan with one real corpus and seeded ones.
 //
 // On CodSpeed they show the loss of these fast paths:
-//   - the throttle gate runs before MkdirAll and isOnNFS, so the warm path
-//     makes one system call, not three;
+//   - the throttle gate runs before MkdirAll and the network check
+//     (cacheOnNetworkFS), so the warm path makes one system call, not three;
 //   - touchStamp and touchUsed try Chtimes first;
 //   - pickDisplayShard matches a name prefix (isUncommittedShard), not a
 //     substring.

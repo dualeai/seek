@@ -77,12 +77,12 @@ func TestTempSwap_SweepsOrphanBuildDir(t *testing.T) {
 		return err == nil
 	}
 
-	build, ok, err := tryBuildLock(cacheDir)
+	build, ok, err := buildLock.try(cacheDir, lockExclusive)
 	if err != nil || !ok {
 		t.Fatalf("take the build lock: ok=%t err=%v", ok, err)
 	}
 	sweepCorpusOrphans(entry, now)
-	releaseLock(build)
+	build.release()
 	if !exists(stale) || !exists(fresh) {
 		t.Fatalf("the sweep removed a build directory while a build held the lock: stale=%t fresh=%t", exists(stale), exists(fresh))
 	}
@@ -202,8 +202,8 @@ func TestTempSwap_ReaderExcludedFromTornWindow(t *testing.T) {
 	if err := runIndexingWithCache(ctx, paths, plan.corpusStore, st, gitCorpusStateHash(paths, st)); err != nil {
 		t.Fatalf("initial build: %v", err)
 	}
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, filepath.Join(plan.cacheDir, lockFile))
-	pub, err := acquirePublishLock(ctx, plan.cacheDir)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockShared)
+	pub, _, err := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,11 +221,11 @@ func TestTempSwap_ReaderExcludedFromTornWindow(t *testing.T) {
 	case <-waiting:
 	case got := <-done:
 		restore()
-		releaseLock(pub)
+		pub.release()
 		t.Fatalf("a reader read the torn family during the publish: files=%d err=%v", got.files, got.err)
 	}
 	restore()
-	releaseLock(pub)
+	pub.release()
 	if got := <-done; got.err != nil || got.files == 0 {
 		t.Fatalf("the reader after the publish: files=%d err=%v, want TORN_MARKER", got.files, got.err)
 	}
@@ -375,7 +375,13 @@ func TestRecoverIncompleteSwapCleansTornFamily(t *testing.T) {
 				writeFixtureFile(t, filepath.Join(cacheDir, name), "x")
 			}
 			writeFixtureFile(t, filepath.Join(cacheDir, swappingMarkerFile), test.label)
-			corpusStore{cacheDir: cacheDir, indexDir: indexDir}.recoverIncompleteSwap()
+			// The repair locks .lock, which lockBuild makes before it.
+			if err := corpusLock.makeFile(cacheDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := (corpusStore{cacheDir: cacheDir, indexDir: indexDir}).recoverIncompleteSwap(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			exists := func(path string) bool {
 				_, err := os.Stat(path)
 				return err == nil
@@ -397,6 +403,37 @@ func TestRecoverIncompleteSwapCleansTornFamily(t *testing.T) {
 				t.Error("the repair removed the delta base record")
 			}
 		})
+	}
+}
+
+// TestSwapRepairWaitsForALiveSwap holds the corpus lock as a live swap does,
+// with its .swapping marker and a shard of the family. A build takes its
+// build lock, which does not exclude the swap, and waits for the corpus lock
+// before its repair. At the wait the shard still exists; the test ends the
+// swap (it removes the marker) and releases the lock. The build then finds no
+// marker and keeps the shard.
+func TestSwapRepairWaitsForALiveSwap(t *testing.T) {
+	cacheDir := t.TempDir()
+	indexDir := filepath.Join(cacheDir, "index")
+	shard := filepath.Join(indexDir, "repo_v16.00000.zoekt")
+	writeFixtureFile(t, shard, "x")
+	writeFixtureFile(t, filepath.Join(cacheDir, swappingMarkerFile), familyCommitted.label())
+	release := holdLock(t, corpusLock, cacheDir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, cacheDir, lockExclusive)
+	acted := onLockWait(t, waiting, func() error {
+		if _, err := os.Stat(shard); err != nil {
+			return fmt.Errorf("the repair removed a shard of a live swap: %w", err)
+		}
+		return os.Remove(filepath.Join(cacheDir, swappingMarkerFile))
+	}, release)
+	unlock, _, acquired, err := corpusStore{cacheDir: cacheDir, indexDir: indexDir}.lockBuild(t.Context())
+	if err != nil || !acquired {
+		t.Fatalf("lockBuild: acquired=%v err=%v", acquired, err)
+	}
+	unlock()
+	lockWaitActed(t, acted)
+	if _, err := os.Stat(shard); err != nil {
+		t.Fatalf("the repair removed the shard of a swap that ended: %v", err)
 	}
 }
 

@@ -68,12 +68,12 @@ func cacheRootForTest(tb testing.TB) string {
 	return root
 }
 
-// resetNFSCheck clears the NFS check that touchUsed does once per process, now
-// and when the test ends.
+// resetNFSCheck clears the network check that touchUsed does once per
+// process (cacheOnNetworkFS), now and when the test ends.
 func resetNFSCheck(tb testing.TB) {
 	tb.Helper()
-	cacheRootOnNFS = sync.OnceValue(checkCacheRootOnNFS)
-	tb.Cleanup(func() { cacheRootOnNFS = sync.OnceValue(checkCacheRootOnNFS) })
+	cacheOnNetworkFS = sync.OnceValue(checkCacheOnNetworkFS)
+	tb.Cleanup(func() { cacheOnNetworkFS = sync.OnceValue(checkCacheOnNetworkFS) })
 }
 
 // captureStdoutGC is captureStdout for a function with no error.
@@ -178,14 +178,7 @@ func TestGC_GlobalLockContention_SkipsWhenHeld(t *testing.T) {
 	dir := seedCorpus(t, root, fakeCorpusHash(4), time.Now().Add(-30*24*time.Hour))
 
 	// Externally hold gc.lock.
-	lockFd, err := os.OpenFile(filepath.Join(root, gcLockFile), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("open gc.lock: %v", err)
-	}
-	defer func() { unlockFile(lockFd); _ = lockFd.Close() }()
-	if err := lockFileExclusive(lockFd); err != nil {
-		t.Fatalf("hold gc.lock: %v", err)
-	}
+	holdLock(t, gcLock, root, lockExclusive)
 
 	runGC(context.Background(), gcOptions{})
 
@@ -316,15 +309,7 @@ func TestGC_PerCorpusActive_SkipsLockedCorpus(t *testing.T) {
 	dir := seedCorpus(t, root, fakeCorpusHash(9), time.Now().Add(-30*24*time.Hour))
 
 	// Hold the corpus .lock exclusive, as a publish does.
-	lockPath := filepath.Join(dir, lockFile)
-	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("open corpus lock: %v", err)
-	}
-	defer func() { unlockFile(holder); _ = holder.Close() }()
-	if err := lockFileExclusive(holder); err != nil {
-		t.Fatalf("hold corpus lock: %v", err)
-	}
+	holdLock(t, corpusLock, dir, lockExclusive)
 
 	runGC(context.Background(), gcOptions{})
 
@@ -396,7 +381,7 @@ func TestGC_TouchUsed_NFSGate_SkipsWhenCached(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	// Pretend cache is on NFS.
-	cacheRootOnNFS = func() bool { return true }
+	cacheOnNetworkFS = func() bool { return true }
 
 	touchUsed(dir)
 
@@ -548,14 +533,7 @@ func TestGCCmd_LiveTable_ShowsLockedAction(t *testing.T) {
 	hash := fakeCorpusHash(41)
 	dir := seedCorpus(t, root, hash, time.Now().Add(-30*24*time.Hour))
 
-	holder, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("open corpus lock: %v", err)
-	}
-	defer func() { unlockFile(holder); _ = holder.Close() }()
-	if err := lockFileExclusive(holder); err != nil {
-		t.Fatalf("hold corpus lock: %v", err)
-	}
+	holdLock(t, corpusLock, dir, lockExclusive)
 
 	out := runGCCapture(t, "--force")
 
@@ -605,14 +583,7 @@ func TestGCCmd_LockContention_PrintsSkipMessage(t *testing.T) {
 	root := cacheRootForTest(t)
 	seedCorpus(t, root, fakeCorpusHash(60), time.Now().Add(-30*24*time.Hour))
 
-	lockFd, err := os.OpenFile(filepath.Join(root, gcLockFile), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("open gc.lock: %v", err)
-	}
-	defer func() { unlockFile(lockFd); _ = lockFd.Close() }()
-	if err := lockFileExclusive(lockFd); err != nil {
-		t.Fatalf("hold gc.lock: %v", err)
-	}
+	holdLock(t, gcLock, root, lockExclusive)
 
 	out := runGCCapture(t, "--force")
 
@@ -751,7 +722,7 @@ func TestRace_ConcurrentGCInvocations(t *testing.T) {
 }
 
 // TestGC_SearchReadLock_SkipsCorpus holds the shared lock on the corpus .lock,
-// as a search does while it reads shards (acquireReadLock). A GC over the
+// as a search does while it reads shards (openNodeRead). A GC over the
 // budget must keep the corpus. TestGC_PerCorpusActive_SkipsLockedCorpus holds
 // the exclusive lock of a publish, so it passes when GC takes a shared lock in
 // place of the exclusive one. This test then fails.
@@ -762,14 +733,7 @@ func TestGC_SearchReadLock_SkipsCorpus(t *testing.T) {
 	t.Setenv(envCacheBudget, "1")
 	dir := seedCorpus(t, root, fakeCorpusHash(200), time.Now().Add(-30*24*time.Hour))
 
-	reader, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("open lock: %v", err)
-	}
-	defer func() { unlockFile(reader); _ = reader.Close() }()
-	if err := acquireReadLock(t.Context(), reader); err != nil {
-		t.Fatalf("hold the read lock: %v", err)
-	}
+	holdLock(t, corpusLock, dir, lockShared)
 
 	runGC(context.Background(), gcOptions{skipThrottle: true})
 
@@ -1257,13 +1221,13 @@ func TestGC_Integration_DryRunShowsRealPath(t *testing.T) {
 	}
 }
 
-// TestGC_IsOnNFS_LocalTempDir_ReturnsFalse checks that isOnNFS reports a local
-// temporary folder as local. A true result turns off GC and the .used marker;
-// the eviction tests then fail too, but this test names the cause.
-func TestGC_IsOnNFS_LocalTempDir_ReturnsFalse(t *testing.T) {
+// TestOnNetworkFS_LocalTempDir_ReturnsFalse checks that onNetworkFS reports a
+// local temporary folder as local. A true result turns off GC and the .used
+// marker; the eviction tests then fail too, but this test names the cause.
+func TestOnNetworkFS_LocalTempDir_ReturnsFalse(t *testing.T) {
 	tmp := t.TempDir()
-	if isOnNFS(tmp) {
-		t.Fatalf("isOnNFS(%q) should be false on a local tempdir", tmp)
+	if onNetworkFS(tmp) {
+		t.Fatalf("onNetworkFS(%q) should be false on a local tempdir", tmp)
 	}
 }
 

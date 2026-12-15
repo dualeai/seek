@@ -61,7 +61,7 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
 		return fmt.Errorf("create cache root: %w", err)
 	}
-	if isOnNFS(cacheRoot) {
+	if cacheOnNetworkFS() {
 		slog.Warn(
 			"seek cache on network filesystem; gc disabled. "+gcLocalCacheHint,
 			"cache_root", cacheRoot,

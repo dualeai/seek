@@ -427,7 +427,7 @@ func runCLIProcessWithCache(t *testing.T, cacheDir, dir string, args, extraEnv [
 // runCLIProcessOnLine runs the CLI process as runCLIProcessWithCache does and
 // reads its stderr line by line. At the first line that match accepts, it
 // calls act with the process, once. The second result reports whether that
-// line came. The process writes the debug line of a lock wait (pollLock) only
+// line came. The process writes the debug line of a lock wait (beginWait) only
 // with --verbose; lockWaitLine matches it.
 func runCLIProcessOnLine(t *testing.T, cacheDir, dir string, args []string, match func(line string) bool, act func(*os.Process)) (cliProcessResult, bool) {
 	t.Helper()
@@ -456,8 +456,8 @@ func runCLIProcessOnLine(t *testing.T, cacheDir, dir string, args []string, matc
 }
 
 // lockWaitLine matches the stderr line of a lock wait of a CLI process. The
-// line holds reason (lockWaitBuild, lockWaitReaders, or lockWaitPublish) and
-// the path of the lock, so a wait on another lock does not match.
+// line holds reason (the wait line of a lock row, fileLock.waitLine) and the
+// path of the lock, so a wait on another lock does not match.
 func lockWaitLine(reason, lock string) func(line string) bool {
 	return func(line string) bool {
 		return strings.Contains(line, reason) && strings.Contains(line, lock)

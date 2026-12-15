@@ -2336,7 +2336,7 @@ func TestRun_GitColdCacheNoShardFailsWhenIndexingFails(t *testing.T) {
 	if errors.Is(err, errNoMatch) {
 		t.Fatalf("expected hard error, got no-match: %v", err)
 	}
-	if strings.Contains(err.Error(), "open search lock") ||
+	if strings.Contains(err.Error(), string(os.PathSeparator)+lockFile+": ") ||
 		strings.Contains(err.Error(), "no index shards") {
 		t.Fatalf("expected indexing failure, got search fallback error: %v", err)
 	}
@@ -2620,7 +2620,7 @@ func TestRun_ExternalFolderNoUsableShardFailsWhenIndexingFails(t *testing.T) {
 	if errors.Is(err, errNoMatch) {
 		t.Fatalf("expected hard error, got no-match: %v", err)
 	}
-	if strings.Contains(err.Error(), "open search lock") ||
+	if strings.Contains(err.Error(), string(os.PathSeparator)+lockFile+": ") ||
 		strings.Contains(err.Error(), "no index shards") {
 		t.Fatalf("expected indexing failure, got search fallback error: %v", err)
 	}

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -19,136 +20,107 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func TestLockFileExclusive_Contention(t *testing.T) {
+// TestTryReportsAHeldLock tries a lock that another open file holds: the try
+// reports it held, with no error. After the release the same try works.
+func TestTryReportsAHeldLock(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, ".lock")
-
-	f1, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
+	release := holdLock(t, corpusLock, dir, lockExclusive)
+	if h, ok, err := corpusLock.try(dir, lockExclusive); err != nil || ok {
+		h.release()
+		t.Fatalf("try of a held lock: ok=%v err=%v, want held with no error", ok, err)
 	}
-	t.Cleanup(func() { _ = f1.Close() })
-
-	f2, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
+	release()
+	h, ok, err := corpusLock.try(dir, lockExclusive)
+	if err != nil || !ok {
+		t.Fatalf("try after the release: ok=%v err=%v", ok, err)
 	}
-	t.Cleanup(func() { _ = f2.Close() })
-
-	// Acquire on fd1
-	if err := lockFileExclusive(f1); err != nil {
-		t.Fatalf("first lock should succeed: %v", err)
-	}
-
-	// Non-blocking attempt on fd2 should fail
-	err = lockFileExclusive(f2)
-	if err == nil {
-		t.Fatal("expected second lock to fail while first is held")
-	}
-
-	// Release fd1, now fd2 should succeed
-	unlockFile(f1)
-	if err := lockFileExclusive(f2); err != nil {
-		t.Fatalf("second lock should succeed after release: %v", err)
-	}
-	unlockFile(f2)
+	h.release()
 }
 
-func TestAcquireBuildLock_SingleFlight(t *testing.T) {
+// TestLockBuildServesShardsWhileHeld takes the build lock of a store. A
+// second builder does not get it. With shards, a second lockBuild serves them
+// (acquired false) and does not wait for the peer's build. After unlock the
+// lock is free.
+func TestLockBuildServesShardsWhileHeld(t *testing.T) {
 	dir := t.TempDir()
 	indexDir := filepath.Join(dir, "index")
-	first, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.acquireBuildLock(context.Background())
+	store := corpusStore{cacheDir: dir, indexDir: indexDir}
+	unlock, _, acquired, err := store.lockBuild(t.Context())
 	if err != nil || !acquired {
-		t.Fatalf("first acquireBuildLock: acquired=%v err=%v", acquired, err)
+		t.Fatalf("first lockBuild: acquired=%v err=%v", acquired, err)
 	}
-	// A second builder must NOT acquire while the first holds it.
-	f2, ok, err := tryBuildLock(dir)
-	if err != nil {
-		t.Fatalf("tryBuildLock: %v", err)
+	defer unlock()
+	if h, ok, err := buildLock.try(dir, lockExclusive); err != nil || ok {
+		h.release()
+		t.Fatalf("try of the build lock during a build: ok=%v err=%v, want held", ok, err)
 	}
-	if ok {
-		releaseLock(f2)
-		t.Fatal("tryBuildLock acquired while build lock held by first")
-	}
-	// With shards present, a second builder SKIPS (acquired=false) instead of
-	// blocking on the peer's build.
 	if err := os.MkdirAll(indexDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(indexDir, "x_v16.00000.zoekt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f4, ok4, err := corpusStore{cacheDir: dir, indexDir: indexDir}.acquireBuildLock(context.Background())
-	if err != nil {
-		t.Fatalf("second acquireBuildLock: %v", err)
-	}
-	if ok4 {
-		releaseLock(f4)
-		t.Fatal("second acquireBuildLock should skip (false) when held + shards exist")
-	}
-	releaseLock(first)
-	// After release, the slot is free again.
-	f3, ok, err := tryBuildLock(dir)
-	if err != nil || !ok {
-		t.Fatalf("tryBuildLock after release: ok=%v err=%v", ok, err)
-	}
-	releaseLock(f3)
-}
-
-func TestAcquirePublishLock_EvictedReturnsErrCorpusEvicted(t *testing.T) {
-	dir := t.TempDir()
-	// No .lock file exists (simulating an evicted corpus dir).
-	_, err := acquirePublishLock(context.Background(), dir)
-	if err != errCorpusEvicted {
-		t.Fatalf("expected errCorpusEvicted for missing lock file, got %v", err)
-	}
-	// With the lock file present, it acquires.
-	if err := os.WriteFile(filepath.Join(dir, lockFile), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	f, err := acquirePublishLock(context.Background(), dir)
-	if err != nil {
-		t.Fatalf("acquirePublishLock with lock file present: %v", err)
-	}
-	releaseLock(f)
-}
-
-func TestAcquireReadLock_SharedConcurrent(t *testing.T) {
-	dir := t.TempDir()
-	lockPath := filepath.Join(dir, lockFile)
-	indexDir := filepath.Join(dir, "index")
-	if err := os.MkdirAll(indexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	open := func() *os.File {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			t.Fatal(err)
+	second, _, acquired, err := store.lockBuild(t.Context())
+	if err != nil || acquired {
+		if second != nil {
+			second()
 		}
-		return f
+		t.Fatalf("second lockBuild with shards: acquired=%v err=%v, want the current shards", acquired, err)
 	}
-	a, b := open(), open()
-	defer releaseLock(a)
-	defer releaseLock(b)
-	if err := acquireReadLock(context.Background(), a); err != nil {
-		t.Fatalf("first read lock: %v", err)
+	unlock()
+	h, ok, err := buildLock.try(dir, lockExclusive)
+	if err != nil || !ok {
+		t.Fatalf("try after unlock: ok=%v err=%v", ok, err)
 	}
-	// A second shared read lock must also succeed concurrently.
-	if err := acquireReadLock(context.Background(), b); err != nil {
-		t.Fatalf("second concurrent read lock: %v", err)
-	}
+	h.release()
 }
 
-// TestAcquireReadLock_WaitsForPublishUntilCancel holds the publish lock as a
+// TestCorpusLockWaitExisting_EvictedReturnsErrCorpusEvicted waits for the
+// corpus lock of a folder with no .lock, as the publish of an evicted corpus
+// does: the error wraps errCorpusEvicted. With the file present, the publish
+// gets the lock.
+func TestCorpusLockWaitExisting_EvictedReturnsErrCorpusEvicted(t *testing.T) {
+	dir := t.TempDir()
+	if _, _, err := corpusLock.waitExisting(t.Context(), dir, lockExclusive); !errors.Is(err, errCorpusEvicted) {
+		t.Fatalf("publish with no lock file: %v, want errCorpusEvicted", err)
+	}
+	if err := corpusLock.makeFile(dir); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := corpusLock.waitExisting(t.Context(), dir, lockExclusive)
+	if err != nil {
+		t.Fatalf("publish with the lock file: %v", err)
+	}
+	pub.release()
+}
+
+// TestCorpusLockReadsHoldAtOnce takes two shared holds of one corpus lock at
+// the same time.
+func TestCorpusLockReadsHoldAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	first, _, err := corpusLock.wait(t.Context(), dir, lockShared)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	defer first.release()
+	second, _, err := corpusLock.wait(t.Context(), dir, lockShared)
+	if err != nil {
+		t.Fatalf("second read during the first: %v", err)
+	}
+	second.release()
+}
+
+// TestCorpusLockReadWaitsForPublishUntilCancel holds the corpus lock as a
 // wedged publish would: the read waits until its context ends, with no
 // unlocked read of the remaining shards. Once the publish ends, the same wait
 // gets the lock, however long the publish took. The test runs in a synctest
 // bubble, so each hold lasts lockWaitProof of fake time: a wait deadline
-// fails the test.
-func TestAcquireReadLock_WaitsForPublishUntilCancel(t *testing.T) {
+// fails the test. The wait polls (forcePollWait), because fake time does not
+// pass during a kernel wait.
+func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
+	forcePollWait(t)
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		lockPath := filepath.Join(dir, lockFile)
 		indexDir := filepath.Join(dir, "index")
 		if err := os.MkdirAll(indexDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -156,46 +128,43 @@ func TestAcquireReadLock_WaitsForPublishUntilCancel(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(indexDir, "x_v16.00000.zoekt"), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			t.Fatal(err)
+		release := holdLock(t, corpusLock, dir, lockExclusive)
+		_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, dir, lockShared)
+		type result struct {
+			hold *lockHold
+			err  error
 		}
-		if err := lockFileExclusive(holder); err != nil {
-			t.Fatalf("hold exclusive lock: %v", err)
-		}
-		reader, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = reader.Close() }()
-		_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, lockPath)
-		read := make(chan error, 1)
+		read := make(chan result, 1)
 		// holdAgainst starts a read with ctx, and holds the publish lock for
 		// lockWaitProof after the read writes the debug line of its wait.
 		holdAgainst := func(ctx context.Context) {
 			t.Helper()
-			go func() { read <- acquireReadLock(ctx, reader) }()
+			go func() {
+				hold, _, err := corpusLock.wait(ctx, dir, lockShared)
+				read <- result{hold: hold, err: err}
+			}()
 			<-waiting
 			time.Sleep(lockWaitProof)
 			synctest.Wait()
 			select {
-			case err := <-read:
-				t.Fatalf("the read ended while the publish held the lock: %v", err)
+			case got := <-read:
+				t.Fatalf("the read ended while the publish held the lock: %v", got.err)
 			default:
 			}
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		holdAgainst(ctx)
 		cancel()
-		if err := <-read; !errors.Is(err, context.Canceled) {
-			t.Fatalf("read under a wedged publish: %v, want the context's end", err)
+		if got := <-read; !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("read under a wedged publish: %v, want the context's end", got.err)
 		}
 		holdAgainst(t.Context())
-		releaseLock(holder)
-		if err := <-read; err != nil {
-			t.Fatalf("read after the publish: %v", err)
+		release()
+		got := <-read
+		if got.err != nil {
+			t.Fatalf("read after the publish: %v", got.err)
 		}
-		unlockFile(reader)
+		got.hold.release()
 	})
 }
 
@@ -205,28 +174,23 @@ func TestAcquireReadLock_WaitsForPublishUntilCancel(t *testing.T) {
 // tries the real lock every 2 to 10 ms of fake time, and an hour took 10 s.
 const lockWaitProof = 10 * time.Minute
 
-// TestAcquireBuildLock_WaitsForAnotherBuildUntilCancel holds the build lock
-// of a node with no shard, as another build does. It holds the lock through a
-// second open file. flock locks an open file, so one process can hold the
-// lock against itself.
-// The build waits until its context ends, with no deadline. Once the other
-// build ends, the same wait gets the lock, however long that build took. The
-// test runs in a synctest bubble, so each hold lasts lockWaitProof of fake
-// time: a wait deadline fails the test.
-func TestAcquireBuildLock_WaitsForAnotherBuildUntilCancel(t *testing.T) {
+// TestLockBuildWaitsForAnotherBuildUntilCancel holds the build lock of a node
+// with no shard, as another build does. It holds the lock through a second
+// open file. flock locks an open file, so one process can hold the lock
+// against itself. The build waits until its context ends, with no deadline.
+// Once the other build ends, the same wait gets the lock, however long that
+// build took. The test runs in a synctest bubble, so each hold lasts
+// lockWaitProof of fake time: a wait deadline fails the test. The wait polls
+// (forcePollWait), because fake time does not pass during a kernel wait.
+func TestLockBuildWaitsForAnotherBuildUntilCancel(t *testing.T) {
+	forcePollWait(t)
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		store := corpusStore{cacheDir: dir, indexDir: filepath.Join(dir, "index")}
-		holder, err := os.OpenFile(filepath.Join(dir, buildLockFile), os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := lockFileExclusive(holder); err != nil {
-			t.Fatalf("hold the build lock: %v", err)
-		}
-		_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitBuild, holder.Name())
+		release := holdLock(t, buildLock, dir, lockExclusive)
+		_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, dir, lockExclusive)
 		type result struct {
-			lock     *os.File
+			unlock   func()
 			acquired bool
 			err      error
 		}
@@ -236,8 +200,8 @@ func TestAcquireBuildLock_WaitsForAnotherBuildUntilCancel(t *testing.T) {
 		holdAgainst := func(ctx context.Context) {
 			t.Helper()
 			go func() {
-				lock, acquired, err := store.acquireBuildLock(ctx)
-				built <- result{lock: lock, acquired: acquired, err: err}
+				unlock, _, acquired, err := store.lockBuild(ctx)
+				built <- result{unlock: unlock, acquired: acquired, err: err}
 			}()
 			<-waiting
 			time.Sleep(lockWaitProof)
@@ -255,45 +219,40 @@ func TestAcquireBuildLock_WaitsForAnotherBuildUntilCancel(t *testing.T) {
 			t.Fatalf("build wait after a cancel: acquired=%t err=%v, want context.Canceled", got.acquired, got.err)
 		}
 		holdAgainst(t.Context())
-		releaseLock(holder)
+		release()
 		got := <-built
 		if !got.acquired || got.err != nil {
 			t.Fatalf("build wait after the other build: acquired=%t err=%v", got.acquired, got.err)
 		}
-		releaseLock(got.lock)
+		got.unlock()
 	})
 }
 
-// TestLockWaitSignalNamesTheLock holds the publish locks of two nodes, and a
+// TestLockWaitSignalNamesTheLock holds the corpus locks of two nodes, and a
 // read of each node waits. The signal of the first lock does not come for
 // the wait on the second lock, and comes for the wait on its own lock. So a
 // test that acts at a lock wait acts only at the wait for the lock it holds.
 // The stderr line of the second wait, as a CLI process writes it with
-// --verbose (newCLILogger), matches lockWaitLine for its own lock only.
+// --verbose (newCLILogger), matches lockWaitLine for its own lock only. The
+// waits poll (forcePollWait), because fake time does not pass during a kernel
+// wait.
 func TestLockWaitSignalNamesTheLock(t *testing.T) {
+	forcePollWait(t)
 	synctest.Test(t, func(t *testing.T) {
-		dir := t.TempDir()
-		var readers []*os.File
-		for _, name := range []string{"a.lock", "b.lock"} {
-			holder, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0o644)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer releaseLock(holder)
-			if err := lockFileExclusive(holder); err != nil {
-				t.Fatalf("hold %s: %v", name, err)
-			}
-			reader, err := os.OpenFile(holder.Name(), os.O_RDWR, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = reader.Close() }()
-			readers = append(readers, reader)
+		root := t.TempDir()
+		dirs := []string{filepath.Join(root, "a"), filepath.Join(root, "b")}
+		for _, dir := range dirs {
+			holdLock(t, corpusLock, dir, lockExclusive)
 		}
-		logs, waiting := captureTestLogsWithSignal(t, slog.LevelDebug, lockWaitPublish, readers[0].Name())
+		logs, waiting := signalLockWait(t, slog.LevelDebug, corpusLock, dirs[0], lockShared)
 		ctx, cancel := context.WithCancel(t.Context())
 		reads := make(chan error, 2)
-		go func() { reads <- acquireReadLock(ctx, readers[1]) }()
+		read := func(dir string) {
+			hold, _, err := corpusLock.wait(ctx, dir, lockShared)
+			hold.release()
+			reads <- err
+		}
+		go read(dirs[1])
 		synctest.Wait()
 		select {
 		case <-waiting:
@@ -309,10 +268,11 @@ func TestLockWaitSignalNamesTheLock(t *testing.T) {
 			t.Fatal(err)
 		}
 		line := stderr.String()
-		if lockWaitLine(lockWaitPublish, readers[0].Name())(line) || !lockWaitLine(lockWaitPublish, readers[1].Name())(line) {
+		reason := corpusLock.waitLine(lockShared)
+		if lockWaitLine(reason, corpusLock.path(dirs[0]))(line) || !lockWaitLine(reason, corpusLock.path(dirs[1]))(line) {
 			t.Fatalf("the stderr line %q matches the wrong lock", line)
 		}
-		go func() { reads <- acquireReadLock(ctx, readers[0]) }()
+		go read(dirs[0])
 		<-waiting
 		cancel()
 		for range 2 {
@@ -323,36 +283,288 @@ func TestLockWaitSignalNamesTheLock(t *testing.T) {
 	})
 }
 
-// TestLockOrderNoReadLockWhileWaitingForPublish proves that a build or
-// publish lock wait under a read lock fails as a Seek defect. So any route
-// that takes that order fails the suite.
-func TestLockOrderNoReadLockWhileWaitingForPublish(t *testing.T) {
+// TestLockWaitBelowAHeldRankFails proves that a wait at or below the rank of
+// a held lock fails as a seek defect, also when the lock is free. So any
+// route that breaks the lock order fails the suite. Under a read: a publish,
+// a build, a build slot, and a second read fail. Under a build slot: a build
+// fails. A try never waits, so it checks no rank. With no held lock the same
+// publish works.
+func TestLockWaitBelowAHeldRankFails(t *testing.T) {
+	root := t.TempDir()
+	readDir, otherDir := filepath.Join(root, "read"), filepath.Join(root, "other")
+	for _, dir := range []string{readDir, otherDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := corpusLock.makeFile(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read, readCtx, err := corpusLock.wait(t.Context(), readDir, lockShared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.release()
+	other := corpusStore{cacheDir: otherDir, indexDir: filepath.Join(otherDir, "index")}
+	build := func(ctx context.Context) error {
+		unlock, _, _, err := other.lockBuild(ctx)
+		if unlock != nil {
+			unlock()
+		}
+		return err
+	}
+	for name, wait := range map[string]func() error{
+		"publish under a read": func() error {
+			pub, _, err := corpusLock.waitExisting(readCtx, otherDir, lockExclusive)
+			pub.release()
+			return err
+		},
+		"build under a read": func() error { return build(readCtx) },
+		"slot under a read": func() error {
+			slot, _, err := buildSlot.wait(readCtx, 1)
+			slot.release()
+			return err
+		},
+		"read under a read": func() error {
+			second, _, err := corpusLock.wait(readCtx, otherDir, lockShared)
+			second.release()
+			return err
+		},
+		"build under a slot": func() error {
+			slot, slotCtx, err := buildSlot.wait(t.Context(), 1)
+			if err != nil {
+				return err
+			}
+			defer slot.release()
+			return build(slotCtx)
+		},
+	} {
+		if err := wait(); !errors.Is(err, errLockOrder) || !errors.Is(err, errInvariant) {
+			t.Errorf("%s: %v, want errLockOrder", name, err)
+		}
+	}
+	try, ok, err := buildLock.try(otherDir, lockExclusive)
+	if err != nil || !ok {
+		t.Fatalf("try of a build lock under a read: ok=%v err=%v", ok, err)
+	}
+	try.release()
+	pub, _, err := corpusLock.waitExisting(t.Context(), otherDir, lockExclusive)
+	if err != nil {
+		t.Fatalf("publish with no held lock: %v", err)
+	}
+	pub.release()
+}
+
+// TestCorpusLockFollowsItsPath holds the corpus lock while a publish or a
+// read waits for it. At the wait, the test moves the corpus folder away, as
+// GC does, makes a new folder with a new .lock at the path, and releases the
+// old lock. The publish then fails with errCorpusEvicted, and the read holds
+// the new .lock: an exclusive try there finds it held.
+func TestCorpusLockFollowsItsPath(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mode lockMode
+	}{
+		{"publish", lockExclusive},
+		{"read", lockShared},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "corpus")
+			release := holdLock(t, corpusLock, dir, lockExclusive)
+			_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, dir, test.mode)
+			acted := onLockWait(t, waiting, func() error {
+				if err := os.Rename(dir, dir+".trash"); err != nil {
+					return err
+				}
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+				return corpusLock.makeFile(dir)
+			}, release)
+			var hold *lockHold
+			var err error
+			if test.mode == lockExclusive {
+				hold, _, err = corpusLock.waitExisting(t.Context(), dir, lockExclusive)
+			} else {
+				hold, _, err = corpusLock.wait(t.Context(), dir, lockShared)
+			}
+			defer hold.release()
+			lockWaitActed(t, acted)
+			if test.mode == lockExclusive {
+				if !errors.Is(err, errCorpusEvicted) {
+					t.Fatalf("publish on a moved corpus: %v, want errCorpusEvicted", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("read on a moved corpus: %v", err)
+			}
+			if probe, ok, err := corpusLock.try(dir, lockExclusive); err != nil || ok {
+				probe.release()
+				t.Fatalf("exclusive try on the new .lock: ok=%v err=%v, want held by the read", ok, err)
+			}
+		})
+	}
+}
+
+// TestFirstInterruptEndsABuildSlotWait holds every build slot while a build
+// slot wait runs. The wait is counted, so the first interrupt ends it with
+// errLockWaitEnded and marks the command's waits as ended.
+func TestFirstInterruptEndsABuildSlotWait(t *testing.T) {
+	holdGate(t, buildSlot)
+	waits := newLockWaits(t.Context())
+	ctx, cancel := context.WithCancel(withLockWaits(t.Context(), waits))
+	defer cancel()
+	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, buildSlot.line, buildSlot.name)
+	ended := false
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			return
+		}
+		if ended = waits.endRunning(); !ended {
+			// The interrupt cannot end a wait that is not counted: the
+			// context ends it, so the test fails instead of hanging.
+			cancel()
+		}
+	}()
+	slot, _, err := buildSlot.wait(ctx, 1)
+	slot.release()
+	cancel()
+	<-stopped
+	if !ended || !errors.Is(err, errLockWaitEnded) || !waits.ended.Load() {
+		t.Fatalf("slot wait at an interrupt: ended=%v err=%v marked=%v, want errLockWaitEnded", ended, err, waits.ended.Load())
+	}
+}
+
+// TestCommandEndEndsAWaitUnderWithoutCancel waits for a held build lock with
+// a context that has no cancel (context.WithoutCancel). The end of the
+// command still ends the wait.
+func TestCommandEndEndsAWaitUnderWithoutCancel(t *testing.T) {
 	dir := t.TempDir()
-	indexDir := filepath.Join(dir, "index")
-	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+	holdLock(t, buildLock, dir, lockExclusive)
+	command, endCommand := context.WithCancel(t.Context())
+	defer endCommand()
+	ctx := context.WithoutCancel(withLockWaits(command, newLockWaits(command)))
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, dir, lockExclusive)
+	go func() {
+		select {
+		case <-waiting:
+			endCommand()
+		case <-t.Context().Done():
+		}
+	}()
+	hold, _, err := buildLock.wait(ctx, dir, lockExclusive)
+	hold.release()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait at the end of the command: %v, want context.Canceled", err)
+	}
+}
+
+// TestPeerBuildWaitHoldsNoBuildSlot holds the build lock of a cold folder
+// node. Its build waits for that lock with no build slot: at the wait, the
+// test takes every slot. Then it releases the lock, and the build ends.
+func TestPeerBuildWaitHoldsNoBuildSlot(t *testing.T) {
+	requireTools(t)
+	folder := t.TempDir()
+	writeFileAt(t, folder, "a.txt", "zqpeerslot\n")
+	setTestUserCache(t)
+	plans, err := planCorpora(t.Context(), []string{folder})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	plan := plans[0]
+	release := holdLock(t, buildLock, plan.cacheDir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plan.cacheDir, lockExclusive)
+	acted := onLockWait(t, waiting, func() error {
+		if !buildSlot.sem.TryAcquire(buildSlot.size) {
+			return errors.New("the build that waits for a peer holds a build slot")
+		}
+		buildSlot.sem.Release(buildSlot.size)
+		return nil
+	}, release)
+	if _, err := ensureFolderCorpusFresh(t.Context(), plan); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, lockFile), nil, 0o644); err != nil {
-		t.Fatal(err)
+	lockWaitActed(t, acted)
+}
+
+// TestSharedWaitersGoOnTogether holds a corpus lock exclusive while four
+// reads wait for it. At the release all four get their shared lock: each
+// keeps it until all four hold it. A wait that wakes one waiter per release
+// would hang here.
+func TestSharedWaitersGoOnTogether(t *testing.T) {
+	dir := t.TempDir()
+	release := holdLock(t, corpusLock, dir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, dir, lockShared)
+	const readers = 4
+	var together sync.WaitGroup
+	together.Add(readers)
+	errs := make(chan error, readers)
+	for range readers {
+		go func() {
+			hold, _, err := corpusLock.wait(t.Context(), dir, lockShared)
+			together.Done()
+			if err != nil {
+				errs <- err
+				return
+			}
+			together.Wait()
+			hold.release()
+			errs <- nil
+		}()
+		<-waiting
 	}
-	held := withReadLockHeld(t.Context())
-	if _, err := acquirePublishLock(held, dir); !errors.Is(err, errLockOrder) || !errors.Is(err, errInvariant) {
-		t.Fatalf("publish wait under a read lock: %v", err)
+	release()
+	for range readers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, _, err := (corpusStore{cacheDir: dir, indexDir: indexDir}).acquireBuildLock(held); !errors.Is(err, errLockOrder) {
-		t.Fatalf("build wait under a read lock: %v", err)
+}
+
+// TestCancelledWaitReleasesItsLateLock cancels a wait for a held lock, then
+// releases the holder. The cancelled wait leaves no lock: a try gets the lock
+// after the wait's own cleanup ends.
+func TestCancelledWaitReleasesItsLateLock(t *testing.T) {
+	dir := t.TempDir()
+	release := holdLock(t, corpusLock, dir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, dir, lockExclusive)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-waiting:
+			cancel()
+		case <-t.Context().Done():
+		}
+	}()
+	if hold, _, err := corpusLock.wait(ctx, dir, lockExclusive); !errors.Is(err, context.Canceled) {
+		hold.release()
+		t.Fatalf("wait after a cancel: %v, want context.Canceled", err)
 	}
-	if f, err := acquirePublishLock(t.Context(), dir); err != nil {
-		t.Fatalf("publish lock with no read lock: %v", err)
-	} else {
-		releaseLock(f)
+	release()
+	for {
+		hold, ok, err := corpusLock.try(dir, lockExclusive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			hold.release()
+			return
+		}
+		runtime.Gosched()
 	}
 }
 
 // TestTwoColdSearchesSameNode runs two searches of one cold node at the same
-// time, in one process: both answer. The build slot puts the two builds in
-// order, so the second does not wait on the build lock
-// (TestColdSearchWaitsForAnotherProcessBuild checks that wait).
+// time, in one process: both answer. The second build waits for the build
+// lock of the first, then finds its index current
+// (TestColdSearchWaitsForAnotherProcessBuild checks that wait in a second
+// process).
 func TestTwoColdSearchesSameNode(t *testing.T) {
 	requireTools(t)
 	folder := t.TempDir()
@@ -376,8 +588,8 @@ func TestTwoColdSearchesSameNode(t *testing.T) {
 // TestColdSearchWaitsForAnotherProcessBuild holds the build lock of a cold
 // node while a search process reads the node. The test frees the lock only at
 // the debug line of the process's lock wait: the process waits on the lock,
-// then builds and answers. In one process, the buildWindows semaphore orders
-// two builds before the build lock does, so the test uses a second process.
+// then builds and answers. The search runs in a second process, so its
+// stderr shows the wait line (--verbose).
 func TestColdSearchWaitsForAnotherProcessBuild(t *testing.T) {
 	requireTools(t)
 	folder := t.TempDir()
@@ -388,29 +600,28 @@ func TestColdSearchWaitsForAnotherProcessBuild(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdBuildLock(t, plans[0].cacheDir)
+	release := holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
 	result, waited := runCLIProcessOnLine(t, cacheDir, folder, []string{"--lexical-only", "--verbose", "zqprocesswait"},
-		lockWaitLine(lockWaitBuild, filepath.Join(plans[0].cacheDir, buildLockFile)), func(*os.Process) { release() })
+		lockWaitLine(buildLock.waitLine(lockExclusive), buildLock.path(plans[0].cacheDir)), func(*os.Process) { release() })
 	if !waited || result.code != 0 || !strings.Contains(result.stdout, "a.txt") {
 		t.Fatalf("waited=%t code=%d stdout=%q stderr=%q", waited, result.code, result.stdout, result.stderr)
 	}
 }
 
-// TestAcquireBuildLock_TouchesUsedAtStart proves that a build touches the
-// .used file of the corpus when it starts. So a concurrent gc cannot evict
-// the corpus between the lock release of the build and the next open by the
-// search.
-func TestAcquireBuildLock_TouchesUsedAtStart(t *testing.T) {
+// TestLockBuildTouchesUsedAtStart proves that a build touches the .used file
+// of the corpus when it starts. So a concurrent gc cannot evict the corpus
+// between the lock release of the build and the next open by the search.
+func TestLockBuildTouchesUsedAtStart(t *testing.T) {
 	dir := t.TempDir()
 	indexDir := filepath.Join(dir, "index")
 	if err := os.MkdirAll(indexDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f, ok, err := corpusStore{cacheDir: dir, indexDir: indexDir}.acquireBuildLock(context.Background())
-	if err != nil || !ok {
-		t.Fatalf("acquireBuildLock: ok=%v err=%v", ok, err)
+	unlock, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(t.Context())
+	if err != nil || !acquired {
+		t.Fatalf("lockBuild: acquired=%v err=%v", acquired, err)
 	}
-	defer releaseLock(f)
+	defer unlock()
 
 	info, err := os.Stat(filepath.Join(dir, usedFile))
 	if err != nil {
@@ -421,29 +632,29 @@ func TestAcquireBuildLock_TouchesUsedAtStart(t *testing.T) {
 	}
 }
 
-// TestPollLockRetriesOnlyAHeldLock retries EAGAIN and EINTR until the lock is
-// free, and returns any other flock error at once with the lock path.
-func TestPollLockRetriesOnlyAHeldLock(t *testing.T) {
+// TestPollRetriesOnlyAHeldLock retries EWOULDBLOCK, EAGAIN, and EINTR until
+// the call works, and returns any other error at once.
+func TestPollRetriesOnlyAHeldLock(t *testing.T) {
 	for _, held := range []error{syscall.EWOULDBLOCK, syscall.EAGAIN, syscall.EINTR} {
 		calls := 0
-		err := pollLock(t.Context(), "/cache/.lock", "", func() error {
+		err := pollUntil(t.Context(), time.Millisecond, time.Millisecond, func() error {
 			if calls++; calls == 1 {
 				return held
 			}
 			return nil
-		}, time.Millisecond)
+		})
 		if err != nil || calls != 2 {
 			t.Fatalf("%v: err=%v calls=%d, want a retry then success", held, err, calls)
 		}
 	}
 	for _, lasting := range []error{syscall.ENOLCK, syscall.EIO} {
 		calls := 0
-		err := pollLock(t.Context(), "/cache/.lock", "", func() error {
+		err := pollUntil(t.Context(), time.Millisecond, time.Millisecond, func() error {
 			calls++
 			return lasting
-		}, time.Millisecond)
-		if !errors.Is(err, lasting) || calls != 1 || !strings.Contains(err.Error(), "/cache/.lock") {
-			t.Fatalf("%v: err=%v calls=%d, want one call and the lock path", lasting, err, calls)
+		})
+		if !errors.Is(err, lasting) || calls != 1 {
+			t.Fatalf("%v: err=%v calls=%d, want one call", lasting, err, calls)
 		}
 	}
 }
@@ -492,8 +703,9 @@ func TestReaderDoesNotWaitForAFullRebuild(t *testing.T) {
 		t.Fatalf("the rebuild ended before it read locked.txt: %v", err)
 	}
 	// Each lock wait ends the hold, so a reader that waits fails the test.
+	waitLines := []string{buildLock.waitLine(lockExclusive), corpusLock.waitLine(lockExclusive), corpusLock.waitLine(lockShared)}
 	anyWait := func(line string) bool {
-		return slices.ContainsFunc([]string{lockWaitBuild, lockWaitReaders, lockWaitPublish}, func(reason string) bool {
+		return slices.ContainsFunc(waitLines, func(reason string) bool {
 			return strings.Contains(line, reason)
 		})
 	}
@@ -510,8 +722,8 @@ func TestReaderDoesNotWaitForAFullRebuild(t *testing.T) {
 
 // TestOpenNodeReadLock opens a read on a cache with no .lock: the read makes
 // the file and marks only its own context. Its lock is shared: an exclusive
-// lock fails, and a second read opens. Close releases the lock, and a second
-// close does nothing.
+// try finds it held, and a second read opens. Close releases the lock, and a
+// second close does nothing.
 func TestOpenNodeReadLock(t *testing.T) {
 	cacheDir := t.TempDir()
 	plan := node{cacheDir: cacheDir, indexDir: filepath.Join(cacheDir, "index")}
@@ -519,21 +731,20 @@ func TestOpenNodeReadLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(checkLockOrder(readCtx), errLockOrder) || checkLockOrder(t.Context()) != nil {
+	if heldRank(readCtx) != rankCorpus || heldRank(t.Context()) != rankTryOnly {
 		t.Fatal("only the read's context must be marked")
 	}
-	other, err := os.OpenFile(filepath.Join(cacheDir, lockFile), os.O_RDWR, 0)
-	if err != nil {
+	if _, err := os.Stat(filepath.Join(cacheDir, lockFile)); err != nil {
 		t.Fatalf("the read must make .lock: %v", err)
 	}
-	defer func() { _ = other.Close() }()
-	if err := lockFileExclusive(other); !lockHeld(err) {
-		t.Fatalf("exclusive lock during the read: err=%v, want held", err)
+	if probe, ok, err := corpusLock.try(cacheDir, lockExclusive); err != nil || ok {
+		probe.release()
+		t.Fatalf("exclusive try during the read: ok=%v err=%v, want held", ok, err)
 	}
 	// The lock is shared: a second read opens while the first one holds it.
 	// A second read that waits ends at the debug line of its wait, so the
 	// test fails instead of hanging.
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, filepath.Join(cacheDir, lockFile))
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, cacheDir, lockShared)
 	secondCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() {
@@ -550,54 +761,59 @@ func TestOpenNodeReadLock(t *testing.T) {
 	second.close()
 	read.close()
 	read.close()
-	if err := lockFileExclusive(other); err != nil {
-		t.Fatalf("exclusive lock after close: %v", err)
+	probe, ok, err := corpusLock.try(cacheDir, lockExclusive)
+	if err != nil || !ok {
+		t.Fatalf("exclusive try after close: ok=%v err=%v", ok, err)
 	}
+	probe.release()
 }
 
-// holdReadLock takes the shared lock on cacheDir/.lock, as the read of a
-// search does (acquireReadLock), so a publish of the node waits for it. It
-// makes cacheDir for a node that no search has built. The returned release
-// frees the lock; it runs once, and the test cleanup also runs it.
-func holdReadLock(t *testing.T, cacheDir string) (release func()) {
+// holdLock holds l in mode from a second open file, as another process does:
+// flock excludes two open files of one process as it excludes two processes.
+// It makes dir. The returned release runs once, from any goroutine; the test
+// cleanup runs it too.
+func holdLock(t *testing.T, l *fileLock, dir string, mode lockMode) (release func()) {
 	t.Helper()
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := os.OpenFile(filepath.Join(cacheDir, lockFile), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
+	h, ok, err := l.try(dir, mode)
+	if err != nil || !ok {
+		t.Fatalf("hold %s: ok=%v, err=%v", l.path(dir), ok, err)
 	}
-	if err := acquireReadLock(t.Context(), lock); err != nil {
-		_ = lock.Close()
-		t.Fatalf("hold the read lock: %v", err)
-	}
-	release = sync.OnceFunc(func() { releaseLock(lock) })
+	release = sync.OnceFunc(h.release)
 	t.Cleanup(release)
 	return release
 }
 
-// holdBuildLock takes the build lock of cacheDir, as another build of the node
-// does (acquireBuildLock). A build of a node with no shard waits for it before
-// it reads a file. It makes cacheDir for a node that no search has built. The
-// returned release frees the lock; it runs once, and the test cleanup also
-// runs it.
-func holdBuildLock(t *testing.T, cacheDir string) (release func()) {
+// holdGate takes all of g, so the code under test waits for it. The returned
+// release runs once, from any goroutine; the test cleanup runs it too.
+func holdGate(t *testing.T, g *gateLock) (release func()) {
 	t.Helper()
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	lock, err := os.OpenFile(filepath.Join(cacheDir, buildLockFile), os.O_CREATE|os.O_RDWR, 0o644)
+	h, _, err := g.wait(t.Context(), g.size)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := lockFileExclusive(lock); err != nil {
-		_ = lock.Close()
-		t.Fatalf("hold the build lock: %v", err)
-	}
-	release = sync.OnceFunc(func() { releaseLock(lock) })
+	release = sync.OnceFunc(h.release)
 	t.Cleanup(release)
 	return release
+}
+
+// signalLockWait is captureTestLogsWithSignal for the wait of l in mode at dir.
+func signalLockWait(t *testing.T, minLevel slog.Level, l *fileLock, dir string, mode lockMode) (*testLogRecorder, <-chan struct{}) {
+	t.Helper()
+	return captureTestLogsWithSignal(t, minLevel, l.waitLine(mode), l.path(dir))
+}
+
+// forcePollWait makes every lock wait of the test poll, as on a network file
+// system. A synctest bubble needs it: a kernel wait blocks in a system call,
+// which the bubble does not count as durably blocked, so fake time would not
+// pass; the poll sleeps on timers.
+func forcePollWait(t *testing.T) {
+	t.Helper()
+	old := cacheOnNetworkFS
+	cacheOnNetworkFS = func() bool { return true }
+	t.Cleanup(func() { cacheOnNetworkFS = old })
 }
 
 // onLockWait waits in a new goroutine for a value on waiting: the debug line

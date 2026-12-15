@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -18,7 +17,6 @@ const (
 	// Files and folders of the cache root. gcTrashDir is in the corpora
 	// folder.
 	gcStampFile = ".last-gc"
-	gcLockFile  = "gc.lock"
 	corporaDir  = "corpora"
 	rerankerDir = "reranker"
 	gcTrashDir  = ".trash"
@@ -48,7 +46,8 @@ const (
 
 	envGCInterval = "SEEK_GC_INTERVAL"
 
-	gcLocalCacheHint = "Set SEEK_CACHE_DIR to a local directory. " +
+	gcLocalCacheHint = "File locks there can fail to exclude other hosts that share the cache. " +
+		"Set SEEK_CACHE_DIR to a local directory. " +
 		"On Linux, you can instead unset SEEK_CACHE_DIR and set XDG_CACHE_HOME."
 )
 
@@ -218,28 +217,27 @@ func runGC(ctx context.Context, opts gcOptions) {
 		return
 	}
 
-	if isOnNFS(cacheRoot) {
+	if cacheOnNetworkFS() {
 		warnNFSOnce(cacheRoot)
 		return
 	}
 
-	gcLockPath := filepath.Join(cacheRoot, gcLockFile)
-	lockFd, err := os.OpenFile(gcLockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	gc, ok, err := gcLock.try(cacheRoot, lockExclusive)
 	if err != nil {
-		slog.Debug("gc skipped: cannot open gc lock", "error", err)
+		slog.Debug("GC skipped", "error", err) // the error names gc.lock
 		return
 	}
-	defer releaseLock(lockFd)
-	if err := lockFileExclusive(lockFd); err != nil {
+	if !ok {
 		// Tell the manual caller about the other GC. Else `seek gc --force`
 		// would exit with no message and no sign that another GC took the lock.
-		// The opportunistic path (writer nil) logs at Debug level only.
+		// The opportunistic path (writer nil) gets the held-try debug line
+		// only.
 		if opts.writer != nil {
 			_, _ = fmt.Fprintf(opts.writer, "seek gc: another gc is already running on %s; skipping\n", cacheRoot)
 		}
-		slog.Debug("gc skipped: another gc is running")
 		return
 	}
+	defer gc.release()
 
 	corporaPath := filepath.Join(cacheRoot, corporaDir)
 	trashPath := filepath.Join(corporaPath, gcTrashDir)
@@ -804,8 +802,8 @@ func sweepCorpusOrphans(e corpusDirEntry, now time.Time) {
 	// The publish puts .family-v1 beside the shards, not in cacheDir, so the
 	// sweep also reads the index directory for its .tmp file.
 	sweepOrphanManifestTmps(filepath.Join(e.path, corpusIndexDir), now.Add(-1*time.Hour))
-	if bf, ok, _ := tryBuildLock(e.path); ok {
-		releaseLock(bf)
+	if build, ok, _ := buildLock.try(e.path, lockExclusive); ok {
+		build.release()
 		sweepOrphanBuildDirs(filepath.Join(e.path, corpusIndexDir), now.Add(-buildTmpMaxAge))
 	}
 }
@@ -835,35 +833,36 @@ func evictIfPlanned(e corpusDirEntry, trashDir string, evict map[corpusID]bool) 
 //   - actionEvicted: the rename and RemoveAll worked.
 //   - actionTrashed: the rename worked and RemoveAll failed; drainTrash
 //     finishes it.
-//   - actionFailed: the lock open, build-lock check, or rename gave an error
-//     other than ENOENT.
+//   - actionFailed: the lock open, a flock error that is not "held", the
+//     build-lock check, or the rename gave an error other than ENOENT.
+//
+// Budget eviction runs with no gc.lock, so two evictors can try one corpus.
+// The corpus lock checks its path after each lock: the second evictor then
+// opens again and finds no folder (actionGone), or locks the .lock of a new
+// corpus at the path, which excludes the readers of that corpus.
 func evictCorpus(e corpusDirEntry, trashDir string) gcRowResult {
-	lockPath := filepath.Join(e.path, lockFile)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return gcRowResult{action: actionGone}
-		}
-		return gcRowResult{action: actionFailed, err: fmt.Errorf("open corpus lock: %w", err)}
-	}
-	// releaseLock accepts nil, so after the rename clears f below, the
-	// deferred call does nothing.
-	defer func() { releaseLock(f) }()
-	if err := lockFileExclusive(f); err != nil {
+	corpus, ok, err := corpusLock.try(e.path, lockExclusive)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return gcRowResult{action: actionGone}
+	case err != nil:
+		return gcRowResult{action: actionFailed, err: err}
+	case !ok:
 		return gcRowResult{action: actionLocked}
 	}
+	defer corpus.release() // the release before RemoveAll makes this call do nothing
 
-	// A temp-swap build holds the build lock, not the publish/read lock above.
+	// A temp-swap build holds the build lock, not the corpus lock above.
 	// Skip eviction while a build is in progress, so the builder keeps its
 	// corpus directory.
-	bf, ok, bErr := tryBuildLock(e.path)
-	if bErr != nil {
-		return gcRowResult{action: actionFailed, err: fmt.Errorf("try build lock: %w", bErr)}
+	build, ok, err := buildLock.try(e.path, lockExclusive)
+	if err != nil {
+		return gcRowResult{action: actionFailed, err: err}
 	}
 	if !ok {
 		return gcRowResult{action: actionLocked}
 	}
-	releaseLock(bf)
+	build.release()
 
 	if used, ok := readUsedAt(e.path); ok && used.After(e.usedAt) {
 		return gcRowResult{action: actionKept}
@@ -878,11 +877,9 @@ func evictCorpus(e corpusDirEntry, trashDir string) gcRowResult {
 		return gcRowResult{action: actionFailed, err: fmt.Errorf("rename to trash: %w", err)}
 	}
 
-	// Release the corpus lock before RemoveAll. The old path is gone, so no
-	// other Seek can lock the corpus under that name.
-	releaseLock(f)
-	// Keep the deferred release off the closed fd.
-	f = nil
+	// Release the corpus lock before RemoveAll. The path holds no corpus now,
+	// so a process that locks .lock there checks its path and opens again.
+	corpus.release()
 
 	if err := os.RemoveAll(target); err != nil {
 		// A part stays; drainTrash finishes it on the next run.
@@ -955,22 +952,11 @@ func drainTrash(trashDir string) {
 	}
 }
 
-// cacheRootOnNFS reports whether the cache root is on a network file system.
-// touchUsed checks it once per process; tests replace it.
-var cacheRootOnNFS = sync.OnceValue(checkCacheRootOnNFS)
-
-// checkCacheRootOnNFS reports whether the cache root is on a network file
-// system. A root that it cannot find counts as local.
-func checkCacheRootOnNFS() bool {
-	root, err := seekUserCacheRoot()
-	return err == nil && isOnNFS(root)
-}
-
 // touchUsed updates <cacheDir>/.used. It logs errors at Debug level and skips
 // caches on network filesystems. Scoped and unscoped searches of one
 // repository read one index, so both keep it recent for LRU eviction.
 func touchUsed(cacheDir string) {
-	if cacheRootOnNFS() {
+	if cacheOnNetworkFS() {
 		return
 	}
 	if err := touchCacheFile(cacheDir, usedFile); err != nil {

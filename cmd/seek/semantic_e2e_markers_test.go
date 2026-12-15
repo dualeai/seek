@@ -524,23 +524,17 @@ func TestE2EMarkerStaleIndexAddsNoFilesByMeaning(t *testing.T) {
 	if err != nil || len(plans) != 2 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	holders := make([]*os.File, 0, len(plans))
+	releases := make([]func(), 0, len(plans))
 	for _, plan := range plans {
-		// tryBuildLock opens its own file description, so the lock conflicts
+		// holdLock opens its own file description, so the lock conflicts
 		// with the build of the search, as the lock of a peer process does.
-		holder, ok, err := tryBuildLock(plan.cacheDir)
-		if err != nil || !ok {
-			t.Fatalf("take the build lock of %s: ok=%t err=%v", plan.cacheDir, ok, err)
-		}
-		holders = append(holders, holder)
+		releases = append(releases, holdLock(t, buildLock, plan.cacheDir, lockExclusive))
 	}
 	release := func() {
-		for _, holder := range holders {
-			releaseLock(holder)
+		for _, release := range releases {
+			release()
 		}
-		holders = nil
 	}
-	t.Cleanup(release)
 	writeFixtureFile(t, filepath.Join(repo, "new.go"), "package repo\n// untracked target\n")
 	writeFixtureFile(t, filepath.Join(folder, "fnew.go"), "package loose\n// new folder target\n")
 

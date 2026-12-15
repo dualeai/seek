@@ -32,7 +32,7 @@ func installDirtyEIO(t *testing.T, names ...string) *dirtyEIOHook {
 	hook := &dirtyEIOHook{on: true, names: names}
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		hook.mu.Lock()
 		hook.opened = append(hook.opened, filepath.Base(path))
 		failing := hook.on && slices.Contains(hook.names, filepath.Base(path))
@@ -40,7 +40,7 @@ func installDirtyEIO(t *testing.T, names ...string) *dirtyEIOHook {
 		if failing {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	return hook
 }

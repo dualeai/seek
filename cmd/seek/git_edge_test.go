@@ -773,24 +773,24 @@ func TestStreamDirtyFiles_RacyDeletion(t *testing.T) {
 	}
 }
 
-// TestAcquireBuildLock_ContextCancellation verifies that build-lock acquisition
-// respects context cancellation during the polling loop (cold path, no shards).
-// At the debug line of the wait, the test cancels the context. The test keeps
-// the lock until it ends, so the wait can end only through the context.
-func TestAcquireBuildLock_ContextCancellation(t *testing.T) {
+// TestLockBuild_ContextCancellation verifies that the build lock wait
+// respects context cancellation (cold path, no shards). At the debug line of
+// the wait, the test cancels the context. The test keeps the lock until it
+// ends, so the wait can end only through the context.
+func TestLockBuild_ContextCancellation(t *testing.T) {
 	dir := t.TempDir()
 	indexDir := filepath.Join(dir, "index")
 
-	// Hold the build lock so a second acquire must poll.
-	holdBuildLock(t, dir)
+	// Hold the build lock so a second build must wait.
+	holdLock(t, buildLock, dir, lockExclusive)
 
-	// No shards exist, so acquireBuildLock polls (it does not skip).
+	// No shards exist, so lockBuild waits (it does not skip).
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitBuild, filepath.Join(dir, buildLockFile))
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, dir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error { return nil }, cancel)
 
-	_, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.acquireBuildLock(ctx)
+	_, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(ctx)
 	lockWaitActed(t, acted)
 	if acquired {
 		t.Error("should not have acquired build lock while held")
@@ -844,9 +844,8 @@ func TestIntegration_VeryLargeUncommittedFile(t *testing.T) {
 
 // TestCLIProcess_ConcurrentColdGitSearches starts eight search processes of one
 // cold repository with one cache at the same time. One process builds, each
-// other one waits for that build (acquireBuildLock), and each one prints the
-// match. In one process, the build slots order the builds before the build
-// lock does, so the test uses processes.
+// other one waits for that build (lockBuild), and each one prints the match.
+// The test uses processes, so each wait is a wait for another process.
 func TestCLIProcess_ConcurrentColdGitSearches(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "app.go", "package main\n// concurrent_seek_marker\n")

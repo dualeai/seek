@@ -13,6 +13,12 @@ import (
 // TestLateOnRuntimeExtractHelper extracts the runtime.
 const lateOnExtractHelperEnv = "SEEK_TEST_RERANK_EXTRACT"
 
+// leaseHolderHelperEnv marks a child process of
+// TestFirstInterruptEndsALeaseWait: TestLeaseHolderHelper takes a write lease
+// on the file whose path is the value. The tests that use it build only on
+// Linux, but TestMain reads it on every target.
+const leaseHolderHelperEnv = "SEEK_TEST_LEASE_HOLDER"
+
 // TestMain runs the tests with no log output and with a new SEEK_CACHE_DIR,
 // which it removes at the end. A test cannot then read or change the cache of
 // the user.
@@ -21,7 +27,8 @@ func TestMain(m *testing.M) {
 	// A helper process ends with os.Exit, so a cache directory of its own
 	// would stay on disk. It uses the cache of its parent or none.
 	if os.Getenv(cliProcessHelperEnv) == cliProcessTestMarker ||
-		os.Getenv(lateOnExtractHelperEnv) == "1" || os.Getenv(shardScanEnv) != "" {
+		os.Getenv(lateOnExtractHelperEnv) == "1" || os.Getenv(shardScanEnv) != "" ||
+		os.Getenv(leaseHolderHelperEnv) != "" {
 		os.Exit(m.Run())
 	}
 	cacheDir, err := os.MkdirTemp("", "seek-test-cache-*")

@@ -364,7 +364,7 @@ func (g *gitNode) estimate(ctx context.Context, plan node, vectors, probe bool) 
 	if published == current && !baseMissing && !overlayMissing {
 		return publishedCorpusBytes(plan.cacheDir), false, nil
 	}
-	dirty := dirtyContentBytes(g.paths.RepoDir, state.Files, probe)
+	dirty := dirtyContentBytes(ctx, g.paths.RepoDir, state.Files, probe)
 	if overlayMissing {
 		bytes = semanticBytes(dirty)
 	}
@@ -509,7 +509,7 @@ func folderContentBytes(ctx context.Context, candidates []folderCandidate, probe
 	for range fileReadWorkerCount(indexParallelism(), len(candidates)) {
 		wg.Go(func() {
 			for candidate := range jobs {
-				if candidate.indexedBytes() > 0 && !fileIsBinary(candidate.path) {
+				if candidate.indexedBytes() > 0 && !fileIsBinary(ctx, candidate.path) {
 					total.Add(candidate.size)
 				}
 			}
@@ -529,8 +529,8 @@ func folderContentBytes(ctx context.Context, candidates []folderCandidate, probe
 // fileIsBinary applies the index's binary probe: a NUL byte in the first
 // binaryProbeBytes. An unreadable file, or one that is no longer regular,
 // counts as binary: the index cannot read it either.
-func fileIsBinary(path string) bool {
-	file, err := openWorkTreeFile(path)
+func fileIsBinary(ctx context.Context, path string) bool {
+	file, err := openWorkTreeFile(ctx, path)
 	if err != nil {
 		return true
 	}
@@ -543,14 +543,14 @@ func fileIsBinary(path string) bool {
 // dirtyContentBytes sums the dirty files that fit a document; with probe a
 // binary file counts 0. A cloud-only file counts 0 with no open: the build
 // keeps its name only.
-func dirtyContentBytes(repoDir string, files []string, probe bool) int64 {
+func dirtyContentBytes(ctx context.Context, repoDir string, files []string, probe bool) int64 {
 	var total int64
 	for _, name := range files {
 		path := filepath.Join(repoDir, filepath.FromSlash(name))
 		var st unix.Stat_t
 		if err := unix.Lstat(path, &st); err == nil &&
 			st.Mode&unix.S_IFMT == unix.S_IFREG && !fileIsDataless(path, &st) &&
-			documentContentFits(st.Size) && (!probe || !fileIsBinary(path)) {
+			documentContentFits(st.Size) && (!probe || !fileIsBinary(ctx, path)) {
 			total += st.Size
 		}
 	}
@@ -706,7 +706,7 @@ func committedBlobBytes(ctx context.Context, paths gitPaths, blobs []gitSizedBlo
 // system (as gc).
 func enforceCacheBudget(plans []node) {
 	cacheRoot, err := seekUserCacheRoot()
-	if err != nil || isOnNFS(cacheRoot) {
+	if err != nil || cacheOnNetworkFS() {
 		return
 	}
 	used := make(map[corpusID]bool, len(plans))

@@ -444,17 +444,17 @@ func TestReader_BackPressureQueuesAcquires(t *testing.T) {
 func swapReadSemaphoreForTest(budget int64) func() {
 	mustHoldTestReadSemMu()
 	old := readSemaphore
-	oldWindows, oldWindowBytes := buildWindows, buildWindowBytes
+	oldSem, oldSize, oldWindowBytes := buildSlot.sem, buildSlot.size, buildWindowBytes
 	readSemaphore = semaphore.NewWeighted(budget)
 	// The build slots share the test budget too: a build takes two windows
 	// of it, so the slots limit the builds of a small budget.
 	buildWindowBytes = budget
-	buildWindows = semaphore.NewWeighted(budget)
+	buildSlot.sem, buildSlot.size = semaphore.NewWeighted(budget), budget
 	restoreWindow := swapIndexWindowBytesForTest(budget / 2)
 	return func() {
 		restoreWindow()
 		readSemaphore = old
-		buildWindows, buildWindowBytes = oldWindows, oldWindowBytes
+		buildSlot.sem, buildSlot.size, buildWindowBytes = oldSem, oldSize, oldWindowBytes
 	}
 }
 

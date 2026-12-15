@@ -30,8 +30,8 @@ func TestFolderBusyWriterColdSearchSucceeds(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error {
 		return os.WriteFile(f.path("folder/a.txt"), []byte(marker+" folder/a.txt edited\n"), 0o644)
 	}, release)
@@ -453,8 +453,8 @@ func onColdBuildWait(t *testing.T, folder string, act func() error) <-chan error
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdBuildLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitBuild, filepath.Join(plans[0].cacheDir, buildLockFile))
+	release := holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plans[0].cacheDir, lockExclusive)
 	return onLockWait(t, waiting, act, release)
 }
 

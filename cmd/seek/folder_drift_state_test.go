@@ -40,8 +40,8 @@ func TestFolderDrift_NextBuildIndexesTheDrift(t *testing.T) {
 	// second.go makes the next build run, and late.go arrives while that
 	// build waits to publish.
 	writeFileAt(t, folder, "second.go", "package sample\n// forces a rebuild\n")
-	release := holdReadLock(t, plan.cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plan.cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plan.cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error {
 		return os.WriteFile(filepath.Join(folder, "late.go"), []byte("package sample\n// arrived during the build\n"), 0o644)
 	}, release)

@@ -87,8 +87,8 @@ type indexWindowKey struct{}
 // before its first build. At most that many builds run. So the two windows of
 // the one build of a one-node search take the whole build budget
 // (buildWindowBytes). A search of many nodes splits the budget among its build
-// slots. Each build takes its two windows from buildWindows, so commands that
-// run at the same time share the budget.
+// slots. Each build takes its two windows from the build slot (buildSlot), so
+// commands that run at the same time share the budget.
 func withIndexWindow(ctx context.Context, nodes int) context.Context {
 	return context.WithValue(ctx, indexWindowKey{}, indexWindowFor(readBudgetBytes, nodes))
 }

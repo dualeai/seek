@@ -555,11 +555,11 @@ func TestFolderReaderTransientErrorDoesNotPublish(t *testing.T) {
 	f.graphFile("folder/a.txt", "zqtransientmarker")
 	setTestUserCache(t)
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "a.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	err := seekRoot(context.Background(), t, nil, "--lexical-only", "zqtransientmarker", f.path("folder"))
 	folderOpenFile = realOpen
@@ -713,11 +713,11 @@ func TestFolderReaderTransientErrorOnWarmFolder(t *testing.T) {
 	before := readStateFile(plans[0].cacheDir)
 	writeFileAt(t, folder, "f07.go", "package sample\n// alpha beta zqwarmtransient\n")
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "f07.go" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	// A warm folder whose update fails serves its old index with a warning.
 	_, _, _ = stubSearch(t, payloadFar, "alpha beta", folder)
@@ -747,11 +747,11 @@ func TestDirtyReaderTransientErrorDoesNotPublish(t *testing.T) {
 	setTestUserCache(t)
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "d.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	err := seekRoot(context.Background(), t, nil, "--lexical-only", "zqdirtytransient", repo)
 	dirtyOpenFile = realOpen
@@ -880,11 +880,11 @@ func TestDirtyReadErrorKeepsTheLiveFamily(t *testing.T) {
 	}
 	writeFixtureFile(t, filepath.Join(repo, "b.txt"), "zqlive alpha beta dirty b changed\n")
 	realOpen := dirtyOpenFile
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "b.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	out, got := strict()
 	if !slices.Equal(got, []string{"a.txt", "c.txt", "u.txt"}) || !strings.Contains(out, oneNameOnlyNotice) {
@@ -941,11 +941,11 @@ func TestDirtyReadErrorPrintsNoStaleText(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(repo, "b.txt"), "plain b changed\n")
 	writeFixtureFile(t, filepath.Join(repo, "c.txt"), "zqnewdirty edited\n")
 	realOpen := dirtyOpenFile
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if base := filepath.Base(path); base == "b.txt" || base == "c.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	defer func() { dirtyOpenFile = realOpen }()
 	if out, headers := searchHeaders(t, "zqgonetext", "."); len(headers) != 0 {
@@ -1040,7 +1040,7 @@ func TestKeptFileReadAloneNextTime(t *testing.T) {
 	var opened []string
 	var mu sync.Mutex
 	fail := true
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		mu.Lock()
 		opened = append(opened, filepath.Base(path))
 		failing := fail && filepath.Base(path) == "b.txt"
@@ -1048,7 +1048,7 @@ func TestKeptFileReadAloneNextTime(t *testing.T) {
 		if failing {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	if _, headers := searchHeaders(t, "zqkept", repo); len(headers) != 3 {
 		t.Fatalf("during the error: %v, want a.txt, c.txt, d.txt", headers)
@@ -1107,11 +1107,11 @@ func TestEMFILEInAFullRebuildKeepsTheLiveFamily(t *testing.T) {
 	}
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if base := filepath.Base(path); base == "b.txt" || base == "d.txt" || base == "e.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	// The update fails, and the search serves the live family.
 	got := search()

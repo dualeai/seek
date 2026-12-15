@@ -427,20 +427,14 @@ func discardBuildDir(buildDir string) {
 // during the build, it returns errCorpusEvicted, and the caller discards the
 // build.
 func (store corpusStore) publishGeneration(ctx context.Context, buildDir string, writeState func() error) error {
-	pub, err := acquirePublishLock(ctx, store.cacheDir)
-	if err != nil {
-		return err // includes errCorpusEvicted
-	}
-	defer releaseLock(pub)
-
 	// GC can evict the corpus (rename it to trash) while the build runs outside
-	// the publish lock, also while the build holds its build lock.
-	if _, err := os.Stat(store.indexDir); err != nil {
-		if os.IsNotExist(err) {
-			return errCorpusEvicted
-		}
-		return fmt.Errorf("stat index dir before swap: %w", err)
+	// the publish lock, also while the build holds its build lock. The lock
+	// then returns an error that wraps errCorpusEvicted.
+	pub, _, err := corpusLock.waitExisting(ctx, store.cacheDir, lockExclusive)
+	if err != nil {
+		return err
 	}
+	defer pub.release()
 	published, err := store.publishShardFamilyLocked(buildDir, familyAll)
 	if err != nil {
 		return err
@@ -581,11 +575,28 @@ const liveAsidePrefix = "live-"
 // recoverIncompleteSwap repairs a swap that left a .swapping marker (a crash,
 // or a failed move back). The named family can be torn: some shards moved
 // aside, some not renamed in. So it removes that family and the state files,
-// which forces a full rebuild. It does nothing when no marker exists.
-func (store corpusStore) recoverIncompleteSwap() {
+// which forces a full rebuild. It holds the corpus lock exclusive while it
+// reads the marker again and removes the family. A live swap holds that lock
+// from the marker write to its removal (publishShardFamilyLocked), so the
+// repair never removes the files of a live swap, also when a second process
+// holds the build lock (a lock that does not exclude). So a second build lock
+// holder costs a second build only. With no marker it reads one missing file
+// and takes no lock.
+func (store corpusStore) recoverIncompleteSwap(ctx context.Context) error {
+	if readCacheFile(store.cacheDir, swappingMarkerFile) == "" {
+		return nil
+	}
+	pub, _, err := corpusLock.waitExisting(ctx, store.cacheDir, lockExclusive)
+	if errors.Is(err, errCorpusEvicted) {
+		return nil // the corpus is gone: nothing to repair
+	}
+	if err != nil {
+		return err
+	}
+	defer pub.release()
 	marker := readCacheFile(store.cacheDir, swappingMarkerFile)
 	if marker == "" {
-		return
+		return nil // the swap ended during the wait
 	}
 	torn, err := familyShardFiles(store.indexDir, shardFamilyFromLabel(marker))
 	if err != nil {
@@ -598,4 +609,5 @@ func (store corpusStore) recoverIncompleteSwap() {
 	removeFamilyManifest(store.indexDir)
 	deleteStateFiles(store.cacheDir)
 	removeCacheFile(store.cacheDir, swappingMarkerFile)
+	return nil
 }

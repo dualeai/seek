@@ -58,7 +58,7 @@ func versionString() string {
 func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	waits := newLockWaits()
+	waits := newLockWaits(ctx)
 	ctx = withLockWaits(ctx, waits)
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
@@ -460,10 +460,6 @@ func (g *gitNode) refreshState(
 		if err := os.MkdirAll(plan.indexDir, 0o755); err != nil {
 			return corpusSearchable, fmt.Errorf("create index directory: %w", err)
 		}
-		release, err := acquireBuildSlot(ctx)
-		if err != nil {
-			return corpusSearchable, err
-		}
 		peer, err := g.build(
 			ctx,
 			plan.corpusStore,
@@ -471,7 +467,6 @@ func (g *gitNode) refreshState(
 			currentState,
 			execution,
 		)
-		release()
 		stale := false
 		if err != nil {
 			if !plan.servesStale(err) {

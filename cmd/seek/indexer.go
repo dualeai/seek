@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/sourcegraph/zoekt"
@@ -38,13 +37,6 @@ const (
 	// no indexable shards. It tells an empty node apart from a missing or
 	// damaged shard directory.
 	emptyFile = ".empty"
-	// lockFile is the publish/read lock. Readers hold a shared lock while they
-	// list, open, and search shards. Publishers hold an exclusive lock while
-	// they replace a shard family.
-	lockFile = ".lock"
-	// buildLockFile lets only one process build a corpus at a time. Readers do
-	// not take this lock.
-	buildLockFile = ".build.lock"
 	// swappingMarkerFile names the shard family that publishShardFamilyLocked
 	// swaps. The publish removes it when the swap ends or moves the live
 	// family back. A crash during the swap, or a failed move back, leaves it.
@@ -427,7 +419,7 @@ func (g *gitNode) build(
 	preState string,
 	execution searchExecution,
 ) (peer bool, err error) {
-	unlock, acquired, err := store.lockBuild(ctx)
+	unlock, ctx, acquired, err := store.lockBuild(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -679,17 +671,14 @@ func (g *gitNode) buildLocked(
 		}
 	}()
 
-	pub, err := acquirePublishLock(ctx, cacheDir)
+	pub, _, err := corpusLock.waitExisting(ctx, cacheDir, lockExclusive)
 	if err != nil {
 		if errors.Is(err, errCorpusEvicted) {
 			return nil // corpus gc-evicted during build; next search rebuilds
 		}
 		return err
 	}
-	defer releaseLock(pub)
-	if _, sErr := os.Stat(indexDir); sErr != nil {
-		return nil // evicted; discard
-	}
+	defer pub.release()
 	if build.dropJoined {
 		// The old descriptor must not name a family while that family changes.
 		removeJoinedGeneration(cacheDir)
@@ -1150,7 +1139,7 @@ func readOneDirtyFile(ctx context.Context, repoDir, f string, out chan<- fileCon
 	// Fstat that os.ReadFile performs internally. readContent
 	// stops after its binary probe for a binary file, and keeps
 	// partial content only when the file shrank during the read.
-	fh, err := dirtyOpenFile(srcPath)
+	fh, err := dirtyOpenFile(ctx, srcPath)
 	if err != nil {
 		failed(err)
 		return
@@ -1355,18 +1344,18 @@ var errNotRegularFile = fmt.Errorf("not a regular file: %w", fs.ErrNotExist)
 // openWorkTreeFile opens a work-tree file that a stat found regular. The path
 // can change between the stat and the open, and the open of a FIFO with no
 // writer blocks, with the build lock held. So the open does not block and does
-// not follow a symlink, and the open file must still be regular.
-func openWorkTreeFile(path string) (*os.File, error) {
+// not follow a symlink, and the open file must still be regular. On Linux
+// another program can hold a write lease on the file (a Samba oplock, an NFS
+// delegation): the failed open starts the break of the lease, and the same
+// open works after it (leaseBreak). That wait has no time limit of its own,
+// and the first interrupt ends it.
+func openWorkTreeFile(ctx context.Context, path string) (*os.File, error) {
 	const flags = os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW
-	file, err := os.OpenFile(path, flags, 0)
-	// Linux: another process holds a write lease (a Samba oplock, an NFS
-	// delegation). The failed open starts the lease break, so the same open
-	// works after it, within the kernel's lease-break time (45 s by default).
-	deadline := time.Now().Add(time.Minute)
-	for wait := time.Millisecond; errors.Is(err, syscall.EWOULDBLOCK) && time.Now().Before(deadline); wait = min(2*wait, time.Second) {
-		time.Sleep(wait)
+	var file *os.File
+	err := leaseBreak.retry(ctx, path, func() (err error) {
 		file, err = os.OpenFile(path, flags, 0)
-	}
+		return err
+	})
 	switch {
 	case errors.Is(err, syscall.ELOOP):
 		// O_NOFOLLOW: the last component is now a symlink.

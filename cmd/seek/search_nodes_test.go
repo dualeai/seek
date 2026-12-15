@@ -193,29 +193,29 @@ func TestCommandWindowFollowsTheGraph(t *testing.T) {
 // when the second build waits in the slot queue.
 func TestConcurrentCommandsShareTheReadBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		release, err := acquireBuildSlot(withIndexWindow(t.Context(), 1))
+		first := withIndexWindow(t.Context(), 1)
+		hold, _, err := buildSlot.wait(first, 2*indexWindow(first))
 		if err != nil {
 			t.Fatal(err)
 		}
 		// A failed check gives the slot back, so later slot tests do not
 		// wait for it.
-		release = sync.OnceFunc(release)
+		release := sync.OnceFunc(hold.release)
 		defer release()
 		type slot struct {
-			release func()
-			err     error
+			hold *lockHold
+			err  error
 		}
 		second := make(chan slot, 1)
 		go func() {
-			release, err := acquireBuildSlot(withIndexWindow(t.Context(), 1<<20))
-			second <- slot{release: release, err: err}
+			other := withIndexWindow(t.Context(), 1<<20)
+			hold, _, err := buildSlot.wait(other, 2*indexWindow(other))
+			second <- slot{hold: hold, err: err}
 		}()
 		synctest.Wait()
 		select {
 		case got := <-second:
-			if got.err == nil {
-				got.release()
-			}
+			got.hold.release()
 			t.Fatalf("a second command's build ran beside a whole-budget build: %v", got.err)
 		default:
 		}
@@ -224,12 +224,12 @@ func TestConcurrentCommandsShareTheReadBudget(t *testing.T) {
 		if got.err != nil {
 			t.Fatal(got.err)
 		}
-		got.release()
+		got.hold.release()
 	})
 }
 
 // awaitBuildSlotWaiter returns with waited true when a build waits for a slot
-// in buildWindows. When the search ends first, the build did not wait: it
+// of buildSlot. When the search ends first, the build did not wait: it
 // returns the search error from ended with waited false. A waiter makes
 // TryAcquire(0) fail and changes no weight, so the loop reads the state of
 // the semaphore, not a clock. A test whose build runs ctags and Git processes
@@ -241,7 +241,7 @@ func awaitBuildSlotWaiter(ended <-chan error) (waited bool, err error) {
 			return false, err
 		default:
 		}
-		if !buildWindows.TryAcquire(0) {
+		if !buildSlot.sem.TryAcquire(0) {
 			return true, nil
 		}
 		runtime.Gosched()
@@ -262,13 +262,13 @@ func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
-	// A build takes the two windows of its command (acquireBuildSlot).
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
+	// A build takes the two windows of its command (lockBuild).
 	other := 2 * indexWindow(withIndexWindow(context.Background(), 1<<20))
 	acted := onLockWait(t, waiting, func() error {
-		if buildWindows.TryAcquire(other) {
-			buildWindows.Release(other)
+		if buildSlot.sem.TryAcquire(other) {
+			buildSlot.sem.Release(other)
 			return errors.New("a build of another command took a slot beside a one-node build")
 		}
 		return nil
@@ -352,7 +352,7 @@ func TestSearchesTakeNoBuildSlot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	release := holdEveryBuildSlot(t)
+	release := holdGate(t, buildSlot)
 	for _, warm := range []string{f.path("warm"), warmRepo} {
 		out, err := seek(t, "--lexical-only", marker, warm)
 		if err != nil || !strings.Contains(out, "a.txt") && !strings.Contains(out, "w.txt") {
@@ -373,7 +373,7 @@ func TestSearchesTakeNoBuildSlot(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatalf("the cold build of %s failed after a slot was free: %v", cold, err)
 		}
-		release = holdEveryBuildSlot(t)
+		release = holdGate(t, buildSlot)
 	}
 }
 
@@ -397,13 +397,13 @@ func TestBuildSlotsLimitConcurrentBuilds(t *testing.T) {
 		took := make(chan error, slots)
 		for range slots {
 			held.Go(func() {
-				release, err := acquireBuildSlot(t.Context())
+				hold, _, err := buildSlot.wait(t.Context(), 2*indexWindow(t.Context()))
 				took <- err
 				if err != nil {
 					return
 				}
 				<-gate
-				release()
+				hold.release()
 			})
 		}
 		for range slots {
@@ -413,10 +413,8 @@ func TestBuildSlotsLimitConcurrentBuilds(t *testing.T) {
 		}
 		extra := make(chan error, 1)
 		held.Go(func() {
-			release, err := acquireBuildSlot(t.Context())
-			if err == nil {
-				release()
-			}
+			hold, _, err := buildSlot.wait(t.Context(), 2*indexWindow(t.Context()))
+			hold.release()
 			extra <- err
 		})
 		synctest.Wait()
@@ -480,8 +478,8 @@ func TestSearchNodesRealIndexingBeyondTheWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
 	// The other builds start at the publish wait of the first build. If the
 	// first build ends with no wait, they start then, and lockWaitActed fails.
 	firstWaits := make(chan struct{})
@@ -756,7 +754,7 @@ func TestPersistentShardDamageFailsOnce(t *testing.T) {
 	}
 	// The repair rebuilds a family that fails its manifest. A peer that
 	// holds the build lock keeps the damage for this command.
-	holdBuildLock(t, plan.cacheDir)
+	holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 	logs := captureTestLogs(t, slog.LevelWarn)
 	before := nodePreparations.Load()
 	out, err := seekWith(t, newModel, slices.Concat([]string{words}, operands)...)
@@ -867,7 +865,7 @@ func TestDescriptionSearchWhileAPeerBuilds(t *testing.T) {
 	for _, plan := range plans {
 		// In one process a second open file description conflicts, as a
 		// peer process does.
-		holdBuildLock(t, plan.cacheDir)
+		holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 	}
 	writeFixtureFile(t, filepath.Join(repo, "b.txt"), "zqpeer alpha beta edited\n")
 	f.graphFile("plain/c.txt", "zqpeer alpha beta edited")
@@ -906,8 +904,8 @@ func TestDescriptionReadRetriesAfterADirtyFileChanges(t *testing.T) {
 	// The test holds a read lock, so the build waits to publish. Both readers
 	// of b.txt in the build (the text index and the overlay) read the old
 	// bytes before that wait. The test edits b.txt during the wait.
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error {
 		return os.WriteFile(filepath.Join(repo, "b.txt"), []byte("zqretry fresh\n"), 0o644)
 	}, release)
@@ -1039,7 +1037,7 @@ func TestPeerBuildPrintsNoStaleTextOfAnEditedFile(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	holdBuildLock(t, plans[0].cacheDir)
+	holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
 	writeFixtureFile(t, filepath.Join(repo, "a.txt"), "edited while a peer builds\n")
 	for _, test := range []struct {
 		name     string
@@ -1079,7 +1077,7 @@ func TestPeerBuildUncommittedCopyWinsForARevertedFile(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	holdBuildLock(t, plans[0].cacheDir)
+	holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
 	writeFixtureFile(t, filepath.Join(repo, "a.txt"), committed)
 	if out, err := exec.Command("git", "-C", repo, "status", "--porcelain").Output(); err != nil || len(out) != 0 {
 		t.Fatalf("the revert left the work tree dirty: %q err=%v", out, err)

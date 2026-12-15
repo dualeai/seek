@@ -1597,20 +1597,7 @@ func TestStateCaching_StaleFallback_DoesNotWriteState(t *testing.T) {
 
 	// Hold the BUILD lock to simulate a concurrent builder (the single-flight
 	// lock); with shards present, a second build must skip rather than block.
-	lockPath := filepath.Join(plan.cacheDir, buildLockFile)
-	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if holder != nil {
-			unlockFile(holder)
-			_ = holder.Close()
-		}
-	})
-	if err := lockFileExclusive(holder); err != nil {
-		t.Fatal(err)
-	}
+	release := holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 
 	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\n// stale_fallback_new\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1627,9 +1614,7 @@ func TestStateCaching_StaleFallback_DoesNotWriteState(t *testing.T) {
 		t.Errorf("state file should not be written during stale fallback, got %q", cached)
 	}
 
-	unlockFile(holder)
-	_ = holder.Close()
-	holder = nil
+	release()
 
 	files, err := runSeekInPlannedGitCorpus(ctx, "stale_fallback_new", plan)
 	if err != nil {
@@ -2550,14 +2535,14 @@ func TestPartialPrebuildKeepsADamagedFamilyUnnamed(t *testing.T) {
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
 	failOpen := func(emfile bool) {
-		dirtyOpenFile = func(path string) (*os.File, error) {
+		dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 			switch base := filepath.Base(path); {
 			case base == "k.go":
 				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 			case emfile && base == "u1.go":
 				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 			}
-			return realOpen(path)
+			return realOpen(ctx, path)
 		}
 	}
 	failOpen(false)

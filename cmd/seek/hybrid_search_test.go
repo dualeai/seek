@@ -1044,17 +1044,17 @@ func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 	writeFixtureFile(t, snapshot, before)
 	var opens atomic.Int32
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "semantic.go" && opens.Add(1) == 1 {
 			// The first read gets the old bytes; the save lands before the
 			// second read.
-			file, err := realOpen(snapshot)
+			file, err := realOpen(ctx, snapshot)
 			if err == nil {
 				writeFixtureFile(t, target, after)
 			}
 			return file, err
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	t.Cleanup(func() { folderOpenFile = realOpen })
 	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
@@ -1091,12 +1091,12 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	target := filepath.Join(folder, "semantic.go")
 	var opens atomic.Int32
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) != "semantic.go" {
-			return realOpen(path)
+			return realOpen(ctx, path)
 		}
 		// Each read gets the bytes of the moment, then the file changes.
-		file, err := realOpen(path)
+		file, err := realOpen(ctx, path)
 		if err == nil {
 			snapshot := filepath.Join(t.TempDir(), "snapshot.go")
 			content, readErr := io.ReadAll(file)
@@ -1106,7 +1106,7 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 			}
 			writeFixtureFile(t, snapshot, string(content))
 			writeFixtureFile(t, target, fmt.Sprintf("package sample\n// version %d\n", opens.Add(1)))
-			return realOpen(snapshot)
+			return realOpen(ctx, snapshot)
 		}
 		return nil, err
 	}
@@ -1143,8 +1143,8 @@ func TestGitDirtyFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	logs := captureTestLogs(t, slog.LevelWarn)
 	var opens atomic.Int32
 	realOpen := dirtyOpenFile
-	dirtyOpenFile = func(path string) (*os.File, error) {
-		file, err := realOpen(path)
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
+		file, err := realOpen(ctx, path)
 		if err == nil && filepath.Base(path) == "semantic.go" {
 			writeFileAt(t, repo, "semantic.go",
 				fmt.Sprintf("package sample\n// version %d%s\n", opens.Add(1), strings.Repeat("!", int(opens.Load()))))

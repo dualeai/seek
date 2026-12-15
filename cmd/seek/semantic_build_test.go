@@ -1078,11 +1078,11 @@ func TestBuildSemanticFolderGenerationFailsOnTransientRead(t *testing.T) {
 		selected = append(selected, testFolderCandidate(t, name, filepath.Join(folder, name)))
 	}
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "b.go" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	t.Cleanup(func() { folderOpenFile = realOpen })
 	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {

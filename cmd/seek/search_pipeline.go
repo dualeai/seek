@@ -18,7 +18,6 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 )
 
 // The one search pipeline moves three stage types between its stages. A
@@ -476,18 +475,18 @@ func openNode(
 // their content does not match. It also hashes a graph shard whose recorded
 // check fails, and links it only when the hash matches.
 func removeDamagedVectors(ctx context.Context, plan node) {
-	build, ok, err := tryBuildLock(plan.cacheDir)
+	build, ok, err := buildLock.try(plan.cacheDir, lockExclusive)
 	if err != nil || !ok {
 		slog.Debug("Kept the damaged vector index", "root", plan.root, "cause", "a build runs", "error", err)
 		return
 	}
-	defer releaseLock(build)
-	lock, err := acquirePublishLock(ctx, plan.cacheDir)
+	defer build.release()
+	pub, _, err := corpusLock.waitExisting(build.held(ctx), plan.cacheDir, lockExclusive)
 	if err != nil {
 		slog.Debug("Kept the damaged vector index", "root", plan.root, "error", err)
 		return
 	}
-	defer releaseLock(lock)
+	defer pub.release()
 	removeJoinedGeneration(plan.cacheDir)
 	archiveSupersededUnits(plan.indexDir)
 	removeSemanticGenerationsExcept(plan.indexDir)
@@ -505,12 +504,12 @@ func removeDamagedFamilyManifest(ctx context.Context, plan node, err error) {
 	if !ok || damage.manifest == nil {
 		return
 	}
-	lock, err := acquirePublishLock(ctx, plan.cacheDir)
+	pub, _, err := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 	if err != nil {
 		slog.Debug("Kept the family manifest of the damaged index", "root", plan.root, "error", err)
 		return
 	}
-	defer releaseLock(lock)
+	defer pub.release()
 	// A publish writes a new file and renames it; the time also covers a
 	// reused inode.
 	current, err := os.Stat(filepath.Join(plan.indexDir, familyManifestFile))
@@ -612,6 +611,17 @@ func environmentFailure(err error) bool {
 	return outOfFileDescriptors(err) || errors.Is(err, errInvariant)
 }
 
+// servesStale reports whether a node whose update failed with err serves its
+// published shards. When shards exist, it writes the stale-index warning once.
+// With no shard, the error fails the node.
+func (store corpusStore) servesStale(err error) bool {
+	if !shardsExist(store.indexDir) {
+		return false
+	}
+	reportStaleIndexWarning(err)
+	return true
+}
+
 // outOfFileDescriptors reports EMFILE or ENFILE: the process or the system
 // has no free file descriptor. That is no property of the file, folder, node,
 // or tool that the failed call names. So no caller records it as one: a read
@@ -644,26 +654,9 @@ func interruptedChild(err error) bool {
 // maximum-weight documents stay free. Each build takes the two windows of its
 // command (the lexical and the semantic consumer). So the builds of every
 // command in the process keep the deadlock proof. The preparation of a ready
-// node and every search take none.
-var (
-	buildWindowBytes = max(readBudgetBytes-2*maxReadWeightBytes, 1)
-	buildWindows     = semaphore.NewWeighted(buildWindowBytes)
-)
-
-// acquireBuildSlot waits for one build slot and returns its release. A build
-// takes the slot before its build lock.
-func acquireBuildSlot(ctx context.Context) (func(), error) {
-	// A slot wait under a read lock could wait forever, as a build lock wait
-	// could.
-	if err := checkLockOrder(ctx); err != nil {
-		return nil, err
-	}
-	weight := min(max(2*indexWindow(ctx), 1), buildWindowBytes)
-	if err := buildWindows.Acquire(ctx, weight); err != nil {
-		return nil, err
-	}
-	return func() { buildWindows.Release(weight) }, nil
-}
+// node and every search take none. The build slot (buildSlot) is the gate of
+// this budget.
+var buildWindowBytes = max(readBudgetBytes-2*maxReadWeightBytes, 1)
 
 // searchNodes runs every node of the graph at the same time: search opens one
 // node and reads it. It skips a node that fails to open, with one warning.

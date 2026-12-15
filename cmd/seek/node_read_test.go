@@ -124,6 +124,27 @@ func TestNodeReadLoadsShardsOnce(t *testing.T) {
 	}
 }
 
+// TestReadRefusesAFamilyThatAPublishLeftTorn reads a node whose .swapping
+// marker stays, as a crash during a publish leaves it. Under the shared lock
+// no live publish holds the marker, so the family can be torn: the load
+// reports index damage, which openNode repairs.
+func TestReadRefusesAFamilyThatAPublishLeftTorn(t *testing.T) {
+	cacheDir := t.TempDir()
+	plan := node{cacheDir: cacheDir, indexDir: filepath.Join(cacheDir, "index")}
+	if err := os.MkdirAll(plan.indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, filepath.Join(cacheDir, swappingMarkerFile), familyCommitted.label())
+	read, readCtx, err := openNodeRead(t.Context(), plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.close()
+	if _, err := read.shards(readCtx); !errors.Is(err, errShardUnloadable) {
+		t.Fatalf("load with a .swapping marker: %v, want errShardUnloadable", err)
+	}
+}
+
 // TestRemoveDamagedFamilyManifestKeepsANewPublish checks that the repair
 // removes the family manifest that a damaged read saw. It keeps the manifest
 // in each other case: a peer published it after the read, the read saw none,

@@ -67,58 +67,40 @@ func TestFix_NoShardGapDuringReindexing(t *testing.T) {
 	}
 }
 
-// TestFix_SharedLockBlocksSearchDuringIndexing holds LOCK_EX while
-// acquireReadLock runs: the read lock waits until LOCK_EX is free.
-// acquireReadLock is the lock of every node read (openNodeRead). Its
-// non-blocking shared lock fails while another open file holds LOCK_EX, so a
-// search waits for a publish (acquirePublishLock) to end before it reads
+// TestFix_SharedLockBlocksSearchDuringIndexing holds the corpus lock
+// exclusive while a read takes it shared: the read waits until the exclusive
+// lock is free. The shared corpus lock is the lock of every node read
+// (openNodeRead), so a search waits for a publish to end before it reads
 // shards.
 func TestFix_SharedLockBlocksSearchDuringIndexing(t *testing.T) {
 	lockDir := t.TempDir()
-	lockPath := filepath.Join(lockDir, "test.lock")
 
-	// Take LOCK_EX, as a publish does.
-	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := lockFileExclusive(holder); err != nil {
-		t.Fatal(err)
-	}
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, lockPath)
+	// Take the lock exclusive, as a publish does.
+	release := holdLock(t, corpusLock, lockDir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, lockDir, lockShared)
 
 	var released, acquiredAfterRelease atomic.Bool
 	done := make(chan error, 1)
 
-	// The reader polls for LOCK_SH until LOCK_EX is free.
+	// The reader waits for the shared lock until the exclusive lock is free.
 	go func() {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			done <- err
-			return
-		}
-		defer func() {
-			unlockFile(f)
-			_ = f.Close()
-		}()
-		err = acquireReadLock(t.Context(), f)
+		hold, _, err := corpusLock.wait(t.Context(), lockDir, lockShared)
 		acquiredAfterRelease.Store(released.Load())
+		hold.release()
 		done <- err
 	}()
 
-	// The debug line of the wait shows that LOCK_SH waits while the holder
-	// keeps LOCK_EX.
+	// The debug line of the wait shows that the shared lock waits while the
+	// holder keeps the exclusive lock.
 	select {
 	case <-waiting:
 	case err := <-done:
-		unlockFile(holder)
-		_ = holder.Close()
+		release()
 		t.Fatalf("LOCK_SH should block while LOCK_EX is held (err=%v)", err)
 	}
 
 	released.Store(true)
-	unlockFile(holder)
-	_ = holder.Close()
+	release()
 
 	if err := <-done; err != nil {
 		t.Fatalf("LOCK_SH should have been acquired after LOCK_EX release: %v", err)
@@ -233,7 +215,7 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plan.cacheDir, lockFile))
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockExclusive)
 	read, readCtx, err := openNodeRead(ctx, plan, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -262,18 +244,14 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	if label := readPublishFIFO(t, markerFIFO, built); label != familyCommitted.label() {
 		t.Fatalf(".swapping=%q, want %q", label, familyCommitted.label())
 	}
-	probe, err := os.OpenFile(filepath.Join(plan.cacheDir, lockFile), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lockErr := lockFileSharedNB(probe)
-	_ = probe.Close()
+	probe, probeOK, probeErr := corpusLock.try(plan.cacheDir, lockShared)
+	probe.release()
 	readPublishFIFO(t, manifestFIFO, built)
 	if err := <-built; err != nil {
 		t.Fatalf("build after the read: %v", err)
 	}
-	if !errors.Is(lockErr, syscall.EWOULDBLOCK) {
-		t.Fatalf("a shared lock during the swap: %v, want EWOULDBLOCK: the publish freed its lock before the swap", lockErr)
+	if probeErr != nil || probeOK {
+		t.Fatalf("a shared lock during the swap: ok=%v err=%v, want held: the publish freed its lock before the swap", probeOK, probeErr)
 	}
 	if files, err := searchPlannedCorpusForTest(ctx, plan, "new_commit_marker"); err != nil || len(files) == 0 {
 		t.Fatalf("the new commit is not searchable after the publish: files=%d err=%v", len(files), err)
@@ -374,7 +352,7 @@ func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 	if strict, base, overlay := found(hits); err != nil || !strict || !base || !overlay {
 		t.Fatalf("the first read must find the strict and both scan hits: strict=%t base=%t overlay=%t err=%v", strict, base, overlay, err)
 	}
-	_, publishWaits := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, filepath.Join(plan.cacheDir, lockFile))
+	_, publishWaits := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockShared)
 
 	var mu sync.Mutex
 	var failures []error
@@ -430,7 +408,7 @@ func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 		}
 		readers.Wait()
 
-		pub, err := acquirePublishLock(ctx, plan.cacheDir)
+		pub, _, err := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -455,7 +433,7 @@ func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 			report(fmt.Errorf("commit %d: a read ended while the test held the publish lock", i))
 		}
 		restore()
-		releaseLock(pub)
+		pub.release()
 		for range pending {
 			<-ended
 		}
@@ -469,25 +447,15 @@ func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 }
 
 // waitForBuildLock waits until no build holds the build lock of the node in
-// cacheDir. It takes the lock with a blocking flock, so the wait ends when the
-// build that holds the lock ends, and frees it at once.
+// cacheDir. The wait ends when the build that holds the lock ends, and it
+// frees the lock at once.
 func waitForBuildLock(t *testing.T, cacheDir string) {
 	t.Helper()
-	lock, err := os.OpenFile(filepath.Join(cacheDir, buildLockFile), os.O_CREATE|os.O_RDWR, 0o644)
+	build, _, err := buildLock.wait(t.Context(), cacheDir, lockExclusive)
 	if err != nil {
-		t.Fatal(err)
-	}
-	for {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		_ = lock.Close()
 		t.Fatalf("wait for the build lock: %v", err)
 	}
-	releaseLock(lock)
+	build.release()
 }
 
 // TestGC_SkipsCorpusWithBuildInProgress checks that GC keeps a corpus over the
@@ -501,7 +469,7 @@ func TestGC_SkipsCorpusWithBuildInProgress(t *testing.T) {
 	dir := seedCorpus(t, root, fakeCorpusHash(91), time.Now().Add(-30*24*time.Hour))
 
 	// Hold the build lock, as a running build does.
-	holdBuildLock(t, dir)
+	holdLock(t, buildLock, dir, lockExclusive)
 
 	runGC(t.Context(), gcOptions{})
 
@@ -519,9 +487,9 @@ func TestGC_SkipsCorpusWithBuildInProgress(t *testing.T) {
 // nil. The read finds an index with no shard, which is damage. So the repair
 // prepares the node again in the same command and finds the file. Folder: the
 // publish of an edit waits for a read lock. The publish sees the eviction
-// when it checks the index directory under its lock, so it makes no path
-// again. The read cannot open its lock, so the search skips the node with one
-// warning whose cause is that open. A publish that misses the eviction fails
+// when it checks the path of its lock, so it makes no path again. The read
+// cannot open its lock, so the search skips the node with one warning whose
+// cause is that open (it names .lock). A publish that misses the eviction fails
 // the build, and the cause of the skip is then the build's error. The next
 // search builds again and finds the edit.
 func TestEvictionDuringBuildPerKind(t *testing.T) {
@@ -544,18 +512,18 @@ func TestEvictionDuringBuildPerKind(t *testing.T) {
 			}
 			cacheDir := plans[0].cacheDir
 			var release func()
-			wait, waitLock := lockWaitBuild, filepath.Join(cacheDir, buildLockFile)
+			waitLock, waitMode := buildLock, lockExclusive
 			if kind == "git" {
-				release = holdBuildLock(t, cacheDir)
+				release = holdLock(t, buildLock, cacheDir, lockExclusive)
 			} else {
 				if _, err := search(); err != nil {
 					t.Fatal(err)
 				}
 				writeFileAt(t, root, "a.txt", "zqevict alpha edited\n")
-				release = holdReadLock(t, cacheDir)
-				wait, waitLock = lockWaitReaders, filepath.Join(cacheDir, lockFile)
+				release = holdLock(t, corpusLock, cacheDir, lockShared)
+				waitLock = corpusLock
 			}
-			logs, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, wait, waitLock)
+			logs, waiting := signalLockWait(t, slog.LevelWarn, waitLock, cacheDir, waitMode)
 			acted := onLockWait(t, waiting, func() error { return os.Rename(cacheDir, cacheDir+".trash") }, release)
 			before := nodePreparations.Load()
 			out, err := search()
@@ -582,7 +550,7 @@ func TestEvictionDuringBuildPerKind(t *testing.T) {
 				}
 			case "folder":
 				_, lockErr := os.Stat(filepath.Join(cacheDir, lockFile))
-				if skipped != 1 || !strings.Contains(causes[0], "open search lock") || !os.IsNotExist(lockErr) {
+				if skipped != 1 || !strings.Contains(causes[0], filepath.Join(cacheDir, lockFile)) || !os.IsNotExist(lockErr) {
 					t.Fatalf("folder: err=%v skipped=%d causes=%q lock=%v output:\n%s", err, skipped, causes, lockErr, out)
 				}
 				if out, err = search(); err != nil || !strings.Contains(out, "edited") {
