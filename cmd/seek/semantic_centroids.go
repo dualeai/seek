@@ -21,8 +21,8 @@ type semanticUnitEmbedding struct {
 }
 
 // semanticCentroidWorkspace holds the buffers of one centroid build, so a
-// worker reuses them for each row. pack grows at the first row with more
-// tokens than centroids; the query path never allocates it.
+// worker reuses them for each row. pack grows when a row needs more packed
+// words than any earlier row; the query path never allocates it.
 type semanticCentroidWorkspace struct {
 	tokens  [lateOnSequenceLength]semanticVector
 	nearest [lateOnSequenceLength]float64
@@ -84,15 +84,16 @@ func (workspace *semanticCentroidWorkspace) loadTokens(
 //
 // For a longer row, NumKong's float32 dots kernel gives the dot products of one
 // centroid with every token in one call. So the selection makes one dots call
-// per centroid on the packed tokens. A scalar Go loop took 6.8 to 9.0 % of the
-// busy build CPU samples. BenchmarkLateOnSemanticUnitEmbedding gave 20.6 µs per
-// row of 128 tokens, against 65.2 µs for the loop and 87.7 µs for one Gram
-// call. At 32 tokens it gave 5.7 µs, against 16.7 µs and 8.3 µs. The loop added
-// in float32 (an error of about 3e-6 for one 48-component dot
-// product). NumKong adds the float32 products in float64, and each kernel
-// family agrees with a float64 sum to 1e-12
+// on the packed tokens for each centroid but the last, which no later pick
+// reads. A scalar Go loop took 6.8 to 9.0 % of the busy build CPU samples.
+// BenchmarkLateOnSemanticUnitEmbedding gave 20.6 µs per row of 128 tokens,
+// against 65.2 µs for the loop and 87.7 µs for one Gram call. At 32 tokens it
+// gave 5.7 µs, against 16.7 µs and 8.3 µs. The loop added in float32 (an error
+// of up to about 3e-6 for one 48-component dot product). NumKong adds the
+// float32 products in float64. Each kernel family agrees with a float64 sum to
+// 1e-12 of the sum of the absolute products
 // (TestSemanticNumKongDotsF32MatchesFloat64Oracle). So two hosts can choose
-// another token only at an exact tie, and two accepted model providers already
+// another token only at a near tie, and two accepted model providers already
 // differ by much more (lateOnProbeAgreementLimit). The generation key holds
 // neither the kernel family nor the NumKong version.
 func (workspace *semanticCentroidWorkspace) selectCentroids(tokens, destination []semanticVector) error {

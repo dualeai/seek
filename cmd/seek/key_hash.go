@@ -26,8 +26,10 @@ import (
 // the row-key prefix keeps its bytes, and no stored vector is embedded again.
 //
 // A state hash holds its xxHash64 digest as a value, with no interface, so
-// each write is a direct call. BenchmarkComputeStateHash_Small gave 57.8 ns and
-// 2 allocations, against 66.3 ns and 4 with a hash.Hash digest.
+// each write is a direct call. newStateHash inlines, so a state hash that its
+// caller does not keep stays on the stack. BenchmarkComputeStateHash_Small gave
+// 42.4 ns and 1 allocation (the hex string), against 65.0 ns and 4 with a
+// hash.Hash digest.
 type keyHash struct {
 	// sha is the SHA-256 digest of a cache key, nil for a state hash.
 	sha *shaKey
@@ -36,8 +38,9 @@ type keyHash struct {
 	buf [8]byte
 }
 
-// shaKey is the digest of a cache key with its own length buffer. An
-// interface write leaks its buffer, so this buffer is not in keyHash.
+// shaKey is the digest of a cache key with its own length buffer. A write
+// through the hash.Hash interface moves its buffer to the heap. With that
+// buffer in keyHash, each state hash would go to the heap too.
 type shaKey struct {
 	h   hash.Hash
 	buf [8]byte
@@ -48,11 +51,13 @@ func newCacheKey(tag string) *keyHash {
 	return (&keyHash{sha: &shaKey{h: sha256.New()}}).add(tag)
 }
 
+// stateHashStart is a reset xxHash64 digest. Each state hash starts as a copy
+// of it, so newStateHash makes no call before add.
+var stateHashStart = *xxhash.New()
+
 // newStateHash starts an xxHash64 state hash of the kind tag.
 func newStateHash(tag string) *keyHash {
-	k := &keyHash{}
-	k.xx.Reset()
-	return k.add(tag)
+	return (&keyHash{xx: stateHashStart}).add(tag)
 }
 
 // add adds each field after its length.

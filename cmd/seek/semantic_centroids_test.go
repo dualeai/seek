@@ -65,14 +65,17 @@ func TestLateOnSemanticCentroidsMatchHandCalculatedOrthonormalCase(t *testing.T)
 }
 
 // TestSelectCentroidsMatchesFarthestFirstReference selects the centroids of
-// 100 rows of 128 random unit tokens with the NumKong Gram kernel. Each pick
-// must equal the pick of a float64 reference: the anchor first, then the
-// first token that is least similar to the selected ones.
+// 100 rows of random unit tokens with the NumKong float32 dots kernel. Each
+// pick must equal the pick of a float64 reference: the anchor first, then the
+// first token that is least similar to the selected ones. The rows hold 128,
+// 37, or 21 tokens in one workspace, so a short row reuses the pack of a long
+// row.
 func TestSelectCentroidsMatchesFarthestFirstReference(t *testing.T) {
 	random := rand.New(rand.NewPCG(1, 2))
 	var workspace semanticCentroidWorkspace
-	tokens := make([]semanticVector, lateOnSequenceLength)
+	lengths := []int{lateOnSequenceLength, 37, lateOnSequenceLength, 21}
 	for row := range 100 {
+		tokens := make([]semanticVector, lengths[row%len(lengths)])
 		for token := range tokens {
 			tokens[token] = testSemanticRandomUnit(random)
 		}

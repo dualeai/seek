@@ -467,8 +467,10 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 // GC. Each entry moves into the trash under the locks, and the removal runs
 // after the release. So a search that waits for the corpus lock waits only for
 // the renames. A corpus that another process evicted fails the corpus lock, and
-// the sweep returns. On 200 corpora this cut the sweep time by 37 %, and a
-// clean corpus took no lock.
+// the sweep returns. On 200 corpora, 10 with a leftover, the first list with no
+// lock cut the sweep time by 37 % (45.9 to 28.8 ms). A clean corpus took 125 µs
+// in place of 221 µs. A corpus with a leftover took 493 µs in place of 366 µs,
+// because it lists twice.
 func sweepCorpus(ctx context.Context, e corpusDirEntry, trashDir string, now time.Time) {
 	leftover := false
 	sweepCacheDir(ctx, e.path, corpusCacheNode, now, func(string) { leftover = true })

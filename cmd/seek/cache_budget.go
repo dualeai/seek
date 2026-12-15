@@ -38,8 +38,8 @@ const (
 	zoektIndexRatio = 2.76
 	// semanticBytesPerContentByte estimates the semantic generation from the
 	// content. A measurement on the same checkout with 128-token windows gave
-	// 2.92 GB for 278 MB: about 2,164 bytes per row and one row per 206 bytes
-	// of content.
+	// 2.92 GB for 278 MB. That is about 2,164 bytes per row, and one row per 206
+	// bytes of content.
 	semanticBytesPerContentByte = 10.5
 )
 

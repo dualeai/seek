@@ -251,9 +251,10 @@ func (h *lockHold) move() *lockHold {
 // longer names the locked file. Then GC moved its folder to the trash, or a
 // person removed it. Another stat error returns with the path.
 //
-// The check takes 2.1 µs and one allocation (the C string of the path) of the
-// 47.6 µs of an uncontended node read (BenchmarkLargeRepo_Phases). Only both
-// stat calls show a move, so no other form of the check costs less.
+// The check takes 2.1 µs of the 47.6 µs of an uncontended node read, and one
+// of its 10 allocations (BenchmarkLargeRepo_Phases). unix.Stat makes that
+// allocation: a C string of the path. A move shows only in a stat of the path:
+// the path is gone, or it names a file other than the held one.
 func (h *lockHold) checkPath() error {
 	if h == nil || h.done || h.f == nil || h.gone == nil {
 		return fmt.Errorf("%w: a path check of a lock with no path rule", errInvariant)

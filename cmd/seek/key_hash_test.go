@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"hash"
 	"testing"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 // stateHashOf is the state hash of one text field, for the tests that check
@@ -25,7 +27,8 @@ func lengthFramedField(writer hash.Hash, value []byte) {
 
 // TestKeyHashKeepsRowKeyAndModelBytes checks that keyHash gives the bytes of
 // the framing that wrote the stored row keys and the model identity. A change
-// of one of them would embed every stored row again.
+// of one of them would embed every stored row again. A state hash must equal
+// the xxHash64 of its framed fields, else each corpus builds again once.
 func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 	t.Run("row key prefix", func(t *testing.T) {
 		want := sha256.New()
@@ -57,6 +60,18 @@ func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 		// the input.
 		if semanticModelCompatibilityFor(nil, []byte("ab")) == semanticModelCompatibilityFor([]byte("ab"), nil) {
 			t.Fatal("two field lists with the same joined bytes give one model identity")
+		}
+	})
+
+	t.Run("state hash", func(t *testing.T) {
+		want := xxhash.New()
+		lengthFramedField(want, []byte("seek-test"))
+		lengthFramedField(want, []byte("ab"))
+		var value [8]byte
+		binary.LittleEndian.PutUint64(value[:], 7)
+		_, _ = want.Write(value[:])
+		if got := newStateHash("seek-test").add("ab").addUint(7).sum64(); got != want.Sum64() {
+			t.Fatalf("state hash = %x, want %x", got, want.Sum64())
 		}
 	})
 

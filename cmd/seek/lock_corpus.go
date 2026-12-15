@@ -11,9 +11,13 @@ import (
 // builds: the caller serves the current shards, or peerReady found the peer's
 // result enough. A store with no shard waits for the peer, so its first build
 // is not skipped. The slot comes after the build lock. A node that waits for a
-// peer's build holds no slot, so the other nodes of the command can build. Two
-// processes that searched the same 160 cold folders took 3.5 to 4.0 s this way,
-// and 4.3 to 4.5 s with the slot first.
+// peer's build holds no slot, so the other nodes of the command can build. The
+// cost: when a command has more nodes to build than slots, each queued node
+// holds its build lock. A second process then serves the old shards of that
+// node, or waits for its build when it has no shard. Two processes with
+// --lexical-only on the same 160 cold folders, twice the build slots of the
+// host, took 3.5 to 4.0 s. The code before this lock module, which took the slot
+// first, took 4.2 to 4.5 s.
 //
 // peerReady, when not nil, is a check that needs only a peer's result. A folder
 // search uses it when its text index holds the walk state and its vectors miss
