@@ -18,7 +18,7 @@ import (
 // files. No file matched file:Y, and the search ran 8 minutes 48 seconds on a
 // loaded host. Now a folder embeds only the files that the read can select
 // (nodeRowSelection), and a later search adds the files that it needs. A folder
-// node has no scope (planGitCorpus sets one for a Git node only), so the
+// node has no scope (scopeGitPlan sets one for a Git node only), so the
 // query's filters alone bound the rows. A demand lives for one preparation
 // (folderNode.prepare) or one cache estimate (partialGenerationMisses).
 type semanticDemand struct {

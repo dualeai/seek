@@ -52,7 +52,9 @@ func isGitIndexCopyName(name string) bool {
 	return ok && isCorpusHashName(stamp)
 }
 
-// gitRepoState runs one git status for the Git node at paths. It runs on the
+// gitRepoState runs one git status for the Git node at paths. cacheDir is the
+// corpus folder of the node (node.cacheDir). The caller has the plan of the
+// node, so the capture builds no plan of its own. The status runs on the
 // private index copy of the node when it can (gitRepoStateOnCopy). So Seek
 // never takes index.lock or writes the index of the user. Else, and when the
 // status on the copy fails, it runs on the index of the work tree with no
@@ -60,8 +62,8 @@ func isGitIndexCopyName(name string) bool {
 // the error of a broken repository names the index of the work tree. A user's
 // interrupt that ends a lock wait also takes this way, so the node keeps its
 // results. An error that ends the command (commandStop) returns at once.
-func gitRepoState(ctx context.Context, paths gitPaths) (repoState, error) {
-	state, index, err := gitRepoStateOnCopy(ctx, paths)
+func gitRepoState(ctx context.Context, paths gitPaths, cacheDir string) (repoState, error) {
+	state, index, err := gitRepoStateOnCopy(ctx, paths, cacheDir)
 	if err == nil {
 		slog.Debug("Read the Git status", "root", paths.RepoDir, "index", index)
 		return state, nil
@@ -74,8 +76,9 @@ func gitRepoState(ctx context.Context, paths gitPaths) (repoState, error) {
 }
 
 // gitRepoStateOnCopy runs git status with GIT_INDEX_FILE set to the private
-// index copy in the corpus folder of the node. index is "warm copy" when the
-// copy was there, and "new copy" when this call made it.
+// index copy in cacheDir, the corpus folder of the node. An empty cacheDir
+// gives no copy. index is "warm copy" when the copy was there, and "new copy"
+// when this call made it.
 //
 // Git reads a missing GIT_INDEX_FILE as an empty index and exits 0: every
 // tracked file reads as deleted, with no error. So no copy may go away while
@@ -96,15 +99,10 @@ func gitRepoState(ctx context.Context, paths gitPaths) (repoState, error) {
 // reads only the work-tree root. So a mount inside the work tree whose folder
 // times do not change can hide a new untracked file from the untracked cache.
 // Git has the same gap when a user turns that cache on.
-func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string, error) {
-	if paths.IndexFile == "" || cacheOnNetworkFS() {
-		return repoState{}, "", errors.New("no index path, or the cache is on a network file system")
+func gitRepoStateOnCopy(ctx context.Context, paths gitPaths, cacheDir string) (repoState, string, error) {
+	if paths.IndexFile == "" || cacheDir == "" || cacheOnNetworkFS() {
+		return repoState{}, "", errors.New("no index path, no corpus folder, or the cache is on a network file system")
 	}
-	plan, err := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir)
-	if err != nil {
-		return repoState{}, "", err
-	}
-	cacheDir := plan.cacheDir
 	lockInfo, err := os.Stat(corpusLock.path(cacheDir))
 	if err != nil {
 		return repoState{}, "", err
@@ -116,7 +114,7 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 	if fileStampOf(lockInfo).Device != fileStampOf(tree).Device {
 		return repoState{}, "", errors.New("the work tree is on another file system")
 	}
-	index, walk, ctx, err := lockIndexWalk(ctx, cacheDir, paths.IndexFile)
+	name, walk, ctx, err := lockIndexWalk(ctx, cacheDir, paths.IndexFile)
 	if err != nil {
 		return repoState{}, "", err
 	}
@@ -126,7 +124,7 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 		return repoState{}, "", err
 	}
 	defer read.release()
-	name, seeded := indexCopyName(index), false
+	seeded := false
 	if _, ok := lstatRegular(filepath.Join(cacheDir, name)); !ok {
 		seed, err := seedIndexCopy(ctx, cacheDir, paths.IndexFile, publishIfAbsent)
 		switch {
@@ -171,64 +169,64 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 	return state, "new copy", nil
 }
 
-// lockIndexWalk returns the stat of the index at indexFile. When its copy in
-// cacheDir is cold (indexCopyCold), it also returns the walk lock of the copy
-// (walkLock) and ctx marked with it. A status on a cold copy opens every
-// folder of the work tree. Git saves the untracked cache and the new stat data
-// only into a copy that it locks. It takes that lock before the walk, and it
-// goes on without it. So N captures of one new index would walk N times, and
-// only one would save. With the walk lock, one capture walks and saves. The
-// others wait, then run on the saved copy, which opens only the folders that
-// changed. A warm copy takes no walk lock, and two stamps have two locks: such
-// a wait would only delay the same work. After the lock it checks the copy
-// again. A holder that it waited for saved the copy or failed, and the index
-// can have changed.
-func lockIndexWalk(ctx context.Context, cacheDir, indexFile string) (os.FileInfo, *lockHold, context.Context, error) {
+// lockIndexWalk returns the copy name of the index at indexFile
+// (indexCopyName). When its copy in cacheDir is cold (indexCopyCold), it also
+// returns the walk lock of the copy (walkLock) and ctx marked with it. A status
+// on a cold copy opens every folder of the work tree. Git saves the untracked
+// cache and the new stat data only into a copy that it locks. It takes that
+// lock before the walk, and it goes on without it. So N captures of one new
+// index would walk N times, and only one would save. With the walk lock, one
+// capture walks and saves. The others wait, then run on the saved copy, which
+// opens only the folders that changed. A warm copy takes no walk lock, and two
+// stamps have two locks: such a wait would only delay the same work. After the
+// lock it checks the copy again. A holder that it waited for saved the copy or
+// failed, and the index can have changed.
+func lockIndexWalk(ctx context.Context, cacheDir, indexFile string) (string, *lockHold, context.Context, error) {
 	for {
-		index, cold, err := indexCopyCold(cacheDir, indexFile)
+		name, cold, err := indexCopyCold(cacheDir, indexFile)
 		if err != nil || !cold {
-			return index, nil, ctx, err
+			return name, nil, ctx, err
 		}
-		name := indexCopyName(index)
 		walk, held, err := walkLock.key(name).wait(ctx, cacheDir, lockExclusive)
 		if err != nil {
-			return nil, nil, ctx, err
+			return "", nil, ctx, err
 		}
-		index, cold, err = indexCopyCold(cacheDir, indexFile)
-		if err == nil && cold && indexCopyName(index) == name {
-			return index, walk, held, nil
+		again, cold, err := indexCopyCold(cacheDir, indexFile)
+		if err == nil && cold && again == name {
+			return name, walk, held, nil
 		}
 		walk.release()
 		if err != nil {
-			return nil, nil, ctx, err
+			return "", nil, ctx, err
 		}
 	}
 }
 
-// indexCopyCold returns the stat of the index at indexFile and whether its copy
-// in cacheDir is cold. A cold copy is missing, or a seed that no walk ran on. A
-// seed has a modification time before the one of the index (seedIndexCopy). Git
-// writes a saved copy as a new file with the time of that write, which is not
-// before the time of the index. Git does not save a status that changes
-// nothing, so the walk holder marks such a seed (gitIndexWalkedSuffix). A later
-// time on the seed itself could make Git trust a same-second edit. An index
-// that is not a regular file gets no copy. A symlink gives the stamp of the
-// link, and an open of a FIFO blocks.
-func indexCopyCold(cacheDir, indexFile string) (os.FileInfo, bool, error) {
+// indexCopyCold returns the copy name of the index at indexFile (indexCopyName)
+// and whether its copy in cacheDir is cold. A cold copy is missing, or a seed
+// that no walk ran on. A seed has a modification time before the one of the
+// index (seedIndexCopy). Git writes a saved copy as a new file with the time of
+// that write, which is not before the time of the index. Git does not save a
+// status that changes nothing, so the walk holder marks such a seed
+// (gitIndexWalkedSuffix). A later time on the seed itself could make Git trust
+// a same-second edit. An index that is not a regular file gets no copy. A
+// symlink gives the stamp of the link, and an open of a FIFO blocks.
+func indexCopyCold(cacheDir, indexFile string) (string, bool, error) {
 	index, ok := lstatRegular(indexFile)
 	if !ok {
-		return nil, false, fmt.Errorf("%s is missing or not a regular file", indexFile)
+		return "", false, fmt.Errorf("%s is missing or not a regular file", indexFile)
 	}
-	copyPath := filepath.Join(cacheDir, indexCopyName(index))
+	name := indexCopyName(index)
+	copyPath := filepath.Join(cacheDir, name)
 	saved, ok := lstatRegular(copyPath)
 	if !ok {
-		return index, true, nil
+		return name, true, nil
 	}
 	if !saved.ModTime().Before(index.ModTime()) {
-		return index, false, nil
+		return name, false, nil
 	}
 	_, walked := lstatRegular(indexCopyWalkedName(copyPath))
-	return index, !walked, nil
+	return name, !walked, nil
 }
 
 // indexCopyName names the copy of an index by the stamp of its file

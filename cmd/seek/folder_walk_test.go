@@ -107,7 +107,7 @@ func TestFolderWalkVisitedSet(t *testing.T) {
 	}
 	var first string
 	for range 20 {
-		capture, _, err := captureFolderNode(t.Context(), plan)
+		capture, err := captureFolderNode(t.Context(), plan, func(gitPaths) {})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -290,7 +290,7 @@ func TestFolderWalkVisitedSetPrefixOrder(t *testing.T) {
 			// One worker waiting for "a/s" in "a-b" would wait forever.
 			smallerFirst = procs > 1 && run%2 == 1
 			childOfSmallerRead = make(chan struct{})
-			capture, _, err := captureFolderNode(t.Context(), plan)
+			capture, err := captureFolderNode(t.Context(), plan, func(gitPaths) {})
 			if err != nil {
 				runtime.GOMAXPROCS(old)
 				t.Fatal(err)
@@ -435,7 +435,7 @@ func TestFolderWalkCutsALoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	capture, _, err := captureFolderNode(t.Context(), plan)
+	capture, err := captureFolderNode(t.Context(), plan, func(gitPaths) {})
 	if err != nil {
 		t.Fatal(err)
 	}

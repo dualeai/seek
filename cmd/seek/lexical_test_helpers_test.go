@@ -5,6 +5,16 @@ import (
 	"testing"
 )
 
+// planGitCorpus plans the Git node at paths as the graph expansion does: the
+// corpus plan (buildGitCorpusPlan), then its behavior and scope (scopeGitPlan).
+func planGitCorpus(paths gitPaths, operands []gitScopeOperand) (node, error) {
+	plan, err := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir)
+	if err != nil {
+		return node{}, err
+	}
+	return scopeGitPlan(plan, paths, operands)
+}
+
 // testLexicalSearchExecution is the execution of a --lexical-only search: no
 // model and no vectors.
 func testLexicalSearchExecution() searchExecution {

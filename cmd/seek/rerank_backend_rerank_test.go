@@ -250,6 +250,7 @@ func TestLateOnTokenizationMasksPunctuationAndPadding(t *testing.T) {
 	}
 
 	documentIDs, documentAttention, documentMask, err := tokenizeLateOnDocuments(
+		t.Context(),
 		tokenizer,
 		punctuation,
 		[]rerankDocument{{Text: "请求;", matchEnd: len("请求")}},
@@ -380,17 +381,30 @@ func TestLateOnSemanticProxyDoesNotRepeatStoredSymbol(t *testing.T) {
 	}
 
 	documents := []rerankDocument{{Text: string(unit.text), Symbol: "symbol one", matchEnd: len(unit.text)}}
-	first, _, _, err := tokenizeLateOnDocuments(tokenizer, punctuation, documents)
+	first, _, _, err := tokenizeLateOnDocuments(t.Context(), tokenizer, punctuation, documents)
 	if err != nil {
 		t.Fatal(err)
 	}
 	documents[0].Symbol = "symbol two"
-	second, _, _, err := tokenizeLateOnDocuments(tokenizer, punctuation, documents)
+	second, _, _, err := tokenizeLateOnDocuments(t.Context(), tokenizer, punctuation, documents)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reflect.DeepEqual(first, second) {
 		t.Fatal("final MaxSim document omitted stored symbol metadata")
+	}
+}
+
+// TestTokenizeLateOnDocumentsStopsAtACancel gives the scorer's tokenizer a
+// context that has ended. It must return the context error, so a cancel does
+// not wait for the encode of every candidate.
+func TestTokenizeLateOnDocumentsStopsAtACancel(t *testing.T) {
+	tokenizer, punctuation := openLateOnTestTokenizer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	documents := []rerankDocument{{Text: "func Search() {}", matchEnd: len("func Search() {}")}}
+	if _, _, _, err := tokenizeLateOnDocuments(ctx, tokenizer, punctuation, documents); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 
@@ -842,11 +856,8 @@ func TestLateOnEncoderConcurrentOutputsAreIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputIDs, attention, _, tokenizeErr := tokenizeLateOnSemanticUnits(
-		tokenizer,
-		model.punctuation,
-		units,
-	)
+	// The test reads no mask, so no punctuation set.
+	inputIDs, attention, _, tokenizeErr := tokenizeLateOnSemanticUnits(tokenizer, nil, units)
 	lateOnTokenizers.release(tokenizer)
 	if tokenizeErr != nil {
 		t.Fatal(tokenizeErr)

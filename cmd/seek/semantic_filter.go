@@ -81,7 +81,7 @@ func (filter semanticPathFilter) matches(path string) bool {
 // scorer reads every row with no list. The list starts only at the first file
 // that keep drops, so a filter that keeps every row allocates nothing. The open
 // of a generation checks that each row holds its index and a path
-// (readSemanticRowsFrom), so this pass does not check them again.
+// (parseSemanticRows), so this pass does not check them again.
 func semanticSelectedRows(ctx context.Context, generation *semanticGeneration, keep func(path string) bool) (rows []uint64, all bool, err error) {
 	if keep == nil {
 		return nil, true, nil

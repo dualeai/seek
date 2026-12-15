@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
@@ -168,16 +167,22 @@ func corpusSize(dir string, record bool) int64 {
 		}
 	}
 	if !record {
-		return corpusDirSize(dir)
+		total, _ := corpusDirSize(dir)
+		return total
 	}
 	return recordCorpusSize(dir)
 }
 
 // recordCorpusSize measures a corpus directory, as the gc table does, and
-// writes its ledger entry. A corpus with no .used file keeps its directory
-// mtime, which is its LRU age.
+// writes its ledger entry. After a failed walk it writes no entry: the total
+// is too low, and the next read measures the corpus again. A corpus with no
+// .used file keeps its directory mtime, which is its LRU age.
 func recordCorpusSize(dir string) int64 {
-	total := corpusDirSize(dir)
+	total, err := corpusDirSize(dir)
+	if err != nil {
+		slog.Debug("Wrote no ledger entry: the walk of the corpus failed", "dir", dir, "error", err)
+		return total
+	}
 	info, statErr := os.Stat(dir)
 	_ = writeCacheFile(dir, corpusSizeFile, strconv.FormatInt(total, 10))
 	if _, ok := readUsedAt(dir); !ok && statErr == nil {
@@ -276,18 +281,11 @@ func cacheUsage(cacheRoot string, entries []corpusDirEntry, record bool) cacheUs
 	return usage
 }
 
-// corpusSizes reads the ledger of every corpus at the same time.
+// corpusSizes reads the ledger of every corpus at the same time (runEach).
+// Each read waits on a few stats, or on a walk of its corpus (callWork).
 func corpusSizes(entries []corpusDirEntry, record bool) map[corpusID]int64 {
 	values := make([]int64, len(entries))
-	var group errgroup.Group
-	group.SetLimit(runtime.GOMAXPROCS(0))
-	for at, entry := range entries {
-		group.Go(func() error {
-			values[at] = corpusSize(entry.path, record)
-			return nil
-		})
-	}
-	_ = group.Wait()
+	runEach(len(entries), callWork, func(at int) { values[at] = corpusSize(entries[at].path, record) })
 	sizes := make(map[corpusID]int64, len(entries))
 	for index, entry := range entries {
 		sizes[entry.name] = values[index]
@@ -308,50 +306,103 @@ func corpusSizes(entries []corpusDirEntry, record bool) map[corpusID]int64 {
 // live generation. So with a live generation it adds only the changed
 // content, and with none it adds all of it.
 //
+// With no rebuild the caller reads no total. So a node that does not rebuild
+// reads its ledger size only after an estimate finds a rebuild. A warm search
+// then opens no ledger entry. On a loaded macOS host one open took about
+// 120 µs, against 2 µs for a stat. An estimate calls rebuilding as soon as it
+// knows that its node rebuilds. So after an edit, the ledger reads of the
+// other nodes run while the edited node counts its bytes.
+//
 // Each estimate reads the node's capture with no freshness check. The graph
 // expansion gives every node of plans its capture (graphExpansion.plans), and
 // checkCacheBudget runs before any route, so no route marked a capture stale.
 func plannedCacheBytes(ctx context.Context, plans []node, q *budgetQuery, probe bool) (int64, bool, error) {
 	var planned atomic.Int64
-	var rebuilds atomic.Bool
-	var group errgroup.Group
-	for _, plan := range plans {
-		group.Go(func() error {
-			bytes, rebuild, err := plan.behavior.estimate(ctx, plan, q, probe)
-			if rebuild {
-				rebuilds.Store(true)
+	var rebuilds, canceled atomic.Bool
+	// found closes at the first rebuild, and estimated when every estimate
+	// has returned. A node that does not rebuild waits for one of them.
+	found, estimated := make(chan struct{}), make(chan struct{})
+	closeFound := sync.OnceFunc(func() { close(found) })
+	rebuilding := func() {
+		rebuilds.Store(true)
+		closeFound()
+	}
+	var ledgers sync.WaitGroup
+	runEach(len(plans), callWork, func(at int) {
+		plan := plans[at]
+		bytes, rebuild, err := plan.behavior.estimate(ctx, plan, q, probe, rebuilding)
+		if rebuild {
+			rebuilding()
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				canceled.Store(true)
+				return
 			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				// The build reports the cause; the estimate counts the node's
-				// published size only.
-				slog.Debug("Cache estimate failed; counting the published size", "root", plan.displayRoot, "error", err)
-				bytes = publishedCorpusBytes(plan.cacheDir)
-			}
+			// The build reports the cause; the estimate counts the node's
+			// published size only.
+			slog.Debug("Cache estimate failed; counting the published size", "root", plan.displayRoot, "error", err)
+		}
+		if err == nil && rebuild {
 			planned.Add(bytes)
-			return nil
+			return
+		}
+		ledgers.Go(func() {
+			select {
+			case <-found:
+			case <-estimated:
+			}
+			if !rebuilds.Load() {
+				return
+			}
+			// The read of a stale ledger walks the corpus, and a walk does
+			// not stop on a cancel. So no deferred read of a node that keeps
+			// its index starts after a cancel. The check then returns the
+			// cancel, because its total is not whole. An estimate can still
+			// read the ledger of its own node. When no estimate fails and no
+			// node rebuilds, the check returns nil after a cancel too,
+			// because the caller then reads no total.
+			if ctx.Err() != nil {
+				canceled.Store(true)
+				return
+			}
+			planned.Add(publishedCorpusBytes(plan.cacheDir))
 		})
+	})
+	close(estimated)
+	ledgers.Wait()
+	if canceled.Load() {
+		return 0, false, ctx.Err()
 	}
-	if err := group.Wait(); err != nil {
-		return 0, false, err
+	if !rebuilds.Load() {
+		return 0, false, nil
 	}
-	return planned.Load(), rebuilds.Load(), nil
+	return planned.Load(), true, nil
 }
 
 // estimate gives the folder's next generation from the walk capture: all
-// content when nothing is published, else the changed files.
-func (*folderNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error) {
-	published := readStateFile(plan.cacheDir)
+// content when nothing is published, else the changed files. A folder that
+// does not rebuild gives 0 bytes: plannedCacheBytes counts its ledger size.
+func (*folderNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe bool, rebuilding func()) (bytes int64, rebuild bool, err error) {
 	state, selected := plan.folder.value.stateHash, plan.folder.value.selected
 	vectors := q != nil
 	// decideFolderBuild uses the same rule. The estimate reads the semantic
-	// manifest only when the search wants vectors.
+	// manifest only when the search wants vectors. It reads the manifest and
+	// the state file at the same time, because each open waits on the file
+	// system.
+	var published string
+	var reads sync.WaitGroup
+	reads.Go(func() { published = readStateFile(plan.cacheDir) })
 	present := vectors && semanticManifestPresent(plan.indexDir, plan.folderSemanticSource(state))
+	reads.Wait()
 	vectorsMissing := vectorGenerationNeeded(vectors, present, false)
 	if published == state && !vectorsMissing {
-		return publishedCorpusBytes(plan.cacheDir), false, nil
+		return 0, false, nil
+	}
+	if published != state || !probe {
+		// Only the probe pass can still find a partial generation that
+		// holds every selected file.
+		rebuilding()
 	}
 	if published == state {
 		// The text index holds the state, so the build adds vectors only. A
@@ -366,10 +417,12 @@ func (*folderNode) estimate(ctx context.Context, plan node, q *budgetQuery, prob
 			content, err := folderContentBytes(ctx, selected, false)
 			return publishedCorpusBytes(plan.cacheDir) + semanticBytes(content), true, err
 		}
-		if missing, ok := partialGenerationMisses(ctx, plan, q, state); ok {
-			if len(missing) == 0 {
-				return publishedCorpusBytes(plan.cacheDir), false, nil
-			}
+		missing, ok := partialGenerationMisses(ctx, plan, q, state)
+		if ok && len(missing) == 0 {
+			return 0, false, nil
+		}
+		rebuilding()
+		if ok {
 			content, err := folderContentBytes(ctx, missing, probe)
 			return publishedCorpusBytes(plan.cacheDir) + semanticBytes(content), true, err
 		}
@@ -427,12 +480,11 @@ func partialGenerationMisses(ctx context.Context, plan node, q *budgetQuery, sta
 
 // estimate gives the Git node's next generation from the captured status.
 // That is the commit's content when nothing is known, else the commit range
-// and the dirty files.
-func (g *gitNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error) {
+// and the dirty files. A node that does not rebuild gives 0 bytes:
+// plannedCacheBytes counts its ledger size.
+func (g *gitNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe bool, rebuilding func()) (bytes int64, rebuild bool, err error) {
 	vectors := q != nil
-	published := readStateFile(plan.cacheDir)
 	state := plan.gitState.value
-	current := gitCorpusStateHash(g.paths, state)
 	// The build's rules (decideGitBuild, vectorGenerationNeeded): a commit
 	// builds its base generation, and dirty files build the overlay of their
 	// work-tree bytes, also with no commit. A generation is present when its
@@ -441,13 +493,24 @@ func (g *gitNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe
 	// which writes its records under the build lock.
 	wantBase := vectors && state.HeadSHA != gitNoHead
 	wantOverlay := vectors && len(state.Files) > 0
-	baseMissing := vectorGenerationNeeded(wantBase,
-		wantBase && semanticManifestPresent(plan.indexDir, state.HeadSHA), false)
-	overlayMissing := vectorGenerationNeeded(wantOverlay,
-		wantOverlay && semanticManifestPresent(plan.indexDir, semanticOverlaySource(current)), false)
-	if published == current && !baseMissing && !overlayMissing {
-		return publishedCorpusBytes(plan.cacheDir), false, nil
+	// The estimate reads the state file and the manifests at the same time,
+	// because each open waits on the file system.
+	var published string
+	var basePresent bool
+	var reads sync.WaitGroup
+	reads.Go(func() { published = readStateFile(plan.cacheDir) })
+	if wantBase {
+		reads.Go(func() { basePresent = semanticManifestPresent(plan.indexDir, state.HeadSHA) })
 	}
+	current := gitCorpusStateHash(g.paths, state)
+	overlayPresent := wantOverlay && semanticManifestPresent(plan.indexDir, semanticOverlaySource(current))
+	reads.Wait()
+	baseMissing := vectorGenerationNeeded(wantBase, basePresent, false)
+	overlayMissing := vectorGenerationNeeded(wantOverlay, overlayPresent, false)
+	if published == current && !baseMissing && !overlayMissing {
+		return 0, false, nil
+	}
+	rebuilding()
 	dirty := dirtyContentBytes(ctx, g.paths.RepoDir, state.Files, probe)
 	if overlayMissing {
 		bytes = semanticBytes(dirty)
@@ -761,27 +824,33 @@ func committedBlobBytes(batch *nativeGitBatch, entries []gitTreeEntry, probe boo
 }
 
 // enforceCacheBudget runs after a search. It records the ledger size of each
-// corpus that the search used and whose ledger is stale. Then it evicts until
-// the cache fits (planCorpusEviction). It evicts the corpora of another layout,
+// corpus that the search used and whose ledger is stale. When the command
+// published a corpus of the search, it then evicts until the cache fits
+// (planCorpusEviction). since is the publish count that the command read
+// before its builds (publishCount). It evicts the corpora of another layout,
 // the oldest unit-store segments, then the least recently used corpora that
 // the search did not use. It has no time limit: the budget is the only disk
 // limit. It does nothing when the search published nothing, or when the cache
 // is on a network or FUSE file system (as gc).
-func enforceCacheBudget(plans []node) {
+func enforceCacheBudget(plans []node, since uint64) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil || cacheOnNetworkFS() {
 		return
 	}
 	used := make(map[corpusID]bool, len(plans))
-	published := false
+	grew := false
 	for _, plan := range plans {
 		used[plan.id] = true
-		if ledgerStale(plan.cacheDir) {
-			recordCorpusSize(plan.cacheDir)
-			published = true
-		}
+		grew = grew || publishedSince(plan.cacheDir, since)
 	}
-	if !published {
+	// It records the stale ledgers at the same time, because each record
+	// walks its corpus (callWork).
+	runEach(len(plans), callWork, func(at int) {
+		if ledgerStale(plans[at].cacheDir) {
+			recordCorpusSize(plans[at].cacheDir)
+		}
+	})
+	if !grew {
 		// A search that published nothing did not grow the cache.
 		return
 	}
@@ -799,9 +868,7 @@ func enforceCacheBudget(plans []node) {
 	if err != nil {
 		return
 	}
-	for _, entry := range entries {
-		evictIfPlanned(entry, trashDir, evict)
-	}
+	runEach(len(entries), hostWork, func(at int) { evictIfPlanned(entries[at], trashDir, evict) })
 	evictPlannedUnits(units, evict)
 }
 
@@ -815,15 +882,64 @@ func evictPlannedUnits(units []corpusDirEntry, evict map[corpusID]bool) {
 	}
 }
 
+// publishFiles are the cache files whose write publishes lexical shards or
+// bound vectors. A build that kept dirty files by name writes no state but
+// publishes the committed family and a pending manifest.
+var publishFiles = []string{stateFile, joinedGenerationFile, committedGitStateFile, uncommittedManifestFileName}
+
+// publishMarks counts the publishes of this process (notePublish). dirs holds
+// the number of the last publish of each corpus, by its cache directory. A
+// command reads the count before its builds (publishCount). A corpus with a
+// higher number had a publish during the command (publishedSince). Only such
+// a corpus shows that the command grew the cache (enforceCacheBudget). The
+// cache files cannot show it. A second command that runs at the same time can
+// record the ledger after the publish, so the ledger is not stale. And a
+// search that published nothing can start just after the publish of another
+// command. In a process that runs several commands, such as a benchmark loop,
+// a command does not see the publishes of an earlier command. When a signal
+// stops a command before its budget step, the next search that publishes, or
+// the GC, plans the budget. One lock covers the count and dirs. So a publish
+// after the read of the count always stores a higher number.
+var publishMarks = struct {
+	sync.Mutex
+	count uint64
+	dirs  map[string]uint64
+}{dirs: make(map[string]uint64)}
+
+// notePublish gives the corpus in dir the next publish number when name is a
+// publish file. writeCacheFileAtomic calls it after each write.
+func notePublish(dir, name string) {
+	if !slices.Contains(publishFiles, name) {
+		return
+	}
+	publishMarks.Lock()
+	defer publishMarks.Unlock()
+	publishMarks.count++
+	publishMarks.dirs[dir] = publishMarks.count
+}
+
+// publishCount is the number of the last publish of this process.
+func publishCount() uint64 {
+	publishMarks.Lock()
+	defer publishMarks.Unlock()
+	return publishMarks.count
+}
+
+// publishedSince reports a publish of the corpus in dir after the publish
+// numbered since.
+func publishedSince(dir string, since uint64) bool {
+	publishMarks.Lock()
+	defer publishMarks.Unlock()
+	return publishMarks.dirs[dir] > since
+}
+
 // ledgerStale reports a corpus that published lexical shards or bound
-// vectors after its ledger entry was written, or that has no entry. When it
-// reports false, a warm search measures nothing.
+// vectors after the last write of its ledger entry, or that has no entry.
+// When it reports false, a warm search measures nothing.
 func ledgerStale(dir string) bool {
 	ledger, ledgerErr := os.Stat(filepath.Join(dir, corpusSizeFile))
 	published := false
-	// A build that kept dirty files by name writes no state but publishes
-	// the committed family and a pending manifest.
-	for _, name := range []string{stateFile, joinedGenerationFile, committedGitStateFile, uncommittedManifestFileName} {
+	for _, name := range publishFiles {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			continue

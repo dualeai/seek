@@ -56,21 +56,23 @@ const (
 
 // writeCacheFileAtomic writes dir/name through a temporary file of its own,
 // dir/<name>.tmp-<random>. write fills it. Then the file gets mode perm under
-// any umask (os.CreateTemp applies the umask), closes, and mode puts it in
-// place. A failed step removes the temporary file, and publishIfAbsent removes
-// it after the link. Two writers never share a temporary file. So a writer
-// needs no lock to publish a whole file, and a reader sees the old file or a
-// whole new one.
+// any umask (setTempMode), closes, and mode puts it in place. A failed step
+// removes the temporary file, and publishIfAbsent removes it after the link.
+// Two writers never share a temporary file. So a writer needs no lock to
+// publish a whole file, and a reader sees the old file or a whole new one.
 //
 // It does not sync. A file that a later process trusts with no check that
 // fails closed syncs in write (syncFileBarrier) before the publish. Every
 // other cache file has a check that rebuilds it.
+//
+// A write of a file that publishes a corpus gives the corpus a publish number
+// for the budget step of the command (notePublish).
 func writeCacheFileAtomic(dir, name string, perm os.FileMode, mode publishMode, write func(*os.File) error) error {
 	tmp, err := os.CreateTemp(dir, name+cacheTempInfix+"*")
 	if err != nil {
 		return err
 	}
-	err = errors.Join(write(tmp), tmp.Chmod(perm), tmp.Close())
+	err = errors.Join(write(tmp), setTempMode(tmp, perm), tmp.Close())
 	if err == nil {
 		publish := os.Rename
 		if mode == publishIfAbsent {
@@ -81,11 +83,25 @@ func writeCacheFileAtomic(dir, name string, perm os.FileMode, mode publishMode, 
 	if err != nil || mode == publishIfAbsent {
 		_ = os.Remove(tmp.Name())
 	}
+	if err == nil {
+		notePublish(dir, name)
+	}
 	return err
 }
 
-// writeCacheFile writes value to dir/name with mode 0600 (writeCacheFileAtomic).
-// Only the cache owner reads the cache.
+// setTempMode gives the temporary file f the mode perm. os.CreateTemp makes it
+// with mode 0600 less the umask, so a usual umask leaves a 0600 file with no
+// change to make. It reads the mode first: on a loaded macOS host a chmod took
+// about 85 µs, and a stat of the open file 0.5 µs.
+func setTempMode(f *os.File, perm os.FileMode) error {
+	if info, err := f.Stat(); err == nil && info.Mode().Perm() == perm {
+		return nil
+	}
+	return f.Chmod(perm)
+}
+
+// writeCacheFile writes value to dir/name with mode 0600
+// (writeCacheFileAtomic). Only the cache owner reads the cache.
 func writeCacheFile(dir, name, value string) error {
 	return writeCacheFileAtomic(dir, name, 0o600, publishReplace, func(f *os.File) error {
 		_, err := f.WriteString(value)

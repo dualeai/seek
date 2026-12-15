@@ -357,6 +357,7 @@ func benchmarkLateOnDocumentTokenization(b *testing.B, documentCount int) {
 
 	benchmarkLateOnInputIDs, benchmarkLateOnAttention, benchmarkLateOnScoreMask, err =
 		tokenizeLateOnDocuments(
+			b.Context(),
 			tokenizer,
 			punctuation,
 			documents,
@@ -369,6 +370,7 @@ func benchmarkLateOnDocumentTokenization(b *testing.B, documentCount int) {
 	for b.Loop() {
 		benchmarkLateOnInputIDs, benchmarkLateOnAttention, benchmarkLateOnScoreMask, err =
 			tokenizeLateOnDocuments(
+				b.Context(),
 				tokenizer,
 				punctuation,
 				documents,

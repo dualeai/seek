@@ -87,7 +87,7 @@ type node struct {
 	// of the unscoped result set that the scope holds.
 	scope query.Q
 	// behavior is the kind's work (nodeKind); nil when the node only names a
-	// cache place, as for the error of a failed Git node (gitNodeError).
+	// cache place, as for a Git corpus plan before scopeGitPlan completes it.
 	behavior nodeKind
 	// folder is the graph expansion's capture of a folder node: its walk
 	// fingerprint and the directories below its root that hold other nodes.
@@ -166,22 +166,25 @@ const (
 	corpusStale
 )
 
-// planCorpora resolves the path operands and expands the graph from them.
-// The caller gives "." when the user gave no path.
-func planCorpora(ctx context.Context, operands []string) ([]node, error) {
+// planGraph resolves the path operands and expands the graph from them. The
+// caller gives "." when the user gave no path. It also gives the operands as
+// the resolve found them: their display form and their regular files. So the
+// display and the unindexed-file warning do not run Abs, Stat and EvalSymlinks
+// again to find them.
+func planGraph(ctx context.Context, operands []string) ([]node, displayOperands, error) {
 	seeds, err := resolveOperands(ctx, operands)
 	if err != nil {
-		return nil, err
+		return nil, displayOperands{}, err
 	}
 	plans, err := expandGraph(ctx, seeds)
 	if err != nil {
-		return nil, err
+		return nil, displayOperands{}, err
 	}
 	// Every node failed, each with its warning: the search has no result.
 	if len(plans) == 0 {
-		return nil, errNoMatch
+		return nil, displayOperands{}, errNoMatch
 	}
-	return plans, nil
+	return plans, seeds.display, nil
 }
 
 // buildGitCorpusPlan gives one physical repository one corpus identity, so
@@ -191,13 +194,14 @@ func planCorpora(ctx context.Context, operands []string) ([]node, error) {
 // models the working tree, not the .git layout. The identity is the file
 // identity (dev:ino) of the worktree and of the common directory, never a
 // path. So the typed letter case or a symlink in the path does not change it.
+// The stat of each identity follows symlinks, so neither path needs a resolve
+// first. newCorpusPlan resolves the root once, for its display path.
 func buildGitCorpusPlan(repoDir, commonDir string) (node, error) {
-	root := canonicalCorpusPath(repoDir)
-	commonID, err := filesystemIdentity(canonicalCorpusPath(commonDir))
+	commonID, err := filesystemIdentity(commonDir)
 	if err != nil {
 		return node{}, fmt.Errorf("stat git common dir: %w", err)
 	}
-	return newCorpusPlan(corpusKindGit, rootTypeWorktree, root, "git_common_dir", commonID)
+	return newCorpusPlan(corpusKindGit, rootTypeWorktree, repoDir, "git_common_dir", commonID)
 }
 
 // planFolderCorpus plans a folder node: a directory or a single file.
@@ -253,25 +257,6 @@ func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...st
 		cacheDir:    cacheDir,
 		indexDir:    corpusIndexDirOf(cacheDir),
 	}, nil
-}
-
-// planGitCorpus plans a Git node. operands are the paths that the search
-// covers; none, or the work-tree root, covers the whole node.
-func planGitCorpus(paths gitPaths, operands []gitScopeOperand) (node, error) {
-	plan, err := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir)
-	if err != nil {
-		return node{}, err
-	}
-	plan.behavior = &gitNode{paths: paths}
-	if len(operands) == 0 {
-		return plan, nil
-	}
-	// A scoped search reads the combined whole-repo index; the scope applies
-	// at search time.
-	if plan.scope, err = gitScopeQuery(plan.root, operands); err != nil {
-		return node{}, err
-	}
-	return plan, nil
 }
 
 // pathWithin reports whether path is root or a descendant of it (bool-only

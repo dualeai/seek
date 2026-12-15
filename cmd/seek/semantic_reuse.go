@@ -245,9 +245,9 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 		dirs = append(dirs, stagedBase)
 		holder = append(holder, false)
 	}
-	generations, errs := openEach(len(dirs), func(index int) (*semanticGeneration, error) {
-		return openGenerationAt(dirs[index])
-	})
+	generations := make([]*semanticGeneration, len(dirs))
+	errs := make([]error, len(dirs))
+	runEach(len(dirs), hostWork, func(index int) { generations[index], errs[index] = openGenerationAt(dirs[index]) })
 	for index, err := range errs {
 		if err != nil {
 			// A failed generation stays nil.

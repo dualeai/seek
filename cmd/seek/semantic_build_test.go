@@ -617,17 +617,18 @@ type semanticStubParser struct{}
 func (semanticStubParser) Parse(string, []byte) ([]*ctags.Entry, error) { return nil, nil }
 func (semanticStubParser) Close()                                       {}
 
-// TestExtractSemanticDocumentsSendsWindowError gives the extractor a nil
-// tokenizer, which reports itself closed, so the window split of its one file
-// fails. The extractor must send that error to the build loop, which keeps the
-// first error of the build.
+// TestExtractSemanticDocumentsSendsWindowError gives the extractor a tokenizer
+// with no native tokenizer, which reports itself closed, so the window split
+// of its one file fails. The extractor must send that error to the build loop,
+// which keeps the first error of the build.
 func TestExtractSemanticDocumentsSendsWindowError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		jobs := make(chan semanticSourceDocument, 1)
 		jobs <- semanticSourceDocument{content: fileContent{name: "app.go", content: []byte("package sample\nfunc Alpha() {}\n")}}
 		close(jobs)
 		results := make(chan semanticExtractedFile)
-		go extractSemanticDocuments(t.Context(), semanticStubParser{}, nil, &semanticReuseIndex{}, liveSearchResources(), jobs, results)
+		tools := &semanticExtractTools{parser: semanticStubParser{}, tokenizer: &lateOnTokenizer{}}
+		go extractSemanticDocuments(t.Context(), tools, &semanticReuseIndex{}, liveSearchResources(), jobs, results)
 		synctest.Wait()
 		select {
 		case result := <-results:
@@ -672,12 +673,11 @@ func TestBuildSemanticGenerationHashesRawContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(filepath.Join(dir, semanticRowsFile))
+	data, err := os.ReadFile(filepath.Join(dir, semanticRowsFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := readSemanticRowsFrom(file, manifest.Rows, false)
-	_ = file.Close()
+	rows, err := parseSemanticRows(data, manifest.Rows, false)
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("rows=%d err=%v, want the rows of raw.txt", len(rows), err)
 	}
@@ -1044,15 +1044,16 @@ func TestBuildSemanticFolderGenerationFailsOnTransientRead(t *testing.T) {
 	}
 }
 
-// TestStartSemanticCtagsParsersClosesTheStartedParsers starts four ctags
-// workers at the same time. One start gets a fatal error, and the three others
-// start. The start returns that error and stops the three ctags processes.
-// The script selects the failed start with set -C: the shell then creates the
-// file with O_EXCL, so exactly one start creates it. The script does not use
-// mkdir: before 0.11.0, the uutils mkdir of the Ubuntu 26.04 runners exits 0
-// when a concurrent call has made the folder first
+// TestSemanticBuildClosesTheStartedParsersAfterAFailedStart builds eight
+// files, so several extraction workers start a ctags parser at the same time.
+// One start gets a fatal error, and the others start. The build returns that
+// error and stops every ctags process that started. The script selects the
+// failed start with set -C: the shell then creates the file with O_EXCL, so
+// exactly one start creates it. The script does not use mkdir. Before 0.11.0,
+// the uutils mkdir of the Ubuntu 26.04 runners exits 0 when a concurrent call
+// has made the folder first
 // (https://github.com/uutils/coreutils/issues/13970).
-func TestStartSemanticCtagsParsersClosesTheStartedParsers(t *testing.T) {
+func TestSemanticBuildClosesTheStartedParsersAfterAFailedStart(t *testing.T) {
 	dir := t.TempDir()
 	command := filepath.Join(dir, "ctags")
 	writeExecutable(t, command, `#!/bin/sh
@@ -1066,16 +1067,24 @@ exec cat >/dev/null
 `)
 	t.Setenv("CTAGS_COMMAND", command)
 	t.Setenv("ZQ_CTAGS_DIR", dir)
-	parsers, err := startSemanticCtagsParsers(4)
-	if err == nil || parsers != nil {
-		t.Fatalf("parsers=%v err=%v, want no parser and an error", parsers, err)
+	documents := make(chan fileContent, 8)
+	for index := range 8 {
+		documents <- makeFileContent(t, "app"+strconv.Itoa(index)+".go", []byte("package sample\nfunc Alpha() {}\n"))
 	}
-	if !strings.HasPrefix(err.Error(), "start semantic ctags worker: ") || !strings.Contains(err.Error(), "zqfatal") {
-		t.Fatalf("err=%q, want the start error of the failed worker", err)
+	close(documents)
+	embedder := semanticBuildTestEmbedder{embed: func(context.Context, []semanticUnit) ([]semanticFineVectors, error) {
+		return nil, errors.New("unexpected model call")
+	}}
+	err := buildSemanticGeneration(t.Context(), filepath.Join(t.TempDir(), "semantic"), "source-ctags", embedder,
+		liveSearchResources(), func(context.Context) (<-chan fileContent, func() error) {
+			return documents, func() error { return nil }
+		}, &semanticReuseIndex{})
+	if err == nil || !strings.HasPrefix(err.Error(), "start semantic ctags worker: ") || !strings.Contains(err.Error(), "zqfatal") {
+		t.Fatalf("err=%v, want the start error of the failed worker", err)
 	}
 	pids, err := filepath.Glob(filepath.Join(dir, "pid.*"))
-	if err != nil || len(pids) != 3 {
-		t.Fatalf("started workers %v (err=%v), want 3", pids, err)
+	if err != nil || len(pids) == 0 {
+		t.Fatalf("started workers %v (err=%v), want one or more", pids, err)
 	}
 	for _, path := range pids {
 		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Ext(path), "."))

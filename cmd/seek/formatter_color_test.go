@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"regexp"
 	"strings"
 	"testing"
@@ -451,6 +453,60 @@ func TestStripRune(t *testing.T) {
 				t.Errorf("stripRune(U+%04X) = %v, want %v", tc.r, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestWriteSanitizedMatchesStripRune compares the output of writeSanitized and
+// writeSanitizedString with a filter of each rune by stripRune. It tries every
+// rune and every byte value at several offsets in a word. After a byte value
+// comes an incomplete rune, a control code, or an ASCII byte where a
+// continuation byte must be.
+func TestWriteSanitizedMatchesStripRune(t *testing.T) {
+	var out bytes.Buffer
+	writer := corpusFormatWriter{bufio.NewWriter(&out)}
+	var want []byte
+	check := func(b []byte) {
+		want = want[:0]
+		clean := true
+		for _, r := range string(b) {
+			if stripRune(r) {
+				clean = false
+			} else {
+				want = utf8.AppendRune(want, r)
+			}
+		}
+		if clean {
+			want = append(want[:0], b...)
+		}
+		out.Reset()
+		writeSanitized(writer, b)
+		if err := writer.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("writeSanitized(%q) = %q, want %q", b, out.Bytes(), want)
+		}
+		out.Reset()
+		writeSanitizedString(writer, string(b))
+		if err := writer.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("writeSanitizedString(%q) = %q, want %q", b, out.Bytes(), want)
+		}
+	}
+	prefixes := []string{"", "abcde", "abcdefg", "\t\u0416\u4e2d"}
+	for r := rune(0); r <= utf8.MaxRune; r++ {
+		for _, prefix := range prefixes {
+			check([]byte(prefix + string(r) + "xyzxyzxy"))
+		}
+	}
+	for c := range 256 {
+		for _, tail := range []string{"", "\x80", "\x80\x8e", "\x81\xa6xyzxyzxy", "\x9c\u4e2d", "\x80\x01", "\xa0\x01", "\\"} {
+			for _, prefix := range prefixes {
+				check([]byte(prefix + string([]byte{byte(c)}) + tail))
+			}
+		}
 	}
 }
 

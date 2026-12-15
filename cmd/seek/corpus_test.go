@@ -9,6 +9,13 @@ import (
 	"testing"
 )
 
+// planCorpora is planGraph with no display operands: most tests read only
+// the nodes.
+func planCorpora(ctx context.Context, operands []string) ([]node, error) {
+	plans, _, err := planGraph(ctx, operands)
+	return plans, err
+}
+
 // TestResolveOperands_PathReadErrorsPreserveOperand resolves a missing path
 // and a broken symlink: the error message names the operand as the user typed
 // it.

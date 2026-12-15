@@ -61,7 +61,6 @@ type lateOnRuntimeBundle struct {
 // (semanticRowEncoder). Active methods can run concurrently. The command
 // closes the model only after all borrowers have finished.
 type lateOnModel struct {
-	punctuation map[int]struct{}
 	// modelPath is the unpacked model in the cache (ensureLateOnModel). Each
 	// session of this model reads it. It is per model, not per process: tests
 	// change the cache root.
@@ -133,7 +132,14 @@ func (pool *lateOnTokenizerPool) release(tokenizer *lateOnTokenizer) {
 }
 
 // punctuationIDs returns the single-token punctuation IDs of the tokenizer.
+// It builds a tokenizer only when the pool has built none.
 func (pool *lateOnTokenizerPool) punctuationIDs(ctx context.Context) (map[int]struct{}, error) {
+	pool.mu.Lock()
+	punctuation := pool.punctuation
+	pool.mu.Unlock()
+	if punctuation != nil {
+		return punctuation, nil
+	}
 	tokenizer, err := pool.take(ctx)
 	if err != nil {
 		return nil, err
@@ -200,12 +206,12 @@ func lateOnRuntimeBundleFromManifest(
 	return bundle, nil
 }
 
-// newLateOnSemanticModel makes the model. Three steps before its first query
-// do not depend on each other, so they overlap: the runtime install, the model
-// install, and the tokenizer build. On a warm start each install is two lstat
-// calls, and the tokenizer build is the long step. On a new cache the two
-// installs decode and write 59 to 78 MB at the same time, by target. A runtime
-// error still comes before a model error and a tokenizer error.
+// newLateOnSemanticModel makes the model: it installs the runtime and the
+// model, at the same time, and loads the runtime. On a warm start each install
+// is two lstat calls. On a new cache the two installs decode and write 59 to
+// 78 MB at the same time, by target. A runtime error still comes before a
+// model error. The model builds no tokenizer: the first query builds its
+// tokenizer while its encoder builds (PrepareSemanticQuery).
 func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -214,30 +220,29 @@ func newLateOnSemanticModel(ctx context.Context) (semanticModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	var runtimePath, modelPath string
-	var runtimeErr, modelErr error
+	var modelPath string
+	var runtimeErr, environmentErr, modelErr error
 	var installs sync.WaitGroup
-	installs.Go(func() { runtimePath, runtimeErr = ensureLateOnRuntime(bundle) })
+	installs.Go(func() {
+		var runtimePath string
+		if runtimePath, runtimeErr = ensureLateOnRuntime(bundle); runtimeErr == nil {
+			environmentErr = ensureLateOnEnvironment(runtimePath)
+		}
+	})
 	installs.Go(func() { modelPath, modelErr = ensureLateOnModel() })
-	punctuation, punctuationErr := lateOnTokenizers.punctuationIDs(ctx)
 	installs.Wait()
-	if runtimeErr != nil {
+	switch {
+	case runtimeErr != nil:
 		return nil, fmt.Errorf("prepare ONNX Runtime: %w", runtimeErr)
-	}
-	if modelErr != nil {
+	case modelErr != nil:
 		return nil, fmt.Errorf("prepare LateOn model: %w", modelErr)
-	}
-	if punctuationErr != nil {
-		return nil, punctuationErr
-	}
-	if err := ensureLateOnEnvironment(runtimePath); err != nil {
-		return nil, err
+	case environmentErr != nil:
+		return nil, environmentErr
 	}
 	return &lateOnModel{
-		punctuation: punctuation,
-		modelPath:   modelPath,
-		first:       newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
-		build:       newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
+		modelPath: modelPath,
+		first:     newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
+		build:     newLazy[*lateOnStaticRowEncoder](ctx, errLateOnModelClosed),
 	}, nil
 }
 
@@ -349,18 +354,21 @@ func (s *lateOnModel) embedSemanticUnitBatch(
 	encoder *lateOnStaticRowEncoder,
 	units []semanticUnit,
 ) ([]semanticFineVectors, error) {
+	punctuation, err := lateOnTokenizers.punctuationIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// A window row holds its token IDs; only a unit without them needs a
 	// tokenizer.
 	var tokenizer *lateOnTokenizer
 	if slices.ContainsFunc(units, func(unit semanticUnit) bool { return len(unit.modelInput) == 0 }) {
-		var err error
 		if tokenizer, err = lateOnTokenizers.take(ctx); err != nil {
 			return nil, err
 		}
 	}
 	inputIDs, attention, masks, tokenizeErr := tokenizeLateOnSemanticUnits(
 		tokenizer,
-		s.punctuation,
+		punctuation,
 		units,
 	)
 	if tokenizer != nil {
@@ -370,7 +378,7 @@ func (s *lateOnModel) embedSemanticUnitBatch(
 		return nil, tokenizeErr
 	}
 	vectors := make([]semanticFineVectors, len(units))
-	err := encoder.Run(ctx, inputIDs, attention, len(units), func(embeddings []float32) error {
+	err = encoder.Run(ctx, inputIDs, attention, len(units), func(embeddings []float32) error {
 		var workspace semanticCentroidWorkspace
 		for row := range vectors {
 			vector, rowErr := workspace.makeUnitEmbedding(embeddings, masks[row], row)
@@ -394,6 +402,27 @@ func (s *lateOnModel) PrepareSemanticQuery(
 	ctx context.Context,
 	modelQuery string,
 ) (*semanticQueryEmbedding, error) {
+	// The query needs the first encoder and a tokenizer, and neither build
+	// needs the other. So the encoder build starts first, in the background,
+	// and the tokenizer build of a new process runs at the same time. On Core
+	// ML, in a warm search of a 256-file folder, the encoder build took 300 to
+	// 350 ms. The tokenizer build took about 70 ms. The query was then ready
+	// 519 ms after the process start, not 599 ms (medians of 20 interleaved
+	// runs, host load 28 to 36, p=0.001).
+	s.first.start(s.firstEncoder(true))
+	// NumKong scores the empty document after the model call. Its first load
+	// took 2 to 9 ms after that call: run it now, beside the builds. The call
+	// waits for the load on each path, so no load outlives the call.
+	numKong := make(chan struct{})
+	go func() {
+		defer close(numKong)
+		_, _ = semanticNumKongRuntime()
+	}()
+	defer func() { <-numKong }()
+	punctuation, err := lateOnTokenizers.punctuationIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tokenizer, err := lateOnTokenizers.take(ctx)
 	if err != nil {
 		return nil, err
@@ -405,8 +434,9 @@ func (s *lateOnModel) PrepareSemanticQuery(
 	var emptyMasks [][]bool
 	if encodeErr == nil {
 		emptyIDs, emptyAttention, emptyMasks, encodeErr = tokenizeLateOnDocuments(
+			ctx,
 			tokenizer,
-			s.punctuation,
+			punctuation,
 			[]rerankDocument{{}},
 		)
 	}
@@ -475,6 +505,31 @@ func (s *lateOnModel) ScoresWithSemanticQuery(
 	if err != nil {
 		return nil, err
 	}
+	// One tokenizer encodes every document, and then the model calls start.
+	// When each batch took its own tokenizer, the pool held one free
+	// tokenizer, so each later batch built a new one. In a warm search of 160
+	// candidates on Core ML, the score stage then took 135 ms. With one
+	// tokenizer, it took 95 ms. These are medians of 20 interleaved runs, at a
+	// host load of 34 to 41 (p=0.001). The total of that search showed no
+	// change at its noise: 1.03 s, ±38 % (p=0.45).
+	// A form that encoded each batch just before its model call was not
+	// faster. On Core ML, both forms scored 1,500 candidates in 494 ms
+	// (medians of 16 interleaved runs, load 23 to 87, p=0.87). With 160 and
+	// 5,000 candidates, and on the CPU provider, no gain showed. Those are 8
+	// interleaved runs each, at a load of 26 to 112 (p of 0.13 or more).
+	punctuation, err := lateOnTokenizers.punctuationIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tokenizer, err := lateOnTokenizers.take(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputIDs, attention, masks, err := tokenizeLateOnDocuments(ctx, tokenizer, punctuation, documents)
+	lateOnTokenizers.release(tokenizer)
+	if err != nil {
+		return nil, err
+	}
 	// One encoder call holds one static batch of 128 rows. The scorer runs
 	// ceil(N/128) calls, up to the model call limit at the same time. So any
 	// number of candidates gets a score.
@@ -482,48 +537,25 @@ func (s *lateOnModel) ScoresWithSemanticQuery(
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(semanticModelCallLimit(runtime.GOMAXPROCS(0), encoder.CallCPUs()))
 	for start := 0; start < len(documents); start += semanticModelBatchRows {
-		batch := documents[start:min(start+semanticModelBatchRows, len(documents))]
+		end := min(start+semanticModelBatchRows, len(documents))
 		group.Go(func() error {
-			values, err := s.scoreDocumentBatch(groupCtx, encoder, prepared, batch)
-			copy(scores[start:], values)
-			return err
+			return encoder.Run(
+				groupCtx,
+				inputIDs[start*lateOnSequenceLength:end*lateOnSequenceLength],
+				attention[start*lateOnSequenceLength:end*lateOnSequenceLength],
+				end-start,
+				func(embeddings []float32) error {
+					values, err := lateOnMaxSimPrepared(prepared.tokens, prepared.scoreMask, embeddings, masks[start:end])
+					copy(scores[start:], values)
+					return err
+				},
+			)
 		})
 	}
 	if err := group.Wait(); err != nil {
 		return nil, err
 	}
 	return scores, nil
-}
-
-// scoreDocumentBatch scores at most semanticModelBatchRows documents against
-// the prepared query with one encoder call. It gives one score per document
-// (lateOnMaxSimPrepared), or an error.
-func (s *lateOnModel) scoreDocumentBatch(
-	ctx context.Context,
-	encoder *lateOnStaticRowEncoder,
-	prepared *semanticQueryEmbedding,
-	documents []rerankDocument,
-) ([]float32, error) {
-	tokenizer, err := lateOnTokenizers.take(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inputIDs, attention, masks, tokenizeErr := tokenizeLateOnDocuments(
-		tokenizer,
-		s.punctuation,
-		documents,
-	)
-	lateOnTokenizers.release(tokenizer)
-	if tokenizeErr != nil {
-		return nil, tokenizeErr
-	}
-	var scores []float32
-	err = encoder.Run(ctx, inputIDs, attention, len(documents), func(embeddings []float32) error {
-		var scoreErr error
-		scores, scoreErr = lateOnMaxSimPrepared(prepared.tokens, prepared.scoreMask, embeddings, masks)
-		return scoreErr
-	})
-	return scores, err
 }
 
 // semanticRowEncoder returns the encoder for one kind of call. interactive
@@ -543,9 +575,7 @@ func (s *lateOnModel) scoreDocumentBatch(
 // Both encoders build with the model's context (lazy), so a canceled node
 // cannot become the encoder error of the command.
 func (s *lateOnModel) semanticRowEncoder(ctx context.Context, interactive bool) (*lateOnStaticRowEncoder, error) {
-	first, err := s.first.get(ctx, func(owner context.Context) (*lateOnStaticRowEncoder, error) {
-		return newLateOnRowEncoder(owner, s.modelPath, interactive)
-	})
+	first, err := s.first.get(ctx, s.firstEncoder(interactive))
 	if interactive || err != nil || !first.interactive {
 		return first, err
 	}
@@ -562,6 +592,14 @@ func (s *lateOnModel) semanticRowEncoder(ctx context.Context, interactive bool) 
 	// The first session still works, with fewer calls at a time.
 	slog.Debug("Index build session unavailable; using the query session", "error", err)
 	return first, nil
+}
+
+// firstEncoder gives the build of the first encoder, whose first call is
+// interactive or not (semanticRowEncoder).
+func (s *lateOnModel) firstEncoder(interactive bool) func(context.Context) (*lateOnStaticRowEncoder, error) {
+	return func(owner context.Context) (*lateOnStaticRowEncoder, error) {
+		return newLateOnRowEncoder(owner, s.modelPath, interactive)
+	}
 }
 
 // errLateOnModelClosed is the error of every encoder request
@@ -720,19 +758,30 @@ func lateOnSemanticDocument(unit semanticUnit) rerankDocument {
 	}
 }
 
+// tokenizeLateOnDocuments encodes the documents on the host CPUs at the same
+// time, with one tokenizer. The native encode takes the tokenizer as a shared
+// reference, and the Hugging Face tokenizer is safe for use from many threads.
+// The test text was 1,500 windows of 12 lines of Go source, 346 bytes on
+// average. On 18 CPUs, they took 237 ms on one thread and 58 ms with this
+// function. With one tokenizer for each thread, they took 50 ms, which is no
+// gain at this noise (±44 %, p=0.31). These are medians of 6 runs, at a host
+// load of 26 to 36. An error is the error of the first document that failed,
+// in document order. A document that starts after ctx ends gets the error of
+// ctx, so a cancel does not wait for the encode of every document.
 func tokenizeLateOnDocuments(
+	ctx context.Context,
 	tokenizer *lateOnTokenizer,
 	punctuation map[int]struct{},
 	documents []rerankDocument,
 ) ([]int64, []int64, [][]bool, error) {
 	encoded := make([][]int, len(documents))
-	for index, document := range documents {
-		var err error
-		encoded[index], err = encodeLateOnDocument(
-			tokenizer,
-			document,
-			lateOnSequenceLength,
-		)
+	errs := make([]error, len(documents))
+	runEach(len(documents), hostWork, func(index int) {
+		if errs[index] = ctx.Err(); errs[index] == nil {
+			encoded[index], errs[index] = encodeLateOnDocument(tokenizer, documents[index], lateOnSequenceLength)
+		}
+	})
+	for _, err := range errs {
 		if err != nil {
 			return nil, nil, nil, err
 		}

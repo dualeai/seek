@@ -246,8 +246,21 @@ func mergeNodeHits(hits []nodeHit) []nodeHit {
 // returns 2,819 to 31,238 files of a Kubernetes checkout for a description. A
 // name-only file (a binary file, a macOS dataless file, a missing blob) has no
 // model text. It enters only as a strict all-word match, and the model never
-// scores it.
+// scores it. A hit is about 600 bytes. With no name-only file, scored is hits
+// itself, and the function copies no hit. So the caller must change neither
+// slice.
 func candidateFiles(hits []nodeHit) (scored []nodeHit, nameOnly []nodeHit) {
+	names := 0
+	for index := range hits {
+		if hits[index].nameOnly {
+			names++
+		}
+	}
+	if names == 0 {
+		return hits, nil
+	}
+	scored = make([]nodeHit, 0, len(hits)-names)
+	nameOnly = make([]nodeHit, 0, names)
 	for _, hit := range hits {
 		if hit.nameOnly {
 			nameOnly = append(nameOnly, hit)

@@ -78,7 +78,7 @@ func TestGC_CorpusDirSize(t *testing.T) {
 
 	// The .used marker is empty, and the walk skips the ledger entry, so the
 	// total is the 3072 bytes of index/fake.zoekt.
-	if got := corpusDirSize(dir); got != 3072 {
+	if got := walkedCorpusBytes(t, dir); got != 3072 {
 		t.Fatalf("corpusDirSize = %d, want 3072", got)
 	}
 
@@ -90,7 +90,7 @@ func TestGC_CorpusDirSize(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corpusIndexDirOf(dir), "fake.zoekt.meta"), make([]byte, 128), 0o644); err != nil {
 		t.Fatalf("write meta: %v", err)
 	}
-	if got := corpusDirSize(dir); got != 3072+512+128 {
+	if got := walkedCorpusBytes(t, dir); got != 3072+512+128 {
 		t.Fatalf("corpusDirSize = %d, want %d (all files summed)", got, 3072+512+128)
 	}
 
@@ -100,8 +100,52 @@ func TestGC_CorpusDirSize(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(buildDir, "shard.zoekt"), make([]byte, 99999), 0o644); err != nil {
 		t.Fatalf("write build shard: %v", err)
 	}
-	if got := corpusDirSize(dir); got != 3072+512+128 {
+	if got := walkedCorpusBytes(t, dir); got != 3072+512+128 {
 		t.Fatalf("corpusDirSize with .build-* present = %d, want %d (build bytes excluded)", got, 3072+512+128)
+	}
+}
+
+// walkedCorpusBytes is the corpusDirSize total of dir. A walk error fails the
+// test.
+func walkedCorpusBytes(tb testing.TB, dir string) int64 {
+	tb.Helper()
+	total, err := corpusDirSize(dir)
+	if err != nil {
+		tb.Fatalf("walk %s: %v", dir, err)
+	}
+	return total
+}
+
+// TestCorpusDirSizeReportsAFailedWalk makes a folder of a corpus unreadable.
+// The walk reports the error with the bytes that it read, and recordCorpusSize
+// writes no ledger entry from that total. Once the folder reads again, the
+// ledger holds the whole size.
+func TestCorpusDirSizeReportsAFailedWalk(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a folder with no permission")
+	}
+	dir := t.TempDir()
+	writeFileAt(t, dir, "a.zoekt", strings.Repeat("a", 100))
+	writeFileAt(t, dir, "locked/b.zoekt", strings.Repeat("b", 50))
+	locked := filepath.Join(dir, "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if total, err := corpusDirSize(dir); total != 100 || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("corpusDirSize = %d, %v; want 100 and the permission error", total, err)
+	}
+	if got := recordCorpusSize(dir); got != 100 {
+		t.Fatalf("recordCorpusSize = %d, want the 100 bytes that the walk read", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, corpusSizeFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed walk wrote the ledger entry: %v", err)
+	}
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := recordCorpusSize(dir); got != 150 || readCacheFile(dir, corpusSizeFile) != "150" {
+		t.Fatalf("recordCorpusSize = %d, ledger %q; want 150", got, readCacheFile(dir, corpusSizeFile))
 	}
 }
 

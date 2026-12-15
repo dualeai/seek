@@ -21,6 +21,9 @@ var errGitDirectoryOperand = errors.New("path is inside a Git directory")
 type plannedExternalOperands struct {
 	gitRoots []externalGitRoot
 	roots    []externalRoot
+	// display holds each operand that has an absolute path, also one that
+	// the search skips. Its root is the canonical path before realCaseWithin.
+	display displayOperands
 }
 
 // externalGitRoot is a Git node of the graph expansion.
@@ -38,6 +41,10 @@ type externalGitRoot struct {
 	// emitted holds the children that childrenInScope already returned.
 	emitted  map[string]struct{}
 	captured bool
+	// plan and planErr are the corpus plan of the node (buildGitCorpusPlan)
+	// and its error. The capture sets them with state.
+	plan    node
+	planErr error
 }
 
 // externalRoot is a folder seed: a directory or a single file.
@@ -84,7 +91,8 @@ func newPathOperandError(operation pathOperandOperation, operand string, cause e
 // statOperand resolves one path operand and reads its type. It opens a file
 // operand once, so a file that exists but that Seek cannot read is a node
 // failure, as an unreadable folder is. It returns the absolute path whenever
-// the path resolves, also with an error.
+// the path resolves, and the file info whenever the stat succeeds, also with
+// an error.
 func statOperand(operand string) (string, os.FileInfo, error) {
 	abs, err := filepath.Abs(operand)
 	if err != nil {
@@ -95,7 +103,7 @@ func statOperand(operand string) (string, os.FileInfo, error) {
 		return abs, nil, newPathOperandError(pathOperandRead, operand, err)
 	}
 	if !info.IsDir() && !info.Mode().IsRegular() {
-		return abs, nil, fmt.Errorf("unsupported path operand: %s", operand)
+		return abs, info, fmt.Errorf("unsupported path operand: %s", operand)
 	}
 	// The open proves read access. Seek does not open a cloud-only file: the
 	// open would download it, and the build never reads its bytes.
@@ -103,7 +111,7 @@ func statOperand(operand string) (string, os.FileInfo, error) {
 	if info.Mode().IsRegular() && (unix.Stat(abs, &st) != nil || !fileIsDataless(abs, &st)) {
 		file, err := os.Open(abs)
 		if err != nil {
-			return abs, nil, newPathOperandError(pathOperandRead, operand, err)
+			return abs, info, newPathOperandError(pathOperandRead, operand, err)
 		}
 		_ = file.Close()
 	}
@@ -115,7 +123,10 @@ func statOperand(operand string) (string, os.FileInfo, error) {
 // the seeds of the graph expansion: Git roots and folder roots. An operand that
 // exists but that Seek cannot read, or whose repository Git cannot use or
 // classify, is a node failure with one warning. Any other stat error, and an
-// operand inside a Git directory, is an error.
+// operand inside a Git directory, is an error. It also gives the display form
+// of the operands and their regular files. So neither the display nor the
+// warning for unindexed files runs Abs, Stat and EvalSymlinks again to find
+// them.
 func resolveOperands(ctx context.Context, operands []string) (plannedExternalOperands, error) {
 	var result plannedExternalOperands
 
@@ -136,6 +147,10 @@ func resolveOperands(ctx context.Context, operands []string) (plannedExternalOpe
 			root := operand
 			if abs != "" {
 				root = canonicalCorpusPath(abs)
+				result.display.add(operand, onDiskPath(root))
+				if info != nil && info.Mode().IsRegular() {
+					result.display.files = append(result.display.files, root)
+				}
 			}
 			warnSkippedNode(ctx, root, root, err)
 			continue
@@ -144,7 +159,12 @@ func resolveOperands(ctx context.Context, operands []string) (plannedExternalOpe
 			return result, err
 		}
 		// The on-disk case gives one root form for headers and nodes.
-		canonical := onDiskPath(canonicalCorpusPath(abs))
+		resolvedPath := canonicalCorpusPath(abs)
+		canonical := onDiskPath(resolvedPath)
+		result.display.add(operand, canonical)
+		if info.Mode().IsRegular() {
+			result.display.files = append(result.display.files, resolvedPath)
+		}
 		probe := canonical
 		if !info.IsDir() {
 			probe = filepath.Dir(canonical)

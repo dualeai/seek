@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -164,6 +165,14 @@ func hasVerboseArg(args []string) bool {
 // graph of the path operands (searchGraph), and writes the results.
 // When it writes no result, it returns errNoMatch, or the user's interrupt
 // after an interrupt ended a lock wait (noMatchOrInterrupted).
+//
+// It first starts callWorkLimit on a new goroutine, so the host probe runs
+// during the planning. The first callWork fan-out with two or more items needs
+// its result. Searches of two or more nodes, of a dirty Git node, or of an
+// index with two or more shards have such a fan-out. On Linux, in a test
+// binary, that fan-out then took 3 to 6 µs, not 146 to 165 µs (n=20,
+// p<0.001). A search with no such fan-out gets no gain, and its planning took
+// up to 55 µs more.
 func runSearchCommand(
 	ctx context.Context,
 	pattern string,
@@ -171,6 +180,7 @@ func runSearchCommand(
 	config searchConfig,
 	runConfig searchRunConfig,
 ) error {
+	go callWorkLimit()
 	plan, err := planQuery(pattern, runConfig.policy)
 	if err != nil {
 		return err
@@ -183,7 +193,6 @@ func runSearchCommand(
 // searchedGraph is the search of one command after the node searches. results
 // holds the results before the display orders them and sets the headers.
 type searchedGraph struct {
-	operands  []string
 	plans     []node
 	execution searchExecution
 	results   []corpusSearchResult
@@ -222,7 +231,7 @@ func searchGraph(
 	if err := checkCacheRoot(); err != nil {
 		return err
 	}
-	plans, err := planCorpora(ctx, pathOperands)
+	plans, display, err := planGraph(ctx, pathOperands)
 	if err != nil {
 		return err
 	}
@@ -234,7 +243,7 @@ func searchGraph(
 		policy:    runConfig.policy,
 		resources: liveSearchResources(),
 		opened:    &openedNodes{},
-		operands:  newDisplayOperands(pathOperands),
+		operands:  display,
 		query:     plan,
 	}
 	// The graph is final: stop before any build, and before the model starts,
@@ -256,7 +265,7 @@ func searchGraph(
 		defer func() { _ = execution.model.Close() }()
 	}
 	// Evict unused corpora after the search, before the deferred Close.
-	defer enforceCacheBudget(plans)
+	defer enforceCacheBudget(plans, publishCount())
 
 	var nameOnly *atomic.Int64
 	if !namesOnlyQuery(plan.raw) {
@@ -289,7 +298,6 @@ func searchGraph(
 		allResults = applyRerankDisplayConfig(presentRanked(accepted), config)
 	}
 	return show(ctx, searchedGraph{
-		operands:  pathOperands,
 		plans:     plans,
 		execution: execution,
 		results:   allResults,
@@ -303,7 +311,7 @@ func searchGraph(
 // result it returns noMatchOrInterrupted.
 func writeSearchedGraph(ctx context.Context, plan queryPlan, config searchConfig, graph searchedGraph) error {
 	allResults := graph.results
-	warnUnindexedFileOperands(ctx, graph.plans, graph.execution.opened, graph.operands, allResults, graph.dirty)
+	warnUnindexedFileOperands(ctx, graph.plans, graph.execution.opened, graph.execution.operands.files, allResults, graph.dirty)
 	if len(allResults) == 0 {
 		return noMatchOrInterrupted(ctx)
 	}
@@ -402,7 +410,7 @@ func gitNodeState(ctx context.Context, plan node, paths gitPaths) (repoState, er
 	if state, ok := plan.gitState.current(); ok {
 		return state, nil
 	}
-	return gitRepoState(ctx, paths)
+	return gitRepoState(ctx, paths, plan.cacheDir)
 }
 
 // refreshState refreshes, for the captured state, the whole-repository index
@@ -420,15 +428,6 @@ func (g *gitNode) refreshState(
 	execution searchExecution,
 ) (corpusIndexState, error) {
 	paths := g.paths
-	// Check for existing index state. If present, the cache directory
-	// exists. Skip MkdirAll on the warm path.
-	cachedState := readStateFile(plan.cacheDir)
-	if cachedState == "" {
-		if err := os.MkdirAll(plan.indexDir, 0o755); err != nil {
-			return corpusSearchable, fmt.Errorf("create index directory: %w", err)
-		}
-	}
-
 	currentState := gitCorpusStateHash(paths, state)
 	semanticRequired := execution.buildsVectors(state.HeadSHA)
 	overlayRequired := execution.buildsOverlay(len(state.Files) > 0)
@@ -439,15 +438,34 @@ func (g *gitNode) refreshState(
 	if overlayRequired {
 		overlaySource = semanticOverlaySource(currentState)
 	}
-	joinedReady := (!semanticRequired && !overlayRequired) || plan.joinedGenerationsMatch(
-		currentState,
-		baseSource,
-		overlaySource,
+	// The checks read files that do not depend on one another, so they run at
+	// the same time. The family checks use one directory scan, so all
+	// describe the same state. On an 18-core Mac, the warm check of a Git node
+	// took 1.12 ms this way, and 1.47 ms with one read after another.
+	var (
+		cachedState              string
+		joinedReady              = !semanticRequired && !overlayRequired
+		complete, committedReady bool
+		reads                    sync.WaitGroup
 	)
-	// Use one directory scan so all integrity checks describe the same state.
+	reads.Go(func() { cachedState = readStateFile(plan.cacheDir) })
+	if !joinedReady {
+		reads.Go(func() { joinedReady = plan.joinedGenerationsMatch(currentState, baseSource, overlaySource) })
+	}
 	sc, scErr := scanFamilyOptional(plan.indexDir)
-	hasShards := scErr == nil && sc.familyComplete() &&
-		plan.committedSnapshotReady(state, sc)
+	if scErr == nil {
+		reads.Go(func() { committedReady = plan.committedSnapshotReady(state, sc) })
+		complete = sc.familyComplete()
+	}
+	reads.Wait()
+	// With a state file, the cache directory exists: the warm path skips
+	// MkdirAll.
+	if cachedState == "" {
+		if err := os.MkdirAll(plan.indexDir, 0o755); err != nil {
+			return corpusSearchable, fmt.Errorf("create index directory: %w", err)
+		}
+	}
+	hasShards := scErr == nil && complete && committedReady
 	clearCommitted := state.HeadSHA == gitNoHead && sc.hasMember(familyCommitted)
 	// A leftover .swapping marker means that a publish was interrupted, or did
 	// not move the live family back, and the shards can be torn. Force the

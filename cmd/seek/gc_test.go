@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1717,5 +1718,61 @@ func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 	}
 	if len(missing) != 0 {
 		t.Fatalf("the GC removed paths of this version: %v", missing)
+	}
+}
+
+// TestRunEachPanicsInTheCaller makes one item panic. The panic must reach the
+// caller after every item ends, so the recover of runOpportunisticGC sees it
+// and the exit code stays the same.
+func TestRunEachPanicsInTheCaller(t *testing.T) {
+	var ran atomic.Int32
+	defer func() {
+		p, ok := recover().(*itemPanic)
+		if !ok || p.value != "pass" || !strings.Contains(p.String(), "TestRunEachPanicsInTheCaller") || ran.Load() != 3 {
+			t.Fatalf("recover = %v after %d items, want the panic of the item, with its stack, after 3", p, ran.Load())
+		}
+	}()
+	runEach(3, hostWork, func(at int) {
+		ran.Add(1)
+		if at == 1 {
+			panic("pass")
+		}
+	})
+	t.Fatal("runEach returned after a panic")
+}
+
+// TestRunEachBoundsCallWork runs callWorkLimit+64 callWork items. Each item
+// waits until more than callWorkLimit items run, or until 100 ms pass. With
+// the bound, no more than callWorkLimit items run at once. The bound is at
+// most half of the runtime's thread limit and half of the open-file limit.
+// The host thread limit has its own tests (TestHostThreadLimit...): the room
+// of a cgroup can change after the first read of the bound.
+func TestRunEachBoundsCallWork(t *testing.T) {
+	limit := callWorkLimit()
+	var files syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &files); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("callWorkLimit %d, host thread limit %d, open-file limit %d", limit, hostThreadLimit(), files.Cur)
+	if limit < 1 || limit > goThreadLimit/2 || uint64(limit) > max(1, files.Cur/2) {
+		t.Fatalf("callWorkLimit = %d, open-file limit %d", limit, files.Cur)
+	}
+	var running, most atomic.Int64
+	over := make(chan struct{})
+	release := sync.OnceFunc(func() { close(over) })
+	timer := time.AfterFunc(100*time.Millisecond, release)
+	defer timer.Stop()
+	runEach(limit+64, callWork, func(int) {
+		now := running.Add(1)
+		for seen := most.Load(); now > seen && !most.CompareAndSwap(seen, now); seen = most.Load() {
+		}
+		if now > int64(limit) {
+			release()
+		}
+		<-over
+		running.Add(-1)
+	})
+	if got := most.Load(); got > int64(limit) {
+		t.Fatalf("%d callWork items ran at once, want at most %d", got, limit)
 	}
 }

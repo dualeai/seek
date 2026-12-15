@@ -173,8 +173,17 @@ func (x *graphExpansion) addGitNode(paths gitPaths, operands []gitScopeOperand) 
 // the memo (readRepoGitConfig). The git ls-files task takes no slot: this task
 // holds a slot and waits for it. It is a group task, so the group counts it
 // while it starts the tasks of the children.
+//
+// The task plans the corpus of the node once (buildGitCorpusPlan). git status
+// reads the cache folder of that plan for its index copy, and the plan step
+// completes the same plan (plans). A plan error leaves the status on the index
+// of the work tree, and the plan step reports the error.
 func (x *graphExpansion) expandGitNode(node *externalGitRoot) error {
-	root := canonicalCorpusPath(node.paths.RepoDir)
+	plan, planErr := buildGitCorpusPlan(node.paths.RepoDir, node.paths.CommonDir)
+	root := plan.root
+	if planErr != nil {
+		root = canonicalCorpusPath(node.paths.RepoDir)
+	}
 	cmd := newGitCommand(x.ctx, node.paths.RepoDir, "ls-files", "-z", "--stage")
 	listed := make(chan error, 1)
 	x.group.Go(func() error {
@@ -192,16 +201,19 @@ func (x *graphExpansion) expandGitNode(node *externalGitRoot) error {
 		// The node gets the error: a failed node must not cancel the group.
 		return nil
 	})
-	state, err := gitRepoState(x.ctx, node.paths)
+	state, err := gitRepoState(x.ctx, node.paths, plan.cacheDir)
 	// When both commands fail, the node reports the git status error.
 	if listErr := <-listed; err == nil {
 		err = listErr
 	}
 	if err != nil {
-		return x.nodeError(node.paths.RepoDir, node.paths.RepoDir, gitNodeError(node.paths, err))
+		// The error names the work tree and its index directory, as an index
+		// failure does.
+		return x.nodeError(node.paths.RepoDir, node.paths.RepoDir, newCorpusError(corpusKindGit, node.paths.RepoDir, plan.indexDir, err))
 	}
 	x.addChildren(node, root, func() {
 		node.state, node.captured = state, true
+		node.plan, node.planErr = plan, planErr
 		for _, rel := range state.Children {
 			if rel != "" {
 				node.children = append(node.children, filepath.Join(root, filepath.FromSlash(rel)))
@@ -221,16 +233,6 @@ func (x *graphExpansion) addChildren(node *externalGitRoot, root string, update 
 	for _, child := range inScope {
 		x.addGitChild(root, child)
 	}
-}
-
-// gitNodeError gives a capture failure the same context as an index failure:
-// the work tree and its index directory.
-func gitNodeError(paths gitPaths, err error) error {
-	indexDir := ""
-	if plan, planErr := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir); planErr == nil {
-		indexDir = plan.indexDir
-	}
-	return newCorpusError(corpusKindGit, paths.RepoDir, indexDir, err)
 }
 
 // addGitChild adds the repository that Git listed at dir below parentRoot.
@@ -272,9 +274,12 @@ func (x *graphExpansion) addFolderNode(root externalRoot) {
 		return
 	}
 	// A file root is captured too: its read binds the vectors through the
-	// capture's state.
+	// capture's state. Each Git node that the walk finds starts its capture at
+	// once, so its Git processes run during the rest of the walk.
 	x.run(func() error {
-		capture, gitRoots, err := captureFolderNode(x.ctx, plan)
+		capture, err := captureFolderNode(x.ctx, plan, func(paths gitPaths) {
+			x.addGitNode(paths, []gitScopeOperand{{path: canonicalCorpusPath(paths.RepoDir), dir: true}})
+		})
 		if err != nil {
 			// A root that cannot be read fails its node: the expansion drops
 			// the plan, and the search goes on with the other nodes.
@@ -286,9 +291,6 @@ func (x *graphExpansion) addFolderNode(root externalRoot) {
 		x.mu.Lock()
 		x.folders[plan.id].folder = capture
 		x.mu.Unlock()
-		for _, paths := range gitRoots {
-			x.addGitNode(paths, []gitScopeOperand{{path: canonicalCorpusPath(paths.RepoDir), dir: true}})
-		}
 		return nil
 	})
 }
@@ -302,7 +304,10 @@ func (x *graphExpansion) plans() ([]node, error) {
 			// The node failed: its capture gave one warning.
 			continue
 		}
-		plan, err := planGitCorpus(root.paths, root.operands)
+		plan, err := root.plan, root.planErr
+		if err == nil {
+			plan, err = scopeGitPlan(plan, root.paths, root.operands)
+		}
 		if err != nil {
 			if err := x.nodeError(root.paths.RepoDir, root.paths.RepoDir, err); err != nil {
 				return nil, err
@@ -555,16 +560,18 @@ func sameFile(a, b string) bool {
 }
 
 // folderBoundaries records what the walk of a folder node found below its
-// root. The walk only records; the expansion turns the Git roots into nodes.
+// root. It passes each Git root to gitRoot, which the expansion sets to add the
+// node (addGitNode).
 type folderBoundaries struct {
 	mu       sync.Mutex
-	gitRoots []gitPaths
 	skipDirs map[string]struct{}
+	gitRoot  func(gitPaths)
 }
 
 // claim reports whether dir, a directory below the walk root, is not content
 // of the walked node. Such a directory is a Git node, a failed node, or a bare
-// repository. It records each such directory. entries is the listing of dir.
+// repository. It records each such directory, and passes a Git node to
+// gitRoot. entries is the listing of dir.
 func (b *folderBoundaries) claim(ctx context.Context, dir string, entries []os.DirEntry) bool {
 	gitEntry, bare := gitListingMarks(dir, entries)
 	// A HEAD file that names no ref and no commit makes a plain folder, as for
@@ -585,11 +592,11 @@ func (b *folderBoundaries) claim(ctx context.Context, dir string, entries []os.D
 		}
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if isNode {
-		b.gitRoots = append(b.gitRoots, paths)
-	}
 	b.skipDirs[dir] = struct{}{}
+	b.mu.Unlock()
+	if isNode {
+		b.gitRoot(paths)
+	}
 	return true
 }
 

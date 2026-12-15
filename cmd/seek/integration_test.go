@@ -733,7 +733,7 @@ func TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts(t *testing.T
 			}
 			// The capture of the search: the warm search made .lock, so the
 			// git status runs on the private index copy (gitRepoState).
-			state, err := gitRepoState(t.Context(), paths)
+			state, err := gitRepoState(t.Context(), paths, plan.cacheDir)
 			if err != nil {
 				t.Fatalf("capture: %v", err)
 			}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,6 +25,16 @@ func searchHeaders(t *testing.T, query string, operands ...string) (string, []st
 		headers = append(headers, result.path)
 	}
 	return out, headers
+}
+
+// newDisplayOperands gives the display operands that the operand resolver
+// gives for operands, as a search does. Each operand must resolve.
+func newDisplayOperands(operands []string) displayOperands {
+	seeds, err := resolveOperands(context.Background(), operands)
+	if err != nil {
+		panic(err)
+	}
+	return seeds.display
 }
 
 // TestRunFileFilterIsSearchRootRelative searches a folder with a Git child

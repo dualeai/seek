@@ -27,12 +27,11 @@ func damageVectorRows(t *testing.T, root, name string) int {
 		if err != nil {
 			return nil
 		}
-		file, err := os.Open(path)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := readSemanticRowsFrom(file, manifest.Rows, false)
-		_ = file.Close()
+		rows, err := parseSemanticRows(data, manifest.Rows, false)
 		if err != nil {
 			t.Fatal(err)
 		}

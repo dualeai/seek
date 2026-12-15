@@ -160,6 +160,88 @@ func TestCacheBudgetEvictsLRU(t *testing.T) {
 	}
 }
 
+// TestCacheBudgetEvictsAfterAPeerRecordsTheLedger publishes a corpus, then
+// records its ledger as a command that runs beside this one would. The
+// eviction step of the publishing command must still evict: else neither
+// command evicts, and the cache stays over the budget until the GC runs.
+func TestCacheBudgetEvictsAfterAPeerRecordsTheLedger(t *testing.T) {
+	requireTools(t)
+	f := newGraphFixture(t)
+	f.graphFile("folder/a.txt", "zqpeerledgermarker")
+	setTestUserCache(t)
+	root, err := seekUserCacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envCacheBudget, "1G")
+	since := publishCount()
+	if got := graphSearch(t, "zqpeerledgermarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("found %v, want 1 file", got)
+	}
+	plans, err := planCorpora(context.Background(), []string{f.path("folder")})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	recordCorpusSize(plans[0].cacheDir)
+	older := seedCorpus(t, root, fakeCorpusHash(101), time.Now().Add(-48*time.Hour))
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes/2))
+	enforceCacheBudget(plans, since)
+	if _, err := os.Stat(older); !os.IsNotExist(err) {
+		t.Fatalf("the least recently used corpus survived a publish over the budget: %v", err)
+	}
+}
+
+// TestCacheBudgetSkipsAWarmSearchAfterAPeerPublish publishes a corpus in a
+// CLI process. Then this process runs a warm search of the corpus, over the
+// budget. The warm search published nothing, so its eviction step plans
+// nothing, and the old corpus stays.
+func TestCacheBudgetSkipsAWarmSearchAfterAPeerPublish(t *testing.T) {
+	requireTools(t)
+	f := newGraphFixture(t)
+	f.graphFile("folder/a.txt", "zqpeerpublishmarker")
+	root := t.TempDir()
+	t.Setenv(envCacheDir, root)
+	args := []string{"--lexical-only", "zqpeerpublishmarker", f.path("folder")}
+	if peer := runCLIProcessWithCache(t, root, f.path("folder"), args, []string{envCacheBudget + "=1G"}); peer.code != 0 {
+		t.Fatalf("peer search: code=%d stderr=%q", peer.code, peer.stderr)
+	}
+	older := seedCorpus(t, root, fakeCorpusHash(101), time.Now().Add(-48*time.Hour))
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes/2))
+	if got := graphSearch(t, "zqpeerpublishmarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("found %v, want 1 file", got)
+	}
+	if _, err := os.Stat(older); err != nil {
+		t.Fatalf("a warm search evicted a corpus after the publish of another command: %v", err)
+	}
+}
+
+// TestCacheBudgetSkipsASecondCommandThatPublishedNothing runs two searches
+// in this process. The first publishes the corpus. The second is a warm
+// search over the budget. It published nothing, so its eviction step plans
+// nothing, and the old corpus stays. A benchmark loop runs such commands.
+func TestCacheBudgetSkipsASecondCommandThatPublishedNothing(t *testing.T) {
+	requireTools(t)
+	f := newGraphFixture(t)
+	f.graphFile("folder/a.txt", "zqsecondcommandmarker")
+	setTestUserCache(t)
+	root, err := seekUserCacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envCacheBudget, "1G")
+	if got := graphSearch(t, "zqsecondcommandmarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("first search: found %v, want 1 file", got)
+	}
+	older := seedCorpus(t, root, fakeCorpusHash(101), time.Now().Add(-48*time.Hour))
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes/2))
+	if got := graphSearch(t, "zqsecondcommandmarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("second search: found %v, want 1 file", got)
+	}
+	if _, err := os.Stat(older); err != nil {
+		t.Fatalf("a warm command evicted a corpus after the publish of an earlier command: %v", err)
+	}
+}
+
 // TestBytecapFixtureSearchesToTheEnd puts 3 sparse 3.9 GiB files next to a
 // text file: no byte or file count stops the search. The sparse files hold
 // zeros, so the index keeps them by name only. Under a 1G budget, only the
@@ -237,7 +319,7 @@ func TestCacheBudgetCountsVectorBuild(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+1<<10, 10))
+			t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+1<<10, 10))
 			_, model, err := stubSearch(t, payloadFar, "alpha beta", root)
 			budgetErr, ok := errors.AsType[*cacheBudgetError](err)
 			if !ok {
@@ -297,7 +379,7 @@ func TestCacheLedgerMatchesDirAfterVectorBind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no ledger entry: %v", err)
 	}
-	if got, want := string(data), strconv.FormatInt(corpusDirSize(plans[0].cacheDir), 10); got != want {
+	if got, want := string(data), strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir), 10); got != want {
 		t.Fatalf("ledger=%s, corpus=%s", got, want)
 	}
 }
@@ -342,7 +424,7 @@ func TestCacheBudgetCountsCommittedChangeAfterHeadMove(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+64<<10, 10))
+	t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+64<<10, 10))
 	gitRunIn(t, repo, "checkout", "-q", "big")
 	err = seekRoot(context.Background(), t, nil, "--lexical-only", "zqheadmovemarker", repo)
 	if _, ok := errors.AsType[*cacheBudgetError](err); !ok {
@@ -414,11 +496,11 @@ func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			lexical, _, err := plans[0].behavior.estimate(t.Context(), plans[0], nil, false)
+			lexical, _, err := plans[0].behavior.estimate(t.Context(), plans[0], nil, false, func() {})
 			if err != nil || lexical != row.lexical {
 				t.Fatalf("lexical estimate %d (err=%v), want %d", lexical, err, row.lexical)
 			}
-			vectors, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+			vectors, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 			if err != nil || !rebuild || vectors != row.vectors {
 				t.Fatalf("estimate with vectors %d (rebuild=%t err=%v), want %d", vectors, rebuild, err, row.vectors)
 			}
@@ -631,7 +713,7 @@ func TestCacheBudgetCleanAgainAfterDirtyBuildFits(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+1<<10, 10))
+	t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+1<<10, 10))
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 		t.Fatalf("the clean search stopped: %v", err)
 	}
@@ -659,7 +741,7 @@ func TestCacheBudgetCountsDirtyAndFolderDelta(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+64<<10, 10))
+			t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+64<<10, 10))
 			writeFileAt(t, root, "big.txt", text)
 			err = seekRoot(context.Background(), t, nil, "--lexical-only", "zqdeltamarker", root)
 			if _, ok := errors.AsType[*cacheBudgetError](err); !ok {
@@ -1154,7 +1236,7 @@ func TestCacheBudgetEstimatesAnOrphanBranch(t *testing.T) {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
 	for _, q := range []*budgetQuery{nil, {}} {
-		if _, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], q, false); err != nil || !rebuild {
+		if _, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], q, false, func() {}); err != nil || !rebuild {
 			t.Fatalf("vectors=%t: rebuild=%t err=%v, want a rebuild with no error", q != nil, rebuild, err)
 		}
 	}
@@ -1178,7 +1260,7 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
@@ -1223,7 +1305,7 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+			bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 			if err != nil || !rebuild {
 				t.Fatalf("rebuild=%t err=%v", rebuild, err)
 			}
@@ -1263,7 +1345,7 @@ func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, true)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, true, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
@@ -1301,13 +1383,15 @@ func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	published := publishedCorpusBytes(plans[0].cacheDir)
 	// budgetFolder holds 109,749 bytes of content. At 10.5 vector bytes per
 	// content byte, their vectors are 1,152,364 bytes.
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, false, func() {})
 	if err != nil || !rebuild || bytes != published+1_152_364 {
 		t.Fatalf("first pass: bytes=%d rebuild=%t err=%v, want the published %d and the vectors of every file", bytes, rebuild, err, published)
 	}
-	bytes, rebuild, err = plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, true)
-	if err != nil || rebuild || bytes != published {
-		t.Fatalf("probe pass: bytes=%d rebuild=%t err=%v, want the published %d and no rebuild", bytes, rebuild, err, published)
+	// A node that does not rebuild gives 0 bytes: the caller counts its
+	// ledger size.
+	bytes, rebuild, err = plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, true, func() {})
+	if err != nil || rebuild || bytes != 0 {
+		t.Fatalf("probe pass: bytes=%d rebuild=%t err=%v, want 0 bytes and no rebuild", bytes, rebuild, err)
 	}
 	// The budget adds half of the vectors of every file, so the first pass
 	// alone would stop this search.
@@ -1340,14 +1424,14 @@ func TestCacheBudgetCountsTheChangedFilesOfABoundFolder(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// The edit holds 36 bytes: 99 text index bytes at 2.76 per content byte,
 	// and 378 vector bytes at 10.5 per content byte.
 	const want = 99 + 378
-	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
+	if got := bytes - walkedCorpusBytes(t, plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the text and vectors of the edited file)", got, want)
 	}
 }
@@ -1374,7 +1458,7 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
@@ -1393,7 +1477,7 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 exec "$SEEK_TEST_REAL_GIT" "$@"
 `)
 	t.Setenv("SEEK_TEST_GIT_CALLS", calls)
-	if _, _, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false); err != nil {
+	if _, _, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	logged, _ := os.ReadFile(calls)
@@ -1451,5 +1535,70 @@ func TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes(t *testing.T) {
 		if got, err := committedContentBytes(t.Context(), paths, to, probe); err != nil || got != want {
 			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
 		}
+	}
+}
+
+// budgetTestNode is a node kind whose estimate gives fixed values, so a test
+// can plan many nodes with no index.
+type budgetTestNode struct {
+	bytes   int64
+	rebuild bool
+}
+
+func (budgetTestNode) prepare(context.Context, node, searchExecution) (openedNode, error) {
+	return openedNode{}, nil
+}
+
+func (n budgetTestNode) estimate(_ context.Context, _ node, _ *budgetQuery, _ bool, rebuilding func()) (int64, bool, error) {
+	if n.rebuild {
+		rebuilding()
+	}
+	return n.bytes, n.rebuild, nil
+}
+
+// TestPlannedCacheBytesCountsTheLedgersOfReusedNodes plans three nodes: one
+// rebuilds, and two keep their index. The total is the new bytes of the
+// first and the ledger sizes of the other two. With no rebuild the total is
+// 0, because the caller reads no total then.
+func TestPlannedCacheBytesCountsTheLedgersOfReusedNodes(t *testing.T) {
+	ledger := func(size int64) string {
+		dir := t.TempDir()
+		if err := writeCacheFile(dir, corpusSizeFile, strconv.FormatInt(size, 10)); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	plans := []node{
+		{cacheDir: t.TempDir(), behavior: budgetTestNode{bytes: 100, rebuild: true}},
+		{cacheDir: ledger(20), behavior: budgetTestNode{}},
+		{cacheDir: ledger(3), behavior: budgetTestNode{}},
+	}
+	if got, rebuilds, err := plannedCacheBytes(t.Context(), plans, nil, false); err != nil || !rebuilds || got != 123 {
+		t.Fatalf("planned=%d rebuilds=%v err=%v, want 123 bytes and a rebuild", got, rebuilds, err)
+	}
+	if got, rebuilds, err := plannedCacheBytes(t.Context(), plans[1:], nil, false); err != nil || rebuilds || got != 0 {
+		t.Fatalf("planned=%d rebuilds=%v err=%v, want 0 bytes and no rebuild", got, rebuilds, err)
+	}
+}
+
+// TestPlannedCacheBytesReadsNoLedgerAfterACancel cancels the check before it
+// starts. One node rebuilds, and the other has a stale ledger: its read would
+// walk the corpus. The check returns the cancel and writes no ledger.
+func TestPlannedCacheBytesReadsNoLedgerAfterACancel(t *testing.T) {
+	stale := t.TempDir()
+	if err := writeStateFile(stale, "state"); err != nil {
+		t.Fatal(err)
+	}
+	plans := []node{
+		{cacheDir: t.TempDir(), behavior: budgetTestNode{bytes: 100, rebuild: true}},
+		{cacheDir: stale, behavior: budgetTestNode{}},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := plannedCacheBytes(ctx, plans, nil, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v, want the cancel", err)
+	}
+	if _, err := os.Stat(filepath.Join(stale, corpusSizeFile)); !os.IsNotExist(err) {
+		t.Fatalf("a canceled check read the stale ledger: %v", err)
 	}
 }

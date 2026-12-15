@@ -208,6 +208,17 @@ func TestRun_WarnsOnlyForUnindexedExactFiles(t *testing.T) {
 		expectWarnings(t, runCapturingWarnings(t, t.TempDir(), absent, []string{folder, file}), file)
 	})
 
+	// The file operand is a node failure, but the folder node keeps the file
+	// by name, so the warning names it.
+	t.Run("unreadable file inside a folder operand", func(t *testing.T) {
+		setTestUserCache(t)
+		folder := t.TempDir()
+		file := filepath.Join(folder, "locked.txt")
+		writeFileAt(t, folder, "locked.txt", "secret\n")
+		chmodUnreadableOrFatal(t, file, 0)
+		expectWarnings(t, runCapturingWarnings(t, t.TempDir(), absent, []string{folder, file}), file)
+	})
+
 	t.Run("git exact file", func(t *testing.T) {
 		setTestUserCache(t)
 		repo := initGitRepoNoRemote(t, "nul.txt", nul)

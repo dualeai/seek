@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -9,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -237,7 +235,7 @@ func BenchmarkReadSemanticRows(b *testing.B) {
 	b.SetBytes(int64(len(encoded)))
 	b.ReportAllocs()
 	for b.Loop() {
-		decoded, err := readSemanticRowsFrom(bytes.NewReader(encoded), 4_096, true)
+		decoded, err := parseSemanticRows(encoded, 4_096, true)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -250,7 +248,7 @@ func BenchmarkReadVerifiedSemanticRows(b *testing.B) {
 	b.SetBytes(int64(len(encoded)))
 	b.ReportAllocs()
 	for b.Loop() {
-		decoded, err := readVerifiedSemanticRows(bytes.NewReader(encoded), artifact.SHA256, 4_096)
+		decoded, err := verifySemanticRows(encoded, artifact.SHA256, 4_096)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -348,21 +346,10 @@ func semanticRowsBenchmarkFixture(b *testing.B) ([]byte, semanticArtifact) {
 	return encoded, artifact
 }
 
-// countingReader counts the bytes that its reader gave.
-type countingReader struct {
-	reader io.Reader
-	bytes  int64
-}
-
-func (r *countingReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	r.bytes += int64(n)
-	return n, err
-}
-
-// TestReadVerifiedSemanticRowsReadsInputOnce checks that the full check of
-// rows.bin reads its input once, to the end.
-func TestReadVerifiedSemanticRowsReadsInputOnce(t *testing.T) {
+// TestVerifySemanticRowsChecksTheDigest tests the full check of rows.bin. The
+// check parses valid bytes. It rejects the bytes after a change of one path
+// byte, which keeps each row valid.
+func TestVerifySemanticRowsChecksTheDigest(t *testing.T) {
 	rows := []semanticUnit{{
 		row: 0, path: "main.go", start: 1, end: 2, kind: semanticUnitSymbol,
 		parserResult: semanticParserCTags, language: "Go",
@@ -377,13 +364,17 @@ func TestReadVerifiedSemanticRowsReadsInputOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := &countingReader{reader: bytes.NewReader(encoded)}
-	decoded, err := readVerifiedSemanticRows(reader, artifact.SHA256, 1)
-	if err != nil {
-		t.Fatal(err)
+	decoded, err := verifySemanticRows(encoded, artifact.SHA256, 1)
+	if err != nil || len(decoded) != 1 || decoded[0].path != "main.go" {
+		t.Fatalf("decoded rows=%v err=%v, want the row of main.go", decoded, err)
 	}
-	if len(decoded) != 1 || reader.bytes != int64(len(encoded)) {
-		t.Fatalf("decoded rows=%d bytes=%d, want 1 and %d", len(decoded), reader.bytes, len(encoded))
+	// The decoded strings share the memory of encoded, so the change goes
+	// to a copy (parseSemanticRows).
+	changed := slices.Clone(encoded)
+	changed[semanticRowsHeaderBytes+semanticRowFixedBytes] = 'n'
+	if _, err := verifySemanticRows(changed, artifact.SHA256, 1); err == nil ||
+		!strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("changed rows.bin: err=%v, want a checksum mismatch", err)
 	}
 }
 
@@ -404,7 +395,7 @@ func TestReadSemanticRowsRejectsWrongRowIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSemanticRowsFrom(bytes.NewReader(encoded), 2, false); err != nil {
+	if _, err := parseSemanticRows(encoded, 2, false); err != nil {
 		t.Fatalf("valid rows: %v", err)
 	}
 	// Row 1 starts at byte 10, so the check below tells its index field
@@ -414,7 +405,7 @@ func TestReadSemanticRowsRejectsWrongRowIndex(t *testing.T) {
 		t.Fatalf("the offset of row 1 holds %d, not its index 1", index)
 	}
 	binary.LittleEndian.PutUint64(encoded[second:], 7)
-	if _, err := readSemanticRowsFrom(bytes.NewReader(encoded), 2, false); err == nil {
+	if _, err := parseSemanticRows(encoded, 2, false); err == nil {
 		t.Fatal("rows.bin with index 7 at position 1 was accepted")
 	}
 }

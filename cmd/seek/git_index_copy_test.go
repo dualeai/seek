@@ -69,7 +69,7 @@ func TestGitIndexCopyWarmAfterAWalkThatSavesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	cacheDir := makeCorpusLock(t, paths)
-	first, _, err := gitRepoStateOnCopy(t.Context(), paths)
+	first, _, err := gitRepoStateOnCopy(t.Context(), paths, cacheDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestGitIndexCopyWarmAfterAWalkThatSavesNothing(t *testing.T) {
 	if _, ok := lstatRegular(marker); !ok {
 		t.Fatal("the capture that walked the seed left no walked marker")
 	}
-	second, _, err := gitRepoStateOnCopy(t.Context(), paths)
+	second, _, err := gitRepoStateOnCopy(t.Context(), paths, cacheDir)
 	if err != nil || !slices.Equal(first.Files, second.Files) {
 		t.Fatalf("second capture: files=%q err=%v, want %q", second.Files, err, first.Files)
 	}
@@ -296,7 +296,7 @@ func TestGitIndexCopyLinkedWorktree(t *testing.T) {
 	}{{wt, true}, {repo, false}} {
 		paths, _ := detectGitBoundary(tc.dir)
 		cacheDir := makeCorpusLock(t, paths)
-		state, err := gitRepoState(t.Context(), paths)
+		state, err := gitRepoState(t.Context(), paths, cacheDir)
 		if err != nil || slices.Contains(state.Files, "staged.txt") != tc.staged {
 			t.Fatalf("%s: files=%q err=%v, want staged.txt=%t", tc.dir, state.Files, err, tc.staged)
 		}

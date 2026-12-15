@@ -707,12 +707,11 @@ func requireRowsKeyModelPath(t *testing.T, root, base string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(filepath.Join(dirs[0], semanticRowsFile))
+	data, err := os.ReadFile(filepath.Join(dirs[0], semanticRowsFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := readSemanticRowsFrom(file, manifest.Rows, false)
-	_ = file.Close()
+	rows, err := parseSemanticRows(data, manifest.Rows, false)
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("rows=%d err=%v", len(rows), err)
 	}

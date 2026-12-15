@@ -409,25 +409,6 @@ func buildSemanticGeneration(
 		return err
 	}
 	workerCount := resources.cpuLimit()
-	parsers, err := startSemanticCtagsParsers(workerCount)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		for _, parser := range parsers {
-			parser.Close()
-		}
-	}()
-	tokenizers, err := takeSemanticWindowTokenizers(ctx, workerCount)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		for _, tokenizer := range tokenizers {
-			lateOnTokenizers.release(tokenizer)
-		}
-	}()
-
 	buildCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	documents, finishSource := documentSource(buildCtx)
@@ -437,9 +418,11 @@ func buildSemanticGeneration(
 	go dispatchSemanticDocuments(buildCtx, documents, jobs, dispatchDone)
 
 	var extractWait sync.WaitGroup
-	for worker, parser := range parsers {
+	for range workerCount {
 		extractWait.Go(func() {
-			extractSemanticDocuments(buildCtx, parser, tokenizers[worker], reuse, resources, jobs, extracted)
+			var tools semanticExtractTools
+			defer tools.close()
+			extractSemanticDocuments(buildCtx, &tools, reuse, resources, jobs, extracted)
 		})
 	}
 	go func() {
@@ -449,14 +432,15 @@ func buildSemanticGeneration(
 
 	batches := make(chan semanticBuildBatch)
 	encoded := make(chan semanticEncodedBatch)
-	go encodeSemanticBatches(
-		buildCtx,
-		embedder,
-		batches,
-		encoded,
-		cancel,
-		resources.withModelCallCost(embedder.SemanticCallCPUs(buildCtx)),
-	)
+	// SemanticCallCPUs waits for the model's encoder. It runs in the model
+	// goroutine, so the build reads, parses, and copies the files while the
+	// encoder builds. A test encoder took 300 ms. A build that copied the rows
+	// of 3,000 files then took 453 ms with the wait first, and 342 ms in this
+	// order.
+	go func() {
+		callCPUs := embedder.SemanticCallCPUs(buildCtx)
+		encodeSemanticBatches(buildCtx, embedder, batches, encoded, cancel, resources.withModelCallCost(callCPUs))
+	}()
 	copied := make(chan []semanticCopiedRow)
 	collected := make(chan semanticBuildOutput, 1)
 	go collectSemanticBatches(encoded, copied, dir, cancel, collected)
@@ -615,7 +599,7 @@ func buildSemanticGeneration(
 		return fmt.Errorf("semantic extraction stopped before all files completed")
 	}
 	writeStarted := time.Now()
-	err = writeSemanticGenerationFromParts(ctx, dir, source, reuse.base, rows, output.vectorsArtifact, reuse.partial)
+	err := writeSemanticGenerationFromParts(ctx, dir, source, reuse.base, rows, output.vectorsArtifact, reuse.partial)
 	if err == nil {
 		slog.Debug(
 			"Built semantic index",
@@ -630,33 +614,64 @@ func buildSemanticGeneration(
 	return err
 }
 
-// startSemanticCtagsParsers starts one ctags parser per extraction worker, all
-// at the same time. Each start waits for the first reply of its process: 18
-// starts in series took 170 ms, and at the same time 37 ms. A failed start
-// closes the parsers that started and returns the error of the first worker.
-func startSemanticCtagsParsers(count int) ([]ctags.Parser, error) {
-	parsers, err := openAll(count, func(int) (ctags.Parser, error) {
-		// TODO(https://github.com/sourcegraph/go-ctags/issues/27): go-ctags
-		// drops a tag whose reply line has 4,096 bytes or more, with no
-		// error. Such a symbol then gets no unit of its own.
-		return ctags.New(ctags.Options{Bin: os.Getenv(envCtagsCommand)})
-	}, ctags.Parser.Close)
-	if err != nil {
-		return nil, fmt.Errorf("start semantic ctags worker: %w", err)
-	}
-	return parsers, nil
+// semanticExtractTools are the ctags parser and the window tokenizer of one
+// extraction worker. A worker starts them at the first file that it parses. A
+// file whose rows a live generation holds needs neither, so a build of a few
+// changed files starts few tools. The workers that get files at the same time
+// start their tools at the same time.
+//
+// A timer in a new process measured the vector build with a stub model, on a
+// host with 18 CPUs. There, the start of 18 ctags parsers and 17 new
+// tokenizers took 240 to 324 ms. The build of one file took 645 ms when each
+// worker started its tools first, and 51 ms with this rule. These are medians
+// of 8 interleaved runs, at a host load of 78 to 80 (p<0.001). A search
+// after an edit of one file (256-file Git fixture) showed no change at its
+// noise: 2.0 s against 2.1 s, ±30 %. These are medians of 12 interleaved
+// runs, at a load of 89 to 94 (p=0.59). There, the build of the edited file
+// also waits for the encoder of the query.
+type semanticExtractTools struct {
+	parser    ctags.Parser
+	tokenizer *lateOnTokenizer
 }
 
-// takeSemanticWindowTokenizers takes one tokenizer per extraction worker for
-// the window split, building the missing ones at the same time.
-func takeSemanticWindowTokenizers(ctx context.Context, count int) ([]*lateOnTokenizer, error) {
-	tokenizers, err := openAll(count, func(int) (*lateOnTokenizer, error) {
-		return lateOnTokenizers.take(ctx)
-	}, lateOnTokenizers.release)
-	if err != nil {
-		return nil, fmt.Errorf("start semantic window tokenizer: %w", err)
+// start starts the tools that are not started yet. The ctags start waits for
+// the first reply of its process, so it runs beside the tokenizer take.
+func (tools *semanticExtractTools) start(ctx context.Context) error {
+	var parserErr error
+	var started sync.WaitGroup
+	if tools.parser == nil {
+		started.Go(func() {
+			// TODO(https://github.com/sourcegraph/go-ctags/issues/27): go-ctags
+			// drops a tag whose reply line has 4,096 bytes or more, with no
+			// error. Such a symbol then gets no unit of its own.
+			parser, err := ctags.New(ctags.Options{Bin: os.Getenv(envCtagsCommand)})
+			if err != nil {
+				parserErr = err
+				return
+			}
+			tools.parser = parser
+		})
 	}
-	return tokenizers, nil
+	var tokenizerErr error
+	if tools.tokenizer == nil {
+		tools.tokenizer, tokenizerErr = lateOnTokenizers.take(ctx)
+	}
+	started.Wait()
+	if parserErr != nil {
+		return fmt.Errorf("start semantic ctags worker: %w", parserErr)
+	}
+	if tokenizerErr != nil {
+		return fmt.Errorf("start semantic window tokenizer: %w", tokenizerErr)
+	}
+	return nil
+}
+
+// close stops the parser and returns the tokenizer to the pool.
+func (tools *semanticExtractTools) close() {
+	if tools.parser != nil {
+		tools.parser.Close()
+	}
+	lateOnTokenizers.release(tools.tokenizer)
 }
 
 // dispatchSemanticDocuments numbers the documents in source order and sends
@@ -691,14 +706,14 @@ func dispatchSemanticDocuments(
 	done <- sequence
 }
 
-// extractSemanticDocuments parses and windows the files of jobs and sends
-// each to results. It does not cancel ctx on an error: the build loop gets
-// the error first and cancels the build. A cancel here would race the send,
-// and the build would lose its first error.
+// extractSemanticDocuments parses and windows the files of jobs with tools and
+// sends each to results. It starts tools at the first file that it parses. It
+// does not cancel ctx on an error: the build loop gets the error first and
+// cancels the build. A cancel here would race the send, and the build would
+// lose its first error.
 func extractSemanticDocuments(
 	ctx context.Context,
-	parser ctags.Parser,
-	tokenizer *lateOnTokenizer,
+	tools *semanticExtractTools,
 	reuse *semanticReuseIndex,
 	resources searchResources,
 	jobs <-chan semanticSourceDocument,
@@ -721,10 +736,12 @@ func extractSemanticDocuments(
 			// A file that a live generation holds under the same path tail
 			// and content copies its rows with no parse and no tokenization.
 			if units, reused = reuse.fileRows(document.name, contentID); !reused {
-				entries, parseErr := parser.Parse(document.name, document.content)
-				units = extractSemanticUnitsWithID(document.name, document.content, contentID, entries, parseErr)
-				if len(units) > 0 {
-					units, packErr = windowSemanticUnits(ctx, tokenizer, units, reuse.base)
+				if packErr = tools.start(ctx); packErr == nil {
+					entries, parseErr := tools.parser.Parse(document.name, document.content)
+					units = extractSemanticUnitsWithID(document.name, document.content, contentID, entries, parseErr)
+				}
+				if packErr == nil && len(units) > 0 {
+					units, packErr = windowSemanticUnits(ctx, tools.tokenizer, units, reuse.base)
 				}
 				if packErr == nil {
 					reuse.markReused(units)

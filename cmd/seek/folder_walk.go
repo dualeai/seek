@@ -59,15 +59,16 @@ func warnUnreadableFolders(plan node) {
 		"root", plan.displayRoot, "folders", plan.folder.value.unreadable, "first", plan.folder.value.firstUnreadable)
 }
 
-// captureFolderNode walks a folder node once for the graph expansion. It
-// returns the capture and the Git roots below the node.
-func captureFolderNode(ctx context.Context, plan node) (*folderCapture, []gitPaths, error) {
-	found := &folderBoundaries{skipDirs: make(map[string]struct{})}
+// captureFolderNode walks a folder node once for the graph expansion and
+// returns the capture. It passes each Git root below the node to gitRoot as
+// soon as the walk finds it (folderBoundaries).
+func captureFolderNode(ctx context.Context, plan node, gitRoot func(gitPaths)) (*folderCapture, error) {
+	found := &folderBoundaries{skipDirs: make(map[string]struct{}), gitRoot: gitRoot}
 	walk, err := walkFolderNode(ctx, plan, true, found)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return &folderCapture{capture: capture[folderWalk]{value: walk}, skipDirs: found.skipDirs}, found.gitRoots, nil
+	return &folderCapture{capture: capture[folderWalk]{value: walk}, skipDirs: found.skipDirs}, nil
 }
 
 // folderSkipDirs returns the directories that the walk of plan does not enter.

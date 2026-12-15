@@ -18,7 +18,6 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/query"
-	"golang.org/x/sync/errgroup"
 	"log/slog"
 	"path/filepath"
 )
@@ -303,27 +302,12 @@ func closeShards(searchers []zoekt.Searcher) {
 	}
 }
 
-// openEach runs open for every index at the same time (one item runs with no
-// goroutine) and returns each value and each error.
-func openEach[T any](n int, open func(int) (T, error)) ([]T, []error) {
+// openAll runs open for every index at the same time (runEach). When any open
+// fails, it releases every opened value and returns the first error by index.
+func openAll[T any](n int, open func(int) (T, error), release func(T)) ([]T, error) {
 	values := make([]T, n)
 	errs := make([]error, n)
-	if n == 1 {
-		values[0], errs[0] = open(0)
-		return values, errs
-	}
-	var wait sync.WaitGroup
-	for index := range n {
-		wait.Go(func() { values[index], errs[index] = open(index) })
-	}
-	wait.Wait()
-	return values, errs
-}
-
-// openAll is openEach that releases every opened value and returns the first
-// error by index when any open fails.
-func openAll[T any](n int, open func(int) (T, error), release func(T)) ([]T, error) {
-	values, errs := openEach(n, open)
+	runEach(n, callWork, func(index int) { values[index], errs[index] = open(index) })
 	for _, err := range errs {
 		if err == nil {
 			continue
@@ -356,19 +340,11 @@ func bm25ShardParts(ctx context.Context, searchers []zoekt.Searcher, paths []str
 	// The paths are one node's shards, in its index directory.
 	record := readShardStatsRecord(filepath.Dir(paths[0]))
 	shards := make([]shardLengthStats, len(paths))
-	var group errgroup.Group
-	group.SetLimit(runtime.GOMAXPROCS(0))
-	for index, path := range paths {
-		group.Go(func() error {
-			stats, err := record.stats(ctx, path, searchers[index])
-			if err != nil {
-				return err
-			}
-			shards[index] = stats
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
+	errs := make([]error, len(paths))
+	runEach(len(paths), hostWork, func(index int) {
+		shards[index], errs[index] = record.stats(ctx, paths[index], searchers[index])
+	})
+	if err := errors.Join(errs...); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -463,26 +439,15 @@ func searchLoadedShards(
 		roundScores(r.Files)
 		return r.Files, nil
 	}
-	// The shard searches run on GOMAXPROCS goroutines. shardMax gives a
-	// corpus of many GiB hundreds of shards, and parallel searches make the
-	// query cost the maximum of the shards, not their sum. One shard needs no
-	// goroutine. Every shard search runs to its end, and the first failed
-	// shard in order gives the error.
+	// The shard searches run at the same time, at most GOMAXPROCS at once
+	// (runEach, hostWork). A corpus of many GiB has hundreds of shards
+	// (shardMax). With such a corpus, the query costs at least the sum of the
+	// shard searches divided by GOMAXPROCS, and at least the slowest shard.
+	// Every shard search runs to its end, and the first failed shard in order
+	// gives the error.
 	results := make([][]zoekt.FileMatch, len(searchers))
 	errs := make([]error, len(searchers))
-	if len(searchers) == 1 {
-		results[0], errs[0] = searchShard(0)
-	} else {
-		var group errgroup.Group
-		group.SetLimit(runtime.GOMAXPROCS(0))
-		for i := range searchers {
-			group.Go(func() error {
-				results[i], errs[i] = searchShard(i)
-				return nil
-			})
-		}
-		_ = group.Wait()
-	}
+	runEach(len(searchers), hostWork, func(i int) { results[i], errs[i] = searchShard(i) })
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}

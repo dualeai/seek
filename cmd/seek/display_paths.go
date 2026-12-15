@@ -31,36 +31,28 @@ type displayOperands struct {
 	// root's path below the folder. That path is "" for the folder itself
 	// (headersArePaths).
 	typedAsPath map[string]bool
+	// files holds the canonical path (canonicalCorpusPath) of each operand
+	// that is a regular file, with the case the user typed, in operand order.
+	// warnUnindexedFileOperands reads it.
+	files []string
 }
 
-// newDisplayOperands resolves the path operands. The caller gives "." when
-// the user gave no path. It skips an operand with no absolute path.
-func newDisplayOperands(operands []string) displayOperands {
-	resolved := displayOperands{
-		byRoot:      make(map[string]displayOperand, len(operands)),
-		typedAsPath: make(map[string]bool, len(operands)),
-	}
-	for _, operand := range operands {
-		abs, err := filepath.Abs(operand)
-		if err != nil {
-			continue
-		}
-		// Every root takes its on-disk case, as the node roots do, so a
-		// wrong-case operand or cwd still gives relative headers.
-		root := onDiskPath(canonicalCorpusPath(abs))
-		typed := filepath.Clean(operand)
-		if typed == "." {
-			typed = ""
-		}
-		resolved.add(displayOperand{typed: typed, root: root})
-	}
-	return resolved
-}
-
-// add puts the operand in both maps. It updates the entry of the root and of
-// each folder above it, so its cost grows only with the folder depth.
+// add puts the path operand, with its canonical root, in both maps. The
+// operand resolver calls it for each operand that has an absolute path, in
+// the order of the operands. The root has its on-disk case, as the node roots
+// do, so a wrong-case operand or cwd still gives relative headers. add makes
+// the maps at the first call. It updates the entry of the root and of each
+// folder above it, so its cost grows only with the folder depth.
 // headersArePaths then reads the answer for a node from one entry.
-func (operands displayOperands) add(operand displayOperand) {
+func (operands *displayOperands) add(path, root string) {
+	if operands.byRoot == nil {
+		operands.byRoot = map[string]displayOperand{}
+		operands.typedAsPath = map[string]bool{}
+	}
+	operand := displayOperand{typed: filepath.Clean(path), root: root}
+	if operand.typed == "." {
+		operand.typed = ""
+	}
 	if _, ok := operands.byRoot[operand.root]; !ok {
 		operands.byRoot[operand.root] = operand
 	}
@@ -110,7 +102,7 @@ func (operands displayOperands) header(abs string) string {
 //     ("." at the root).
 //   - No operand above the root is the deepest one that holds it.
 //
-// Each node calls it. It reads the maps that newDisplayOperands built once,
+// Each node calls it. It reads the maps that the operand resolver built once,
 // so its cost does not grow with the operand count.
 func (operands displayOperands) headersArePaths(root string) bool {
 	root = filepath.Clean(root)

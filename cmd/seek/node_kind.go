@@ -11,9 +11,12 @@ type nodeKind interface {
 	// last complete index (corpusStale).
 	prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error)
 	// estimate gives the cache bytes of the node's next generation and
-	// whether the search can rebuild it (cache_budget.go). Without probe it
-	// can report a rebuild that the probe pass rules out.
-	estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error)
+	// whether the search can rebuild it (cache_budget.go). A node that does
+	// not rebuild gives 0 bytes: the caller counts its ledger size. It calls
+	// rebuilding as soon as it knows that the node rebuilds, before it counts
+	// the bytes. Without probe it can report a rebuild that the probe pass
+	// rules out.
+	estimate(ctx context.Context, plan node, q *budgetQuery, probe bool, rebuilding func()) (bytes int64, rebuild bool, err error)
 }
 
 // gitNode is the kind of a Git work tree.
