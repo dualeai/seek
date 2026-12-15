@@ -7,12 +7,12 @@ import (
 	"syscall"
 )
 
-// kernelLockWait blocks in flock(2) in its own goroutine. A signal does not
-// end a blocked flock: Go installs its handlers with SA_RESTART. So when wait
-// ends it returns at once and leaves the goroutine in the kernel; when that
-// call returns, a cleanup goroutine releases a lock that it got and closes f.
-// Linux wakes every shared waiter that a release frees, and one exclusive
-// waiter at a time.
+// kernelLockWait blocks in flock(2) in its own goroutine. A signal does not end
+// a blocked flock: Go installs its handlers with SA_RESTART. So when wait ends
+// it returns at once and leaves the goroutine in the kernel. When that call
+// returns, a cleanup goroutine releases a lock that it got and closes f. Linux
+// wakes every shared waiter that a release frees, and one exclusive waiter at a
+// time.
 func kernelLockWait(wait context.Context, f *os.File, mode lockMode) error {
 	done := make(chan error, 1)
 	go func() {

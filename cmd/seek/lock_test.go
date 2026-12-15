@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -438,6 +441,66 @@ func TestFirstInterruptEndsABuildSlotWait(t *testing.T) {
 	if !ended || !errors.Is(err, errLockWaitEnded) || !waits.ended.Load() {
 		t.Fatalf("slot wait at an interrupt: ended=%v err=%v marked=%v, want errLockWaitEnded", ended, err, waits.ended.Load())
 	}
+}
+
+// TestKernelWaitWakesAtHolderDeath starts a process that holds the build
+// lock, waits for that lock, and kills the holder with SIGKILL at the wait.
+// The kernel releases a flock when its holder dies, and the wait returns with
+// the lock. The kernel wait has no safety wake in this test, so only the
+// release can end it.
+func TestKernelWaitWakesAtHolderDeath(t *testing.T) {
+	noKernelWaitSafetyWake(t)
+	dir := t.TempDir()
+	holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLockHolderHelper$")
+	holder.Env = append(os.Environ(), lockHolderHelperEnv+"="+dir)
+	stdin, err := holder.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := holder.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = holder.Wait()
+	}()
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); strings.TrimSpace(line) != "held" {
+		t.Fatalf("holder process: %q %v", line, err)
+	}
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, dir, lockExclusive)
+	go func() {
+		select {
+		case <-waiting:
+			_ = holder.Process.Kill() // SIGKILL: the holder runs no code at its end
+		case <-t.Context().Done():
+		}
+	}()
+	hold, _, err := buildLock.wait(t.Context(), dir, lockExclusive)
+	if err != nil {
+		t.Fatalf("wait for the lock of a killed holder: %v", err)
+	}
+	hold.release()
+}
+
+// TestLockHolderHelper is the child process of
+// TestKernelWaitWakesAtHolderDeath. It takes the build lock of the folder in
+// lockHolderHelperEnv, writes "held", and keeps the lock until it dies.
+func TestLockHolderHelper(t *testing.T) {
+	dir := os.Getenv(lockHolderHelperEnv)
+	if dir == "" {
+		t.Skip("the child process of TestKernelWaitWakesAtHolderDeath")
+	}
+	if _, ok, err := buildLock.try(dir, lockExclusive); err != nil || !ok {
+		fmt.Println("lock:", ok, err)
+		os.Exit(1)
+	}
+	fmt.Println("held")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	os.Exit(0)
 }
 
 // TestCommandEndEndsAWaitUnderWithoutCancel waits for a held build lock with

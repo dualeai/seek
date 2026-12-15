@@ -211,6 +211,30 @@ func newPartialClone(t *testing.T, extra ...string) string {
 	return clone
 }
 
+// TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs sums the committed
+// blobs of a partial clone that lacks one blob. ls-tree -l prints "BAD" as
+// the size of that blob, and the sum counts it 0, with and without the probe.
+// The estimate writes no missing-blob warning: the build writes it, with the
+// count of its own read.
+func TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs(t *testing.T) {
+	requireTools(t)
+	clone := newPartialClone(t)
+	head := gitOutputIn(t, clone, "rev-parse", "HEAD")
+	want := int64(len("zqpartialmarker kept\n"))
+	logs := captureTestLogs(t, slog.LevelWarn)
+	for _, probe := range []bool{false, true} {
+		got, err := committedContentBytes(t.Context(), gitPaths{RepoDir: clone}, head, probe)
+		if err != nil || got != want {
+			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
+		}
+	}
+	for _, record := range logs.Records() {
+		if strings.Contains(record.Message, "missing locally") {
+			t.Errorf("the estimate wrote the missing-blob warning: %q", record.Message)
+		}
+	}
+}
+
 // assertOneMissingBlobWarning fails the test unless logs hold exactly one
 // missing-object warning.
 func assertOneMissingBlobWarning(t *testing.T, logs *testLogRecorder) {

@@ -340,8 +340,8 @@ func TestGC_StreamingDefault_RendersBeforeLaterCorporaProcessed(t *testing.T) {
 	seedCorpus(t, root, first, stale)
 	lastDir := seedCorpus(t, root, last, stale)
 
-	// An orphan tmp manifest in the last corpus (hash order):
-	// sweepCorpusOrphans deletes it when runGC processes that corpus.
+	// An orphan tmp manifest in the last corpus (hash order): sweepCorpus
+	// deletes it when runGC processes that corpus.
 	marker := filepath.Join(lastDir, folderManifestFileName+cacheTempInfix+"1")
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatalf("write marker: %v", err)

@@ -19,6 +19,11 @@ const lateOnExtractHelperEnv = "SEEK_TEST_RERANK_EXTRACT"
 // Linux, but TestMain reads it on every target.
 const leaseHolderHelperEnv = "SEEK_TEST_LEASE_HOLDER"
 
+// lockHolderHelperEnv marks a child process of
+// TestKernelWaitWakesAtHolderDeath: TestLockHolderHelper takes the build lock
+// of the folder whose path is the value.
+const lockHolderHelperEnv = "SEEK_TEST_LOCK_HOLDER"
+
 // TestMain runs the tests with no log output and with a new SEEK_CACHE_DIR,
 // which it removes at the end. A test cannot then read or change the cache of
 // the user.
@@ -28,7 +33,7 @@ func TestMain(m *testing.M) {
 	// would stay on disk. It uses the cache of its parent or none.
 	if os.Getenv(cliProcessHelperEnv) == cliProcessTestMarker ||
 		os.Getenv(lateOnExtractHelperEnv) == "1" || os.Getenv(shardScanEnv) != "" ||
-		os.Getenv(leaseHolderHelperEnv) != "" {
+		os.Getenv(leaseHolderHelperEnv) != "" || os.Getenv(lockHolderHelperEnv) != "" {
 		os.Exit(m.Run())
 	}
 	cacheDir, err := os.MkdirTemp("", "seek-test-cache-*")

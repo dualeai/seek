@@ -14,7 +14,7 @@ const (
 	// last build put in the "uncommitted" Zoekt repo. Each entry binds a path
 	// to its working-tree identity. So the next build finds the added,
 	// changed, and removed files without a full rebuild of the shard family.
-	uncommittedManifestFileName = ".uncommitted-manifest-v1"
+	uncommittedManifestFileName = ".uncommitted-manifest"
 	uncommittedManifestVersion  = 4
 	// maxUncommittedDeltaShards is the most shards that the uncommitted family
 	// can hold above its last full build (uncommittedManifest.BaseShards) when

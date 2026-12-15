@@ -748,13 +748,13 @@ func warnSkippedNode(ctx context.Context, root string, err error) {
 }
 
 // commandWarnings holds the warnings that one command already wrote, by kind
-// and by the file identity of a root, so two spellings of one folder are one
+// and by the file identity of a root. So two spellings of one folder are one
 // key. The operand resolver, the walks, the node search, and the lexical and
 // semantic builds can meet one failure, and it gets one warning.
 //
 // Per-command facts live in context values that the command sets before any
-// node goroutine starts; per-process pure facts are sync.OnceValue(s) or
-// commandMemo; a model fact belongs to the model value.
+// node goroutine starts. Per-process pure facts are sync.OnceValue(s) or
+// commandMemo. A model fact belongs to the model value.
 type commandWarnings struct {
 	mu   sync.Mutex
 	seen map[[2]string]struct{}

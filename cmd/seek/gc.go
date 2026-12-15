@@ -9,21 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
 
 const (
-	// Files and folders of the cache root. gcTrashDir is in the corpora
-	// folder.
+	// gcStampFile is the stamp of the last GC in the cache root. Its mtime
+	// throttles the next opportunistic run.
 	gcStampFile = ".last-gc"
-	corporaDir  = "corpora"
-	rerankerDir = "reranker"
-	gcTrashDir  = ".trash"
-	// corpusIndexDir is the folder of a corpus that holds its shards and
-	// semantic generations (node.indexDir).
-	corpusIndexDir = "index"
 
 	// usedFile is the marker of one corpus. Its mtime records the last
 	// access, because most file systems mount with noatime or relatime, which
@@ -33,21 +26,10 @@ const (
 	// gcRunTimeout bounds the automatic GC after a command, so the command
 	// ends soon after its output (fireOpportunisticGC).
 	gcRunTimeout = 5 * time.Second
-	// providerArtifactMaxAge is the age at which GC removes a compiled
-	// accelerator model that no search used, and the runtime directory of
-	// another Seek version. The cache budget does not cover them.
-	providerArtifactMaxAge = 14 * 24 * time.Hour
-	// providerArtifactUsedFile records the last time a process wanted a
-	// compiled accelerator model. The collector measures the age of the model
-	// from it, as it measures the age of a corpus from usedFile. The
-	// accelerated provider writes it (touchProviderArtifactUse). The name is
-	// here because the collector compiles on every target, and the provider
-	// code only where an accelerator exists.
-	providerArtifactUsedFile = ".used"
 
 	gcLocalCacheHint = "File locks there can fail to exclude other hosts that share the cache. " +
 		"Set SEEK_CACHE_DIR to a local directory. " +
-		"On Linux, you can instead unset SEEK_CACHE_DIR and set XDG_CACHE_HOME."
+		"On Linux, you can instead unset SEEK_CACHE_DIR and set XDG_CACHE_HOME"
 )
 
 // corpusDirEntry is one eviction candidate: a corpus directory
@@ -180,18 +162,22 @@ func runOpportunisticGC(ctx context.Context) {
 //  2. the NFS check: GC does not run on a network file system
 //  3. the global gc.lock: when another GC holds it, skip (and tell a
 //     streaming caller)
-//  4. empty the trash that an earlier run left
-//  5. list the corpora in hash order, so the sweep order is fixed
-//  6. plan the eviction (planCorpusEviction): every corpus with --all, else
-//     the least recently used corpora while the cache is over its budget
-//  7. streaming with --sort=age|size: sweep, measure all rows, sort, then
+//  4. make and empty the trash (openTrash)
+//  5. remove the paths that the allow-list does not hold (seekCacheTree),
+//     the corpus folders aside
+//  6. list the corpora in hash order, so the sweep order is fixed
+//  7. plan the eviction (planCorpusEviction): every corpus with --all, else
+//     the least recently used corpora while the cache is over its budget;
+//     and every corpus of another layout (planOtherLayouts)
+//  8. streaming with --sort=age|size: sweep, measure all rows, sort, then
 //     evict and render in table order (see the comment of that branch for a
 //     cancel). The default name order and the silent path make one pass per
 //     entry: sweep, measure (streaming only), and evict. Rows stream as they
-//     come.
-//  8. evict the unit-store segments of the plan, then sweep aged compiled
-//     accelerator models and the old runtimes of other versions
-//  9. stamp .last-gc to throttle the next opportunistic run
+//     come. The sweep (sweepCorpus) is for a corpus of this layout that the
+//     plan keeps.
+//  9. evict the unit-store segments of the plan
+//  10. print the count of unused paths (streaming)
+//  11. stamp .last-gc to throttle the next opportunistic run
 func runGC(ctx context.Context, opts gcOptions) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
@@ -238,18 +224,32 @@ func runGC(ctx context.Context, opts gcOptions) {
 	}
 	defer gc.release()
 
-	corporaPath := filepath.Join(cacheRoot, corporaDir)
-	trashPath := filepath.Join(corporaPath, gcTrashDir)
-	if err := os.MkdirAll(trashPath, 0o755); err != nil {
+	trashPath, err := openTrash(cacheRoot)
+	if err != nil {
 		slog.Warn("GC cannot make the trash folder", "error", err)
 		return
 	}
 
-	// Every run empties the trash, so an entry that an earlier run could not
-	// remove goes now.
-	drainTrash(trashPath)
+	// The allow-list sweep comes before the eviction plan, so the space that
+	// it frees counts as free space for the budget. It leaves the corpus
+	// folders to the loop below.
+	now := time.Now()
+	streaming := opts.writer != nil
+	unusedCount, unusedBytes := 0, int64(0)
+	sweepCacheDir(ctx, cacheRoot, seekCacheTree(cacheRoot), now, func(path string) {
+		var size int64
+		if streaming {
+			size = corpusDirSize(path)
+		}
+		if err := os.RemoveAll(path); err != nil {
+			slog.Debug("GC cannot remove an unused path", "path", path, "error", err)
+			return
+		}
+		unusedCount++
+		unusedBytes += size
+	})
 
-	entries, err := enumerateCorpusDirs(corporaPath)
+	entries, err := enumerateCorpusDirs(cacheCorporaDir(cacheRoot))
 	if err != nil {
 		slog.Warn("GC cannot list the corpora", "error", err)
 		// Update the stamp all the same, to throttle the next run.
@@ -257,12 +257,11 @@ func runGC(ctx context.Context, opts gcOptions) {
 		return
 	}
 
-	now := time.Now()
 	evict, units, err := planCorpusEviction(cacheRoot, entries, opts.evictAll, nil, true)
 	if err != nil {
 		slog.Warn("GC cannot compute the cache budget", "error", err)
 	}
-	streaming := opts.writer != nil
+	evict = planOtherLayouts(entries, evict)
 	if streaming {
 		printGCTableBanner(opts.writer, cacheRoot, len(entries))
 	}
@@ -275,14 +274,16 @@ func runGC(ctx context.Context, opts gcOptions) {
 		// the sort, so a canceled run evicts a part that depends on the sort.
 		// A cancel during the measurement evicts nothing (run again with
 		// --force). With --sort=age, a corpus with no .used marker takes the
-		// time of its directory, read before the sweep. The sweep of temporary
-		// files moves that time when it removes a file, so a later run can
-		// show such a corpus as young.
+		// time of its directory, read before the sweep. The sweep can move
+		// that time (a lock file, a moved entry), so a later run can show
+		// such a corpus as young.
 		for _, e := range entries {
 			if ctx.Err() != nil {
 				break
 			}
-			sweepCorpusOrphans(e, now)
+			if !evict[e.name] {
+				sweepCorpus(ctx, e, trashPath, now)
+			}
 		}
 		rows := buildGCRows(ctx, entries)
 		sortGCRows(rows, opts.sortKey)
@@ -301,7 +302,9 @@ func runGC(ctx context.Context, opts gcOptions) {
 			if ctx.Err() != nil {
 				break
 			}
-			sweepCorpusOrphans(e, now)
+			if !evict[e.name] {
+				sweepCorpus(ctx, e, trashPath, now)
+			}
 			if streaming {
 				r := measureGCRow(e)
 				emitGCRow(opts.writer, stats, r, now, evictIfPlanned(e, trashPath, evict))
@@ -319,126 +322,24 @@ func runGC(ctx context.Context, opts gcOptions) {
 		// run saw.
 		stats.summary(opts.writer, "evicted")
 	}
-
-	// Compiled accelerator models and old runtimes come last. Corpus eviction
-	// reclaims more and is the collection's main job, so it takes the time
-	// budget first.
-	before := time.Now().Add(-providerArtifactAge(opts.evictAll))
-	sweepAgedProviderArtifacts(ctx, opts.writer, cacheRoot, before)
-	sweepRetiredRuntimes(ctx, opts.writer, cacheRoot, before)
+	if streaming && unusedCount > 0 {
+		_, _ = fmt.Fprintf(opts.writer, "unused files removed: %d (%s)\n", unusedCount, humanBytes(unusedBytes))
+	}
 
 	// Update the stamp last, also after a partial failure. Else a lasting
 	// error would make GC run again on each run of Seek.
 	touchStamp(cacheRoot)
 }
 
-// sweepRetiredRuntimes removes the native runtimes of other Seek versions.
-// These are ONNX Runtime under reranker/<version>/<sha256>, USearch under
-// semantic/usearch/<key>, and NumKong under semantic/numkong/<key>. The
-// runtimes of this binary stay. A runtime goes when its directory is older
-// than the age bound (retiredRuntimes), and its next use installs it again.
-// Each runtime gets a new name first, so no process finds it half removed.
-func sweepRetiredRuntimes(ctx context.Context, writer io.Writer, cacheRoot string, before time.Time) {
-	retireRuntimes(ctx, writer, cacheRoot, before, retiredRuntimes(cacheRoot, before))
-}
-
-// retireRuntimes removes the listed runtimes and prints a count. It reads each
-// age again, because a process can use a runtime after the list. A version
-// directory goes with its last runtime, and an old empty one goes too.
-func retireRuntimes(ctx context.Context, writer io.Writer, cacheRoot string, before time.Time, due []string) {
-	rerankerRoot := filepath.Join(cacheRoot, rerankerDir)
-	aged := func(path string) bool {
-		info, err := os.Stat(path)
-		return err == nil && info.ModTime().Before(before)
-	}
-	// The removal gives the version directory a new time, so a later age test
-	// would keep it: remove it now. Remove fails on a version directory that
-	// still holds a runtime.
-	removeVersionDir := func(path string) {
-		if parent := filepath.Dir(path); filepath.Dir(parent) == rerankerRoot {
-			_ = os.Remove(parent)
-		}
-	}
-	if !discardAgedDirs(ctx, writer, "retired runtimes", due, aged, removeVersionDir) {
-		return
-	}
-	// An old empty version directory is the leftover of a cut sweep.
-	entries, _ := os.ReadDir(rerankerRoot)
-	for _, entry := range entries {
-		if isRuntimeVersionDir(entry) && runtimeAged(entry, before) {
-			_ = os.Remove(filepath.Join(rerankerRoot, entry.Name()))
-		}
-	}
-}
-
-// retiredRuntimes lists the runtime directories of other Seek versions that
-// are older than the age bound, and the leftovers of a cut sweep. The age of
-// a directory is its modification time: its install, or for versions that
-// touch it (touchRuntimeUse), its last use. With no runtime bundle of its
-// own, it lists no ONNX Runtime.
-func retiredRuntimes(cacheRoot string, before time.Time) []string {
-	usearchRoot := filepath.Join(cacheRoot, "semantic", "usearch")
-	due := agedRuntimeDirs(usearchRoot, filepath.Join(usearchRoot, semanticUSearchAssetKey()), before)
-	numkongRoot := filepath.Join(cacheRoot, "semantic", "numkong")
-	due = append(due, agedRuntimeDirs(numkongRoot, filepath.Join(numkongRoot, semanticNumKongAssetKey()), before)...)
-	bundle, err := lateOnRuntimeForPlatform()
-	if err != nil {
-		return due
-	}
-	rerankerRoot := filepath.Join(cacheRoot, rerankerDir)
-	current := lateOnRuntimeDir(cacheRoot, bundle)
-	entries, _ := os.ReadDir(rerankerRoot)
-	for _, entry := range entries {
-		// Take only the reranker/<version> directories, and each runtime in
-		// one by its own age: reranker/coreml and other provider caches keep
-		// their own rules.
-		if isRuntimeVersionDir(entry) {
-			due = append(due, agedRuntimeDirs(filepath.Join(rerankerRoot, entry.Name()), current, before)...)
-		}
-	}
-	return due
-}
-
-// agedRuntimeDirs lists the directories in root, other than keep, that are
-// older than the age bound or a cut sweep's leftover.
-func agedRuntimeDirs(root, keep string, before time.Time) []string {
-	entries, _ := os.ReadDir(root)
-	var due []string
-	for _, entry := range entries {
-		path := filepath.Join(root, entry.Name())
-		if entry.IsDir() && path != keep && runtimeAged(entry, before) {
-			due = append(due, path)
-		}
-	}
-	return due
-}
-
-// isRuntimeVersionDir reports a reranker/<version> directory: its name starts
-// with a digit.
-func isRuntimeVersionDir(entry os.DirEntry) bool {
-	return entry.IsDir() && entry.Name()[0] >= '0' && entry.Name()[0] <= '9'
-}
-
-// runtimeAged reports a runtime directory older than the age bound (before),
-// or one that a cut sweep renamed aside.
-func runtimeAged(entry os.DirEntry, before time.Time) bool {
-	if strings.HasPrefix(entry.Name(), providerArtifactDiscardPrefix) {
-		return true
-	}
-	info, err := entry.Info()
-	return err == nil && info.ModTime().Before(before)
-}
-
-// touchRuntimeUse marks a runtime directory as used now, the age that
-// sweepRetiredRuntimes reads.
-func touchRuntimeUse(dir string) {
-	now := time.Now()
-	_ = os.Chtimes(dir, now, now)
-}
-
 // touchStamp updates the .last-gc modification time (touchCacheMarker).
 func touchStamp(cacheRoot string) {
 	_ = touchCacheMarker(filepath.Join(cacheRoot, gcStampFile))
+}
+
+// warnNetworkCache writes the one warning of a cache on a network file
+// system: the GC kind what ("auto-GC" or "gc") does not run there.
+func warnNetworkCache(cacheRoot, what string) {
+	slog.Warn("Seek cache is on a network file system; "+what+" disabled. "+gcLocalCacheHint, "path", cacheRoot)
 }
 
 // warnNFSOnce logs a warning the first time GC finds the cache on a network
@@ -447,23 +348,11 @@ func touchStamp(cacheRoot string) {
 func warnNFSOnce(cacheRoot string) {
 	stampPath := filepath.Join(cacheRoot, gcStampFile)
 	if _, err := os.Stat(stampPath); errors.Is(err, fs.ErrNotExist) {
-		slog.Warn(
-			"Seek cache is on a network file system; auto-GC disabled. "+gcLocalCacheHint,
-			"path", cacheRoot,
-		)
+		warnNetworkCache(cacheRoot, "auto-GC")
 		touchStamp(cacheRoot)
 		return
 	}
 	slog.Debug("Skipped the GC: the cache is on a network file system", "path", cacheRoot)
-}
-
-// providerArtifactAge is the age after which GC collects a compiled model or
-// another version's runtime: zero with --all.
-func providerArtifactAge(all bool) time.Duration {
-	if all {
-		return 0
-	}
-	return providerArtifactMaxAge
 }
 
 // gcIntervalFromEnv returns the interval of SEEK_GC_INTERVAL, or
@@ -502,214 +391,6 @@ func shouldRunGC(cacheRoot string, interval time.Duration) bool {
 		return true
 	}
 	return time.Since(st.ModTime()) >= interval
-}
-
-// buildTmpMaxAge is the age after which a temporary build directory is a
-// leftover of a builder that crashed. A live builder writes shards all the
-// time, so the mtime of its directory stays well within this bound, also for
-// a large cold build.
-const buildTmpMaxAge = time.Hour
-
-// providerArtifactDiscardPrefix marks a compiled model or runtime that a sweep
-// is removing. A removal in place is not atomic. A cut removal changes the
-// directory's modification time, so the age test sees the directory as new.
-// It also leaves a broken compiled model or runtime where Seek expects a whole
-// one. A rename first marks the leftover, so a later sweep removes it at any
-// age, as drainTrash retries a partly evicted corpus.
-const providerArtifactDiscardPrefix = ".discarding-"
-
-// sweepAgedProviderArtifacts removes compiled accelerator models that no search
-// used recently. Their cache key holds the operating system build. So each
-// system update leaves the previous directory unused, and each one holds tens
-// of megabytes.
-//
-// The removal of a model that is still in use costs a new compile. It also
-// costs a new provider check, because the verdict file is in the same
-// directory. So the age comes from the access marker that a search updates. The
-// directory's own time does not change after the compile.
-//
-// It reports what it reclaimed to writer, so a live collection says the same
-// thing its plan did. A nil writer stays silent, which is the opportunistic
-// path.
-//
-// Callers reach this only from runGC. The dry-run path returns before runGC, so
-// this never runs for a plan.
-func sweepAgedProviderArtifacts(ctx context.Context, writer io.Writer, cacheRoot string, before time.Time) {
-	// Read the access marker again before the rename. The list and the removal
-	// are not one step, and a search that started in between uses the model.
-	unused := func(path string) bool {
-		info, err := os.Stat(filepath.Join(path, providerArtifactUsedFile))
-		return err != nil || info.ModTime().Before(before)
-	}
-	discardAgedDirs(ctx, writer, "compiled model files", agedProviderArtifacts(ctx, cacheRoot, before), unused, nil)
-}
-
-// providerArtifactRoot is the cache folder of the compiled accelerator models:
-// reranker/coreml/<format>/<key>. It is here because the collector compiles on
-// every target, and the provider code only where an accelerator exists.
-func providerArtifactRoot(cacheRoot string) string {
-	return filepath.Join(cacheRoot, rerankerDir, "coreml")
-}
-
-// agedProviderArtifacts lists the compiled models a collection would remove,
-// so the live sweep and `--dry-run` agree on what is due. An entry a previous
-// sweep left marked is always due, whatever its age.
-func agedProviderArtifacts(ctx context.Context, cacheRoot string, before time.Time) []string {
-	root := providerArtifactRoot(cacheRoot)
-	formats, err := os.ReadDir(root)
-	if err != nil {
-		return nil
-	}
-	var due []string
-	for _, format := range formats {
-		if ctx.Err() != nil {
-			return due
-		}
-		if !format.IsDir() {
-			continue
-		}
-		formatPath := filepath.Join(root, format.Name())
-		keys, err := os.ReadDir(formatPath)
-		if err != nil {
-			continue
-		}
-		for _, key := range keys {
-			if ctx.Err() != nil {
-				return due
-			}
-			path := filepath.Join(formatPath, key.Name())
-			if key.IsDir() && (strings.HasPrefix(key.Name(), providerArtifactDiscardPrefix) ||
-				providerArtifactIsAged(path, key, before)) {
-				due = append(due, path)
-			}
-		}
-	}
-	return due
-}
-
-// providerArtifactIsAged reports whether no search used a compiled model since
-// before. It reads the access marker first. Nothing updates the directory's
-// own modification time after the compile. So without the marker, a model in
-// daily use would age as an unused one does.
-func providerArtifactIsAged(path string, key os.DirEntry, before time.Time) bool {
-	if info, err := os.Stat(filepath.Join(path, providerArtifactUsedFile)); err == nil {
-		return info.ModTime().Before(before)
-	}
-	info, err := key.Info()
-	return err == nil && info.ModTime().Before(before)
-}
-
-// discardAgedDirs removes the due directories and prints their count under
-// label to writer; a nil writer stays silent. It renames each directory aside
-// first, so no process finds it half removed. A directory that a cut sweep
-// renamed aside goes whatever its age. Any other directory goes only when aged
-// still reports it, because a process can use it after the list. A removal
-// that fails leaves the marked directory for the next sweep. When after is not
-// nil, it runs on each path after the removal attempt. discardAgedDirs returns
-// false when ctx ends first, and then prints nothing.
-func discardAgedDirs(
-	ctx context.Context,
-	writer io.Writer,
-	label string,
-	due []string,
-	aged func(path string) bool,
-	after func(path string),
-) bool {
-	removed := 0
-	var reclaimed int64
-	for _, path := range due {
-		if ctx.Err() != nil {
-			return false
-		}
-		discarded := path
-		if name := filepath.Base(path); !strings.HasPrefix(name, providerArtifactDiscardPrefix) {
-			if !aged(path) {
-				continue
-			}
-			discarded = filepath.Join(filepath.Dir(path), providerArtifactDiscardPrefix+name)
-			if err := os.Rename(path, discarded); err != nil {
-				slog.Debug("gc cannot retire a directory", "path", path, "error", err)
-				continue
-			}
-		}
-		// The rename moves the directory and keeps its size.
-		size := corpusDirSize(discarded)
-		if err := os.RemoveAll(discarded); err != nil {
-			slog.Debug("gc cannot remove a retired directory", "path", path, "error", err)
-		} else {
-			slog.Debug("gc removed a retired directory", "path", path)
-			removed++
-			reclaimed += size
-		}
-		if after != nil {
-			after(path)
-		}
-	}
-	if removed > 0 && writer != nil {
-		_, _ = fmt.Fprintf(writer, "%s removed: %d (%s)\n", label, removed, humanBytes(reclaimed))
-	}
-	return true
-}
-
-// sweepOrphanBuildDirs removes the .build-* temporary index directories that
-// a crashed or killed builder left, when their mtime is older than `before`.
-// The directory of a running build has a recent mtime, so it stays.
-func sweepOrphanBuildDirs(indexDir string, before time.Time) {
-	entries, err := os.ReadDir(indexDir)
-	if err != nil {
-		return
-	}
-	for _, ent := range entries {
-		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), buildDirPrefix) {
-			continue
-		}
-		info, err := ent.Info()
-		if err != nil || !info.ModTime().Before(before) {
-			continue
-		}
-		_ = os.RemoveAll(filepath.Join(indexDir, ent.Name()))
-	}
-}
-
-// sweepOrphanManifestTmps removes old temporary files from a corpus cache or
-// index directory: the temporary files of the manifests and of the .bm25-v2
-// and .size records (cacheTempBase). Each writer writes a temporary file and
-// renames it. A forced stop can leave the temporary file. Readers use only the
-// canonical names.
-//
-// Restrict cleanup to known names (isOrphanManifestTmpName) so it cannot
-// remove an unrelated file.
-func sweepOrphanManifestTmps(cacheDir string, before time.Time) {
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return
-	}
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if !isOrphanManifestTmpName(name) {
-			continue
-		}
-		info, err := ent.Info()
-		if err != nil {
-			continue
-		}
-		if !info.ModTime().Before(before) {
-			continue
-		}
-		_ = os.Remove(filepath.Join(cacheDir, name))
-	}
-}
-
-// isOrphanManifestTmpName reports a temporary file name of a manifest or of
-// the .bm25-v2 and .size records (cacheTempBase).
-func isOrphanManifestTmpName(name string) bool {
-	base, ok := cacheTempBase(name)
-	return ok && slices.Contains([]string{
-		folderManifestFileName, uncommittedManifestFileName, familyManifestFile, bm25StatsFile, corpusSizeFile,
-	}, base)
 }
 
 // enumerateCorpusDirs returns the cache's corpora in hash order, because
@@ -766,24 +447,39 @@ func readUsedAt(cacheDir string) (time.Time, bool) {
 	return st.ModTime(), true
 }
 
-// sweepCorpusOrphans removes the leftovers of a crash in one corpus
-// directory:
-//   - the temporary files of the manifests (folder, uncommitted, family) and
-//     of the .bm25-v2 and .size records older than 1 hour. A
-//     SIGKILL between the write and the rename can leave them, and no live
-//     process reads them again. Errors stay silent, because the user has
-//     nothing to do.
-//   - old .build-* temporary index directories, only when no build holds the
-//     build lock. So a slow live builder (mtime older than the bound) keeps
-//     its directory. evictCorpus uses the same guard.
-func sweepCorpusOrphans(e corpusDirEntry, now time.Time) {
-	sweepOrphanManifestTmps(e.path, now.Add(-1*time.Hour))
-	// The publish puts .family-v1 beside the shards, not in cacheDir, so the
-	// sweep also reads the index directory for its temporary file.
-	sweepOrphanManifestTmps(filepath.Join(e.path, corpusIndexDir), now.Add(-1*time.Hour))
-	if build, ok, _ := buildLock.try(e.path, lockExclusive); ok {
-		build.release()
-		sweepOrphanBuildDirs(filepath.Join(e.path, corpusIndexDir), now.Add(-buildTmpMaxAge))
+// sweepCorpus removes from a corpus of this layout every name that
+// corpusCacheNode does not hold. These are the leftovers of a killed process
+// and the records of another format. It takes the corpus lock, then the build
+// lock, both with no wait, as evictCorpus does, and holds both while it lists.
+// Then no read, build, or publish of the corpus runs, so each name that it
+// removes is a leftover. A held corpus waits for the next GC. Each entry moves
+// into the trash under the locks, and the removal runs after the release. So a
+// search that waits for the corpus lock waits only for the renames. A corpus
+// that another process evicted fails the corpus lock, and the sweep returns.
+func sweepCorpus(ctx context.Context, e corpusDirEntry, trashDir string, now time.Time) {
+	corpus, ok, err := corpusLock.try(e.path, lockExclusive)
+	if err != nil || !ok {
+		return
+	}
+	defer corpus.release() // the release before RemoveAll makes this call do nothing
+	build, ok, err := buildLock.try(e.path, lockExclusive)
+	if err != nil || !ok {
+		return
+	}
+	defer build.release()
+	var moved []string
+	sweepCacheDir(ctx, e.path, corpusCacheNode, now, func(path string) {
+		target, err := moveToTrash(trashDir, string(e.name), path)
+		if err != nil {
+			slog.Debug("GC cannot move a corpus entry to the trash", "path", path, "error", err)
+			return
+		}
+		moved = append(moved, target)
+	})
+	build.release()
+	corpus.release()
+	for _, target := range moved {
+		_ = os.RemoveAll(target) // openTrash removes what stays
 	}
 }
 
@@ -803,6 +499,26 @@ func evictIfPlanned(e corpusDirEntry, trashDir string, evict map[corpusID]bool) 
 	return res
 }
 
+// planOtherLayouts adds to evict every corpus of a layout that this binary does
+// not write (corpusLayouts): no process of this binary opens it. Until the GC
+// evicts it, the budget counts it, and planCorpusEviction takes it first.
+// evictCorpus takes both locks, so a live build of another version keeps its
+// corpus until it ends. The search command does not call it
+// (enforceCacheBudget). The removal of every old corpus would cost time in a
+// search, and the GC runs after the output.
+func planOtherLayouts(entries []corpusDirEntry, evict map[corpusID]bool) map[corpusID]bool {
+	current := corpusLayouts()
+	if evict == nil {
+		evict = make(map[corpusID]bool)
+	}
+	for _, e := range entries {
+		if !current(e.name) {
+			evict[e.name] = true
+		}
+	}
+	return evict
+}
+
 // evictCorpus deletes a corpus in two steps (rename, then RemoveAll) under a
 // non-blocking lock of the corpus. Its gcRowResult tells the outcome:
 //   - actionLocked: another Seek holds the corpus .lock or .build.lock.
@@ -815,10 +531,10 @@ func evictIfPlanned(e corpusDirEntry, trashDir string, evict map[corpusID]bool) 
 //   - actionFailed: the lock open, a flock error that is not "held", the
 //     build-lock check, or the rename gave an error other than ENOENT.
 //
-// Budget eviction runs with no gc.lock, so two evictors can try one corpus.
-// The corpus lock checks its path after each lock: the second evictor then
-// opens again and finds no folder (actionGone), or locks the .lock of a new
-// corpus at the path, which excludes the readers of that corpus.
+// Budget eviction runs with no gc.lock, so two evictors can try one corpus. The
+// corpus lock checks its path after each lock. The second evictor then opens
+// again and finds no folder (actionGone). Or it locks the .lock of a new corpus
+// at the path, which excludes the readers of that corpus.
 func evictCorpus(e corpusDirEntry, trashDir string) gcRowResult {
 	corpus, ok, err := corpusLock.try(e.path, lockExclusive)
 	switch {
@@ -847,9 +563,8 @@ func evictCorpus(e corpusDirEntry, trashDir string) gcRowResult {
 		return gcRowResult{action: actionKept}
 	}
 
-	trashName := fmt.Sprintf("%s-%d", e.name, time.Now().UnixNano())
-	target := filepath.Join(trashDir, trashName)
-	if err := os.Rename(e.path, target); err != nil {
+	target, err := moveToTrash(trashDir, string(e.name), e.path)
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return gcRowResult{action: actionGone}
 		}
@@ -858,6 +573,8 @@ func evictCorpus(e corpusDirEntry, trashDir string) gcRowResult {
 
 	// Release the corpus lock before RemoveAll. The path holds no corpus now,
 	// so a process that locks .lock there checks its path and opens again.
+	// A reader that finds no folder then reports index damage, and its
+	// command builds the corpus again.
 	corpus.release()
 
 	if err := os.RemoveAll(target); err != nil {
@@ -929,6 +646,26 @@ func drainTrash(trashDir string) {
 			slog.Warn("GC cannot remove a trash entry", "path", filepath.Join(trashDir, ent.Name()), "error", err)
 		}
 	}
+}
+
+// openTrash makes the trash folder of the corpora and empties it, so an entry
+// that an earlier run could not remove goes now. It returns the folder.
+func openTrash(cacheRoot string) (string, error) {
+	trash := cacheTrashDir(cacheRoot)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		return "", err
+	}
+	drainTrash(trash)
+	return trash, nil
+}
+
+// moveToTrash renames path into the trash under a new name that starts with
+// name, and returns the new path. A rename is atomic: no process sees a half
+// removed entry at path. The trash and every corpus are in the corpora
+// folder, so the rename stays on one volume.
+func moveToTrash(trashDir, name, path string) (string, error) {
+	target := filepath.Join(trashDir, fmt.Sprintf("%s-%d", name, time.Now().UnixNano()))
+	return target, os.Rename(path, target)
 }
 
 // touchUsed updates <cacheDir>/.used. It logs errors at Debug level and skips

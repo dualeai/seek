@@ -141,3 +141,35 @@ func TestFileStampNameFollowsTheFile(t *testing.T) {
 		t.Fatal("stamp name did not change after a write")
 	}
 }
+
+// TestBarrierOrFsyncFallsBackAndRetries gives barrierOrFsync a barrier that a
+// signal stops once and that the file system does not implement, and an
+// fsync that a signal stops once. The sync retries each EINTR and ends with
+// fsync. An other barrier error returns as is, with no fsync.
+func TestBarrierOrFsyncFallsBackAndRetries(t *testing.T) {
+	for _, unsupported := range []error{syscall.ENOTSUP, syscall.ENOTTY, syscall.EINVAL} {
+		barriers, fsyncs := 0, 0
+		err := barrierOrFsync(
+			func() error {
+				if barriers++; barriers == 1 {
+					return syscall.EINTR
+				}
+				return unsupported
+			},
+			func() error {
+				if fsyncs++; fsyncs == 1 {
+					return syscall.EINTR
+				}
+				return nil
+			},
+		)
+		if err != nil || barriers != 2 || fsyncs != 2 {
+			t.Fatalf("%v: err=%v barriers=%d fsyncs=%d, want nil, 2, 2", unsupported, err, barriers, fsyncs)
+		}
+	}
+	fsyncs := 0
+	err := barrierOrFsync(func() error { return syscall.EIO }, func() error { fsyncs++; return nil })
+	if !errors.Is(err, syscall.EIO) || fsyncs != 0 {
+		t.Fatalf("EIO: err=%v fsyncs=%d, want EIO and no fsync", err, fsyncs)
+	}
+}

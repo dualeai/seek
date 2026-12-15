@@ -42,7 +42,7 @@ func BenchmarkComputeStateHash_Small(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		newStateHash("seek-git-state-v3").add(input).hex(8)
+		newStateHash("seek-git-state-v4").add(input).hex(8)
 	}
 }
 
@@ -53,7 +53,7 @@ func BenchmarkComputeStateHash_Dirty(b *testing.B) {
 	for i := range 50 {
 		fmt.Fprintf(&sb, "1 .M N... 100644 100644 100644 abc123 def456 src/pkg%d/file%d.go\x00", i, i)
 	}
-	// The stat fields of each dirty file, as repoStateFingerprint appends
+	// The stat fields of each dirty file, as the fingerprint once appended
 	// them, with fewer fields.
 	for i := range 50 {
 		fmt.Fprintf(&sb, "\x00src/pkg%d/file%d.go\x001709312345678901234\x0012345\x00", i, i)
@@ -62,7 +62,7 @@ func BenchmarkComputeStateHash_Dirty(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		newStateHash("seek-git-state-v3").add(input).hex(8)
+		newStateHash("seek-git-state-v4").add(input).hex(8)
 	}
 }
 
@@ -111,7 +111,7 @@ func BenchmarkRepoStateFingerprint_NoFiles(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint("/tmp/fake", state)
+		repoStateHash("/tmp/fake", state)
 	}
 }
 
@@ -132,7 +132,7 @@ func BenchmarkRepoStateFingerprint_10Files(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint(dir, state)
+		repoStateHash(dir, state)
 	}
 }
 
@@ -157,7 +157,7 @@ func BenchmarkRepoStateFingerprint_50Files(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint(dir, state)
+		repoStateHash(dir, state)
 	}
 }
 
@@ -171,7 +171,7 @@ func BenchmarkRepoStateFingerprint_DeletedFiles(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint("/tmp/nonexistent", state)
+		repoStateHash("/tmp/nonexistent", state)
 	}
 }
 
@@ -1779,7 +1779,7 @@ func BenchmarkLargeRepo_Phases(b *testing.B) {
 
 	b.Run("postVerify_restat", func(b *testing.B) {
 		// A check with no git status: gitCorpusStateHash reads the same
-		// state, and repoStateFingerprint calls Lstat on each dirty file
+		// state, and addRepoState calls Lstat on each dirty file
 		// again.
 		if err := os.WriteFile(target, append(original, []byte("\n// dirty_for_restat\n")...), 0o644); err != nil {
 			b.Fatal(err)
@@ -2613,7 +2613,7 @@ func benchmarkNodeModel(context.Context) (semanticModel, error) {
 // full stage. It takes no build lock or publish lock, so it times that part
 // alone.
 func indexUncommittedForBench(ctx context.Context, repoDir string, store corpusStore, state repoState, cachedState, preState string) error {
-	// The bench does not write the family manifest (.family-v1) between
+	// The bench does not write the family manifest (.family) between
 	// rounds, and no other process changes the family, so it passes
 	// familyIntact as true.
 	delta, stage, prebuildErr, err := prepareUncommitted(ctx, repoDir, store, cachedState, true, state, runtime.GOMAXPROCS(0))

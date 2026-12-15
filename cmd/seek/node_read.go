@@ -54,12 +54,18 @@ type nodeShards struct {
 	current query.Q
 }
 
-// openNodeRead takes the node's shared read lock (corpusLock). dirty holds
-// the dirty files of the node's capture (nil for a folder node). It returns
-// the read and ctx marked with the rank of the lock, so a build, slot, or
-// publish wait inside the read fails as a lock-order defect.
+// openNodeRead takes the node's shared read lock (corpusLock). dirty holds the
+// dirty files of the node's capture (nil for a folder node). It returns the
+// read and ctx marked with the rank of the lock. So a build, slot, or publish
+// wait inside the read fails as a lock-order defect. GC can move the corpus
+// folder while the read waits for its lock. The read then finds no folder at
+// the path and reports index damage, so openNode builds the node again in the
+// same command.
 func openNodeRead(ctx context.Context, plan node, dirty dirtyFileSet) (*nodeRead, context.Context, error) {
 	hold, ctx, err := corpusLock.wait(ctx, plan.cacheDir, lockShared)
+	if errors.Is(err, errCorpusEvicted) {
+		return nil, ctx, fmt.Errorf("%w: %w", errShardUnloadable, err)
+	}
 	if err != nil {
 		return nil, ctx, err
 	}
@@ -78,8 +84,9 @@ func (r *nodeRead) shards(ctx context.Context) (nodeShards, error) {
 		// A live publish holds .lock exclusive from the .swapping marker to its
 		// removal (publishShardFamilyLocked). So a marker that this read sees
 		// under its shared lock is a swap that a crash or a failed move back
-		// stopped, and the family can be torn. Report damage: openNode prepares
-		// again, and the build repairs the family (recoverIncompleteSwap).
+		// stopped. The family can then be torn. Report damage: openNode
+		// prepares again, and the build repairs the family
+		// (recoverIncompleteSwap).
 		if _, err := os.Lstat(filepath.Join(r.plan.cacheDir, swappingMarkerFile)); err == nil {
 			return nodeShards{}, fmt.Errorf("%w: a publish of the node did not finish", errShardUnloadable)
 		}

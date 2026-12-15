@@ -29,6 +29,10 @@ func rejectLateOnAcceleratedProvider(_ string) {}
 // cachedLateOnProviderVerdict has nothing to report on these targets.
 func cachedLateOnProviderVerdict(_ []byte) string { return "" }
 
+// coreMLCacheNode names no folder: these targets compile no Core ML model, so
+// the GC removes a reranker/coreml folder.
+func coreMLCacheNode(string) (string, *cacheNode) { return "", nil }
+
 // verifyLateOnAcceleratedProvider has nothing to verify on these targets. The
 // CPU provider is the only one, so there is no second provider to compare it
 // with and nothing to fall back to.

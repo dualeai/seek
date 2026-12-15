@@ -176,12 +176,11 @@ type semanticUSearchValidation struct {
 // wrote it. Without the version, a new run time would query vectors that an
 // older one made.
 //
-// The key holds no execution provider. The provider needs the compiled model
-// cache directory, which needs the model bytes. A decode of those bytes on a
-// lexical-only search would add the model cost that this path avoids. A
-// provider that passes the run-time comparison in
-// verifyLateOnAcceleratedProvider meets much tighter limits than this key
-// could check.
+// The key holds no execution provider. Seek selects the provider when it
+// starts the model, and a lexical-only search does not start it. A provider
+// that passes the run-time comparison in verifyLateOnAcceleratedProvider
+// meets much tighter limits than this key could check. The Core ML cache key
+// reads this version too (lateOnCoreMLKey).
 var semanticInferenceRuntime = sync.OnceValue(func() string {
 	bundle, err := lateOnRuntimeForPlatform()
 	if err != nil {
@@ -202,10 +201,6 @@ func semanticGenerationKey(source string) string {
 		semanticInferenceRuntime(),
 		fmt.Sprint(semanticFormatVersion),
 	).hex(16)
-}
-
-func semanticGenerationDir(indexDir, source string) string {
-	return filepath.Join(indexDir, semanticGenerationPrefix+semanticGenerationKey(source))
 }
 
 func prepareSemanticGenerationDirectory(dir string) error {
@@ -338,6 +333,10 @@ func writeSemanticRows(path string, units []semanticUnit) (semanticArtifact, err
 	})
 }
 
+// writeSemanticArtifact writes one file of a vector build and hashes it while
+// it writes. It does not use writeCacheFileAtomic: the file is new (O_EXCL) in
+// the private folder of its build. The publish of that folder makes it visible,
+// so it needs no temporary file.
 func writeSemanticArtifact(path string, write func(io.Writer) error) (semanticArtifact, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {

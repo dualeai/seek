@@ -7,26 +7,26 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-// Every lock of seek is one row in this file, declared with declareLock. A
-// row names the lock file (or the in-process gate), its folder, its rank in
-// the lock order, the debug line of a wait in each mode, and, for a lock file
-// that GC can move, the error of a lost file. lock.go opens, takes, waits for,
-// and releases a lock from its row, so a call names only the row, the folder,
-// and the mode. The comment of each row gives its job, its holders, the check
-// after a wait, and the writer that keeps two holders safe. A row that only
-// one build target reads lives in the file of that target: lint reports a row
-// variable that no code of a target reads.
+// Every lock of seek is one row in this file, declared with declareLock. A row
+// names the lock file (or the in-process gate), its folder, its rank in the
+// lock order, and the debug line of a wait in each mode. For a lock file that
+// GC can move, it also names the error of a lost file. lock.go opens, takes,
+// waits for, and releases a lock from its row, so a call names only the row,
+// the folder, and the mode. The comment of each row gives its job, its holders,
+// the check after a wait, and the writer that keeps two holders safe. A row
+// that only one build target reads lives in the file of that target. Lint
+// reports a row variable that no code of a target reads.
 
 // lockRank is the place of a lock in the lock order. A goroutine waits for a
-// lock only when every lock that it holds has a lower rank. So each edge
-// "holds A, waits for B" goes up the ranks, and the wait-for graph of all seek
-// processes on a host has no cycle: every process of this binary uses these
+// lock only when every lock that it holds has a lower rank. So each edge "holds
+// A, waits for B" goes up the ranks. Then the wait-for graph of all seek
+// processes on a host has no cycle. Every process of this binary uses these
 // ranks, and the kernel shares the lock objects. Every wait call checks its
-// rank against the highest rank that its context holds (checkRank), and fails
-// a wrong wait as a seek defect (errLockOrder). A file or gate wait checks it
+// rank against the highest rank that its context holds (checkRank), and fails a
+// wrong wait as a seek defect (errLockOrder). A file or gate wait checks it
 // before its first try, also when the lock is free. A retry wait checks it at
 // its first held result, because its call (the open of a work-tree file) is a
-// hot path. A try never waits: it adds no edge and checks no rank, so an
+// hot path. A try never waits: it adds no edge and checks no rank. So an
 // eviction can hold the corpus lock and then try the build lock.
 //
 // flock keeps no queue: a publish waits while reads overlap. During that wait
@@ -55,8 +55,9 @@ const (
 	// uncommitted delta reads work-tree files under the publish lock.
 	rankCorpus
 	// rankCompile: the Core ML compile lock. Its holder takes no other lock.
-	// The first-encoder sync.Once of a model counts as this rank: its runner
-	// waits only for this lock.
+	// The first-encoder build of a model (a lazy value) counts as this rank. It
+	// runs with the model's context and waits only for this lock. So a caller
+	// that waits for that build waits as for this rank.
 	rankCompile
 	// rankLease: the Linux file lease of another program on a work-tree file.
 	// Seek holds nothing while it waits, and that program never waits for a
@@ -87,7 +88,7 @@ func (r lockRank) String() string {
 }
 
 // lockFolder is the kind of folder that holds a lock file. The GC keeps every
-// lock file of a folder that it sweeps: with a new file at the path, a second
+// lock file of a folder that it sweeps. With a new file at the path, a second
 // holder would lock another inode.
 type lockFolder uint8
 
@@ -98,9 +99,9 @@ const (
 )
 
 // fileLock declares a flock(2) on a regular file with a fixed name. Linux NFS
-// takes an exclusive flock only on a descriptor open for writing, and the
-// macOS NFS client takes no lock on a folder, so every lock is a regular file
-// that the module opens read-write.
+// takes an exclusive flock only on a descriptor open for writing, and the macOS
+// NFS client takes no lock on a folder. So every lock is a regular file that
+// the module opens read-write.
 type fileLock struct {
 	name   string // the file name in its folder
 	folder lockFolder
@@ -126,10 +127,10 @@ type gateLock struct {
 	size int64 // the weight of sem
 }
 
-// retryWait declares a wait for another program that seek sees only as a
-// failed call: the call fails with a held error (lockHeld) while the other
-// program keeps its hold. The wait polls the call under the one wait rule,
-// with a sleep from first, doubling up to max.
+// retryWait declares a wait for another program that seek sees only as a failed
+// call. The call fails with a held error (lockHeld) while the other program
+// keeps its hold. The wait polls the call under the one wait rule, with a sleep
+// from first, doubling up to max.
 type retryWait struct {
 	name       string
 	rank       lockRank
@@ -160,6 +161,18 @@ func declareLock[T lockDecl](l T) T {
 	return l
 }
 
+// isLockFile reports whether name, in a folder of kind folder, is the file of
+// a lock row. The GC never removes one: with a new file at the path, a second
+// holder would lock another inode.
+func isLockFile(folder lockFolder, name string) bool {
+	for _, l := range lockDecls {
+		if l.holdsFile(folder, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // The names of the lock files of the rows below.
 const (
 	lockFile      = ".lock"
@@ -167,14 +180,14 @@ const (
 	gcLockFile    = "gc.lock"
 )
 
-// The sleeps of a poll wait. On a local file system the kernel wakes a wait
-// at the release (kernelLockWait). On a network or FUSE file system no local
-// event comes for a release on another client, so a wait polls, as the wait
-// for a file lease does (leaseBreak). A poll sleeps from lockPollFirst,
-// doubling up to the row's poll, with jitter up to half the sleep, and sees a
-// free lock at most one sleep, plus jitter, late. Each try costs about 30 to
-// 70 µs of CPU, most of it the timer wakeup. Two processes on an 18-core Mac
-// gave these numbers (100 waits each, 20 s for the CPU):
+// The sleeps of a poll wait. On a local file system the kernel wakes a wait at
+// the release (kernelLockWait). On a network or FUSE file system no local event
+// comes for a release on another client. So a wait polls, as the wait for a
+// file lease does (leaseBreak). A poll sleeps from lockPollFirst, doubling up
+// to the row's poll, with jitter up to half the sleep. It sees a free lock at
+// most one sleep, plus jitter, late. Each try costs about 30 to 70 µs of CPU,
+// most of it the timer wakeup. Two processes on an 18-core Mac gave these
+// numbers (100 waits each, 20 s for the CPU):
 //
 //   - buildLockPollMax sees the free lock 6.5 ms late (median), 15 ms at
 //     most, and uses 0.35% of one core. It is for a holder that runs long (a
@@ -227,12 +240,12 @@ var (
 	gcLock = declareLock(&fileLock{name: gcLockFile, folder: inCacheRoot})
 
 	// leaseBreak waits while another program (a Samba oplock, an NFS
-	// delegation) keeps a write lease on a work-tree file: Linux fails the
-	// open with EWOULDBLOCK and starts the break of the lease
-	// (openWorkTreeFile). The same open works when the holder releases the
-	// lease, or when the kernel removes it after its lease-break time (45 s by
-	// default; 0 means never). No kernel event reports the release, so the
-	// wait polls. macOS never fails this open with EWOULDBLOCK.
+	// delegation) keeps a write lease on a work-tree file. Linux fails the open
+	// with EWOULDBLOCK and starts the break of the lease (openWorkTreeFile).
+	// The same open works when the holder releases the lease, or when the
+	// kernel removes it after its lease-break time. That time is 45 s by
+	// default; 0 means never. No kernel event reports the release, so the wait
+	// polls. macOS never fails this open with EWOULDBLOCK.
 	leaseBreak = declareLock(&retryWait{
 		name: "lease break", rank: rankLease,
 		line:  "Waiting for another program to release its lease on the file",

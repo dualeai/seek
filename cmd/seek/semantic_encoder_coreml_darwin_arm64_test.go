@@ -24,13 +24,13 @@ func TestLateOnCoreMLCacheDirectoryTracksModel(t *testing.T) {
 	options := lateOnCoreMLProviderOptions()
 	version := ort.GetVersion()
 	first, err := lateOnCoreMLCacheDirectoryForKey(
-		lateOnCoreMLCacheKey([]byte("first model"), version, options),
+		lateOnCoreMLCacheKey("first model", version, options),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, err := lateOnCoreMLCacheDirectoryForKey(
-		lateOnCoreMLCacheKey([]byte("second model"), version, options),
+		lateOnCoreMLCacheKey("second model", version, options),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -50,49 +50,8 @@ func TestLateOnCoreMLCacheDirectoryTracksModel(t *testing.T) {
 	}
 }
 
-func TestCacheDirectoryRefreshesItsAccessMarker(t *testing.T) {
-	// Without this the collector ages a compiled model on a timestamp nothing
-	// refreshes, so a model in daily use is removed like an abandoned one.
-	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
-	directory, err := lateOnCoreMLCacheDirectoryForKey("0123456789abcdef0123456789abcdef")
-	if err != nil {
-		t.Fatal(err)
-	}
-	marker := filepath.Join(directory, providerArtifactUsedFile)
-	first, err := os.Stat(marker)
-	if err != nil {
-		t.Fatalf("resolving the directory did not record its use: %v", err)
-	}
-	// A second resolution inside the interval must not rewrite it.
-	if _, err := lateOnCoreMLCacheDirectoryForKey("0123456789abcdef0123456789abcdef"); err != nil {
-		t.Fatal(err)
-	}
-	second, err := os.Stat(marker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !second.ModTime().Equal(first.ModTime()) {
-		t.Fatal("the marker was rewritten inside the touch interval")
-	}
-	// Once it is older than the interval it must be refreshed.
-	stale := time.Now().Add(-providerArtifactTouchInterval - time.Hour)
-	if err := os.Chtimes(marker, stale, stale); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := lateOnCoreMLCacheDirectoryForKey("0123456789abcdef0123456789abcdef"); err != nil {
-		t.Fatal(err)
-	}
-	third, err := os.Stat(marker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !third.ModTime().After(stale) {
-		t.Fatal("a stale marker was not refreshed")
-	}
-}
-
 func TestLateOnCoreMLCacheKeyTracksRuntimeAndProvider(t *testing.T) {
-	model := []byte("model")
+	const model = "model"
 	options := lateOnCoreMLProviderOptions()
 	base := lateOnCoreMLCacheKey(model, "runtime one", options)
 	if base == lateOnCoreMLCacheKey(model, "runtime two", options) {
@@ -189,27 +148,18 @@ func TestFolderBuildOtherFaultKeepsProvider(t *testing.T) {
 }
 
 func TestRunCoreMLCacheDirectoryIsStableAcrossCacheRoots(t *testing.T) {
-	// The model initializes the run time, which the cache key reads.
-	semantic, err := newLateOnSemanticModel(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = semantic.Close() })
-	model, err := decodeLateOnAsset(lateOnCompressedModel)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// The process keeps the resolved key, but each call reads the cache root
-	// again. So a call after a change of the root must use the new root.
+	// again. So a call after a change of the root must use the new root. The
+	// key needs no runtime.
 	firstRoot := t.TempDir()
 	t.Setenv("SEEK_CACHE_DIR", firstRoot)
-	first, err := lateOnRunCoreMLCacheDirectory(model)
+	first, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
 	secondRoot := t.TempDir()
 	t.Setenv("SEEK_CACHE_DIR", secondRoot)
-	second, err := lateOnRunCoreMLCacheDirectory(model)
+	second, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,38 +171,55 @@ func TestRunCoreMLCacheDirectoryIsStableAcrossCacheRoots(t *testing.T) {
 	}
 }
 
-func TestRejectedModelStopsRefreshingItsAccessMarker(t *testing.T) {
-	// A rejected host never reads the compiled model again, so the collector
-	// must be able to age it out. Refreshing the marker would pin it for ever.
-	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
-	const key = "fedcba9876543210fedcba9876543210"
-	directory, err := lateOnCoreMLCacheDirectoryForKey(key)
+// TestGCCoreMLKeyFolderRules checks the allow-list entry of the compiled Core
+// ML model. The GC keeps the compiled files of the key of this binary, also
+// with --all, and removes the folder of another key and of another format.
+// After the provider check rejected the provider, the GC removes the compiled
+// files and keeps the verdict, so the host does not probe again.
+func TestGCCoreMLKeyFolderRules(t *testing.T) {
+	root := cacheRootForTest(t)
+	key, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(directory, providerArtifactUsedFile)
-	if err := os.Remove(marker); err != nil {
-		t.Fatal(err)
+	compiled := filepath.Join(key, "7394518459467768547", "model.txt")
+	otherKey := filepath.Join(filepath.Dir(key), strings.Repeat("0", 32), "model.txt")
+	otherFormat := filepath.Join(root, rerankerDir, lateOnCoreMLDir, "neuralnetwork", "x")
+	for _, path := range []string{compiled, otherKey, otherFormat} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	verdict := filepath.Join(directory, lateOnProviderVerdictFile)
-	if err := os.WriteFile(verdict, []byte("rejected\n"), 0o600); err != nil {
-		t.Fatal(err)
+	verdict := filepath.Join(key, lateOnProviderVerdictFile)
+	exists := func(path string) bool {
+		_, err := os.Lstat(path)
+		return err == nil
 	}
-	if _, err := lateOnCoreMLCacheDirectoryForKey(key); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("a rejected model kept refreshing its access marker: %v", err)
-	}
-	// A trusted model still refreshes it.
+
 	if err := os.WriteFile(verdict, []byte("trusted\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lateOnCoreMLCacheDirectoryForKey(key); err != nil {
+	runGC(t.Context(), gcOptions{skipThrottle: true, evictAll: true})
+	if !exists(compiled) {
+		t.Fatal("the GC with --all removed the compiled model of this binary")
+	}
+	if exists(otherKey) || exists(otherFormat) {
+		t.Fatalf("the GC kept a compiled model that this binary does not read: other key=%t, other format=%t",
+			exists(otherKey), exists(otherFormat))
+	}
+
+	if err := os.WriteFile(verdict, []byte("rejected\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("a trusted model stopped recording its use: %v", err)
+	runGC(t.Context(), gcOptions{skipThrottle: true})
+	if exists(compiled) {
+		t.Fatal("the GC kept the compiled model after a rejected verdict")
+	}
+	if !exists(verdict) {
+		t.Fatal("the GC removed the rejected verdict")
 	}
 }
 
@@ -568,9 +535,7 @@ func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
 }
 
 // newModelWithVerdictPath builds the model under a new cache. It returns the
-// model, the decoded model bytes, and the path of the provider verdict. It
-// builds the model first: the cache key carries the ONNX Runtime version, and
-// lateOnRunCoreMLCacheDirectory fails until the model starts the runtime.
+// model, the decoded model bytes, and the path of the provider verdict.
 func newModelWithVerdictPath(t *testing.T) (semanticModel, []byte, string) {
 	t.Helper()
 	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
@@ -587,7 +552,7 @@ func newModelWithVerdictPath(t *testing.T) (semanticModel, []byte, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	directory, err := lateOnRunCoreMLCacheDirectory(model)
+	directory, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}

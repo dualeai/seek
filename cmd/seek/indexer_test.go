@@ -1574,7 +1574,7 @@ func TestStateCaching_StaleFallback_DoesNotWriteState(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// repoStateFingerprint: inode detection tests
+// addRepoState: inode detection tests
 // ---------------------------------------------------------------------------
 
 // TestRepoStateFingerprint_InodeChange_AtomicWrite verifies that a file
@@ -1597,7 +1597,7 @@ func TestRepoStateFingerprint_InodeChange_AtomicWrite(t *testing.T) {
 		RawOutput: "# branch.oid abc\x00",
 		Files:     []string{"file.go"},
 	}
-	fp1 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
 
 	// Simulate atomic write: write to a new tmp file, then rename over
 	// original. The tmp file exists beside the original, so it has a different
@@ -1616,7 +1616,7 @@ func TestRepoStateFingerprint_InodeChange_AtomicWrite(t *testing.T) {
 		t.Fatal("precondition: the rename kept the inode")
 	}
 
-	if fp2 := repoStateFingerprint(dir, state); fp1 == fp2 {
+	if fp2 := repoStateHash(dir, state); fp1 == fp2 {
 		t.Fatal("fingerprint did not change after an atomic replace with the same content, size, and mtime")
 	}
 }
@@ -1633,8 +1633,8 @@ func TestRepoStateFingerprint_StableWhenUnchanged(t *testing.T) {
 		Files:     []string{"a.go", "b.go"},
 	}
 
-	fp1 := repoStateFingerprint(dir, state)
-	fp2 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp1 != fp2 {
 		t.Errorf("fingerprint should be stable for unchanged files:\n  fp1=%q\n  fp2=%q", fp1, fp2)
 	}
@@ -1648,7 +1648,7 @@ func TestRepoStateFingerprint_ExistingFileAffectsFingerprint(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"f.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 
 	if fp == state.RawOutput {
 		t.Fatal("expected existing file metadata to contribute to fingerprint")
@@ -1664,7 +1664,7 @@ func TestRepoStateFingerprint_DeletedAndExistingFileDiffer(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"gone.go"},
 	}
-	deletedFingerprint := repoStateFingerprint(dir, state)
+	deletedFingerprint := repoStateHash(dir, state)
 
 	if deletedFingerprint == state.RawOutput {
 		t.Fatal("expected deleted file to contribute to fingerprint")
@@ -1673,7 +1673,7 @@ func TestRepoStateFingerprint_DeletedAndExistingFileDiffer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "gone.go"), []byte("now exists\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	existingFingerprint := repoStateFingerprint(dir, state)
+	existingFingerprint := repoStateHash(dir, state)
 	if existingFingerprint == deletedFingerprint {
 		t.Fatal("expected deleted and existing file states to fingerprint differently")
 	}
@@ -1700,8 +1700,8 @@ func TestRepoStateFingerprint_ManyFilesDeterministicAndSensitive(t *testing.T) {
 		Files:     files,
 	}
 
-	fp := repoStateFingerprint(dir, state)
-	fp2 := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp != fp2 {
 		t.Error("fingerprint not deterministic with 100 files")
 	}
@@ -1709,7 +1709,7 @@ func TestRepoStateFingerprint_ManyFilesDeterministicAndSensitive(t *testing.T) {
 	if err := os.WriteFile(edited, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	changed := repoStateFingerprint(dir, state)
+	changed := repoStateHash(dir, state)
 	if changed == fp {
 		t.Fatal("expected changing one file among many to change the fingerprint")
 	}
@@ -1730,7 +1730,7 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"exists.go", "gone.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 
 	h := stateHashOf(fp)
 	if len(h) != 16 {
@@ -1740,7 +1740,7 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "gone.go"), []byte("restored\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	withRestoredFile := repoStateFingerprint(dir, state)
+	withRestoredFile := repoStateHash(dir, state)
 	if withRestoredFile == fp {
 		t.Fatal("expected restoring a deleted file to change the fingerprint")
 	}
@@ -1748,7 +1748,7 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 	if err := os.WriteFile(exists, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	withChangedExistingFile := repoStateFingerprint(dir, state)
+	withChangedExistingFile := repoStateHash(dir, state)
 	if withChangedExistingFile == withRestoredFile {
 		t.Fatal("expected changing an existing file to change the fingerprint")
 	}
@@ -1770,14 +1770,14 @@ func TestRepoStateFingerprint_ContentEditWithNewMetadata(t *testing.T) {
 		RawOutput: "# branch.oid abc\x00",
 		Files:     []string{"f.go"},
 	}
-	fp1 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
 
 	_ = os.WriteFile(path, []byte("version2\n"), 0o644)
 	if err := os.Chtimes(path, initialTime.Add(time.Second), initialTime.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	fp2 := repoStateFingerprint(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp1 == fp2 {
 		t.Error("fingerprint should change when observed metadata changes")
 	}
@@ -1798,14 +1798,14 @@ func TestRepoStateFingerprint_SameSizeEditWithNewMtime(t *testing.T) {
 		RawOutput: "# branch.oid abc\x00",
 		Files:     []string{"f.go"},
 	}
-	fp1 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
 
 	_ = os.WriteFile(path, []byte("bbb"), 0o644)
 	if err := os.Chtimes(path, initialTime.Add(time.Second), initialTime.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	fp2 := repoStateFingerprint(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp1 == fp2 {
 		t.Error("fingerprint should change when mtime changes")
 	}
@@ -1829,7 +1829,7 @@ func TestRepoStateFingerprint_SymlinkInFingerprint(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"link.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 
 	// New size and mtime for the target only.
 	if err := os.WriteFile(target, []byte("target grew\n"), 0o644); err != nil {
@@ -1839,7 +1839,7 @@ func TestRepoStateFingerprint_SymlinkInFingerprint(t *testing.T) {
 	if err := os.Chtimes(target, later, later); err != nil {
 		t.Fatal(err)
 	}
-	if got := repoStateFingerprint(dir, state); got != fp {
+	if got := repoStateHash(dir, state); got != fp {
 		t.Fatal("fingerprint changed with the symlink target; want the metadata of the link itself")
 	}
 
@@ -1854,7 +1854,7 @@ func TestRepoStateFingerprint_SymlinkInFingerprint(t *testing.T) {
 	if err := os.Symlink(other, link); err != nil {
 		t.Fatal(err)
 	}
-	if got := repoStateFingerprint(dir, state); got == fp {
+	if got := repoStateHash(dir, state); got == fp {
 		t.Fatal("fingerprint did not change after the link was replaced")
 	}
 }
@@ -1868,7 +1868,7 @@ func TestRepoStateFingerprint_EmptyFileName(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{""},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 	if fp == "" {
 		t.Fatal("expected non-empty fingerprint")
 	}
@@ -2488,4 +2488,12 @@ func TestCleanBuildLeavesNoBuildDirectory(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(plan.indexDir, buildDirPrefix+"*")); len(left) != 0 {
 		t.Fatalf("the clean left build directories %v", left)
 	}
+}
+
+// repoStateHash is the hash of the repository state of dir alone
+// (addRepoState), so a test can compare two states.
+func repoStateHash(dir string, state repoState) string {
+	h := newStateHash("test")
+	addRepoState(h, dir, state)
+	return h.hex(8)
 }

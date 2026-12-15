@@ -14,6 +14,29 @@ import (
 	"time"
 )
 
+// retryEINTR runs call again while it fails with EINTR: a signal can end a
+// sync system call before the sync ends.
+func retryEINTR(call func() error) error {
+	for {
+		if err := call(); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+// barrierOrFsync runs the sync call barrier. When the file system does not
+// implement it, it runs the plain fsync(2) call fsync. SMB, NFS, and FUSE
+// return ENOTSUP, ENOTTY, or EINVAL for such a call, and Go's File.Sync falls
+// back the same way. A cache on such a file system then stays usable. Both
+// calls retry EINTR.
+func barrierOrFsync(barrier, fsync func() error) error {
+	err := retryEINTR(barrier)
+	if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EINVAL) {
+		return retryEINTR(fsync)
+	}
+	return err
+}
+
 // cacheTempInfix joins the name of a cache file and the random part of its
 // temporary file: <name>.tmp-<random> (writeCacheFileAtomic). The collector
 // reads that one shape (cacheTempBase).
@@ -34,10 +57,10 @@ const (
 // writeCacheFileAtomic writes dir/name through a temporary file of its own,
 // dir/<name>.tmp-<random>. write fills it. Then the file gets mode perm under
 // any umask (os.CreateTemp applies the umask), closes, and mode puts it in
-// place. A failed step removes the temporary file, and publishIfAbsent
-// removes it after the link. Two writers never share a temporary file, so a
-// writer needs no lock to publish a whole file, and a reader sees the old file
-// or a whole new one.
+// place. A failed step removes the temporary file, and publishIfAbsent removes
+// it after the link. Two writers never share a temporary file. So a writer
+// needs no lock to publish a whole file, and a reader sees the old file or a
+// whole new one.
 //
 // It does not sync. A file that a later process trusts with no check that
 // fails closed syncs in write (syncFileBarrier) before the publish. Every
@@ -90,8 +113,8 @@ func cacheTempBase(name string) (string, bool) {
 }
 
 // touchCacheMarker sets the modification time of the empty marker at path to
-// now, the time of use that the eviction reads, and makes the marker when it
-// is missing. An empty file is whole when it exists, so it needs no temporary
+// now: the eviction reads it as the time of use. It makes the marker when it is
+// missing. An empty file is whole when it exists, so it needs no temporary
 // file.
 func touchCacheMarker(path string) error {
 	now := time.Now()
@@ -124,10 +147,10 @@ func mkdirCache(dir string, perm os.FileMode) error {
 }
 
 // fileStamp is a file as one stat saw it. A later stat that finds the same
-// device, inode, mtime, and ctime (and the same size, which the caller keeps)
-// sees the same file: a write, a truncate, a chmod, a link, or a rename over
-// the path changes one of them, and a user process cannot set the ctime back.
-// The semantic manifest stores it as "check": the JSON names stay.
+// device, inode, mtime, and ctime sees the same file (the caller keeps the size
+// and compares it too). A write, a truncate, a chmod, a link, or a rename over
+// the path changes one of them. A user process cannot set the ctime back. The
+// semantic manifest stores it as "check": the JSON names stay.
 type fileStamp struct {
 	Device  uint64 `json:"device"`
 	Inode   uint64 `json:"inode"`
@@ -164,8 +187,8 @@ func lstatRegular(path string) (os.FileInfo, bool) {
 	return info, true
 }
 
-// openRegularCacheFile opens path when it is a regular file, and fails when
-// path is a symbolic link or the file changes between the check and the open.
+// openRegularCacheFile opens path when it is a regular file. It fails when path
+// is a symbolic link, or when the file changes between the check and the open.
 func openRegularCacheFile(path string) (*os.File, error) {
 	info, ok := lstatRegular(path)
 	if !ok {

@@ -4,10 +4,10 @@ import "golang.org/x/sys/unix"
 
 // Linux statfs f_type magic numbers of network file systems. The list includes
 // FUSE, because sshfs, rclone, and other FUSE file systems act as network file
-// systems do. They give no flock guarantee and no atomic rename across
-// clients, and their mtimes can skew. Docker Desktop shares host folders
-// through its own file system (fakeowner over virtiofs), and 9p shares also
-// cross a kernel: a lock there does not exclude a process on the other side.
+// systems do. They give no flock guarantee and no atomic rename across clients,
+// and their mtimes can skew. Docker Desktop shares host folders through its own
+// file system (fakeowner over virtiofs), and 9p shares also cross a kernel. A
+// lock there does not exclude a process on the other side.
 const (
 	nfsSuperMagic           = 0x6969
 	smbSuperMagic           = 0x517B

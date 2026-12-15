@@ -233,7 +233,7 @@ func (x *graphExpansion) addFolderNode(root externalRoot) {
 			x.mu.Lock()
 			delete(x.folders, plan.id)
 			x.mu.Unlock()
-			return x.nodeError(plan.root, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err))
+			return x.nodeError(plan.displayRoot, newCorpusError(corpusKindFolder, plan.root, plan.indexDir, err))
 		}
 		x.mu.Lock()
 		x.folders[plan.id].folder = capture

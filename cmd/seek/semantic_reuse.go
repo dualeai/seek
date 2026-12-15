@@ -234,7 +234,7 @@ func loadSemanticReuse(indexDir, lineage, base string, names []string, stagedBas
 	// holder marks the generations of a corpus whose root holds the node's.
 	holder := make([]bool, len(dirs))
 	if len(dirs) == 0 && lineage != "" && rootErr == nil {
-		corpora, _ := filepath.Glob(filepath.Join(cacheRoot, corporaDir, "*", corpusIndexDir))
+		corpora, _ := filepath.Glob(filepath.Join(cacheCorporaDir(cacheRoot), "*", corpusIndexDir))
 		for _, other := range corpora {
 			otherLineage := readCacheFile(filepath.Dir(other), semanticLineageFile)
 			if other == indexDir || !sharedLineage(lineage, otherLineage) {

@@ -279,17 +279,17 @@ func TestExtractV2Path_TooFewFields(t *testing.T) {
 	}
 }
 
-// TestRepoStateFingerprint_EmptyFiles verifies fingerprint with zero
-// dirty files returns raw output unchanged.
+// TestRepoStateFingerprint_EmptyFiles verifies that with zero dirty files
+// the state hash is the hash of the raw output only.
 func TestRepoStateFingerprint_EmptyFiles(t *testing.T) {
 	state := repoState{
 		HeadSHA:   "abc123",
 		RawOutput: "# branch.oid abc123\x00",
 		Files:     nil,
 	}
-	fp := repoStateFingerprint(t.TempDir(), state)
-	if fp != state.RawOutput {
-		t.Error("expected fingerprint to equal raw output when no files")
+	fp := repoStateHash(t.TempDir(), state)
+	if want := newStateHash("test").add(state.RawOutput).hex(8); fp != want {
+		t.Errorf("state hash with no dirty file = %s, want the hash of the raw output only (%s)", fp, want)
 	}
 }
 
@@ -299,18 +299,18 @@ func TestRepoStateFingerprint_AllFilesDeleted(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"gone1.go", "gone2.go", "gone3.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 	if fp == state.RawOutput {
 		t.Fatal("expected deleted files to affect fingerprint")
 	}
-	if fp != repoStateFingerprint(dir, state) {
+	if fp != repoStateHash(dir, state) {
 		t.Fatal("expected deleted-file fingerprint to be deterministic")
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "gone2.go"), []byte("restored\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if fp == repoStateFingerprint(dir, state) {
+	if fp == repoStateHash(dir, state) {
 		t.Fatal("expected restored file to change fingerprint")
 	}
 }
@@ -426,9 +426,9 @@ func TestRepoStateFingerprint_HardlinkSameInode(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"a.go", "b.go"},
 	}
-	fpBoth := repoStateFingerprint(dir, state)
-	fpA := repoStateFingerprint(dir, repoState{RawOutput: "raw", Files: []string{"a.go"}})
-	fpB := repoStateFingerprint(dir, repoState{RawOutput: "raw", Files: []string{"b.go"}})
+	fpBoth := repoStateHash(dir, state)
+	fpA := repoStateHash(dir, repoState{RawOutput: "raw", Files: []string{"a.go"}})
+	fpB := repoStateHash(dir, repoState{RawOutput: "raw", Files: []string{"b.go"}})
 	if fpA == fpB {
 		t.Fatal("expected hardlinked paths with different names to fingerprint differently")
 	}
@@ -666,11 +666,11 @@ func TestRepoStateFingerprint_ManyDeletedFiles(t *testing.T) {
 		Files:     files,
 	}
 
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 	if fp == state.RawOutput {
 		t.Fatal("expected deleted files to affect fingerprint")
 	}
-	if fp != repoStateFingerprint(dir, state) {
+	if fp != repoStateHash(dir, state) {
 		t.Fatal("expected many-deleted-files fingerprint to be deterministic")
 	}
 }

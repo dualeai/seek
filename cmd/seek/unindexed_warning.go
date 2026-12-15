@@ -133,7 +133,7 @@ func warnUnindexedFileOperands(
 	for i, check := range checks {
 		for j, reason := range reasons[i] {
 			if reason != "" {
-				slog.Warn("File content is not searchable", "file", check.paths[j], "reason", reason)
+				slog.Warn("File content is not searchable", "path", check.paths[j], "cause", reason)
 			}
 		}
 	}

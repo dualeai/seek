@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -42,9 +41,9 @@ const (
 	// Then the family can be partial, so the next build removes the family
 	// and builds it in full (recoverIncompleteSwap).
 	swappingMarkerFile = ".swapping"
-	// buildDirPrefix names per-build temp index dirs (cacheDir/index/.build-*).
-	// Maintenance scans ignore these dot-prefixed directories.
-	// sweepOrphanBuildDirs removes old entries.
+	// buildDirPrefix names the per-build folders (cacheDir/index/.build-*).
+	// Maintenance scans ignore these dot-prefixed folders. The GC removes a
+	// leftover after an hour (indexNameAllowed).
 	buildDirPrefix = ".build-"
 	// repoUncommitted is the zoekt repository name for uncommitted file shards.
 	repoUncommitted = "uncommitted"
@@ -65,62 +64,35 @@ var shardMax = 10 * 1024 * 1024 // 10 MiB
 // still indexes full content and runs symbol analysis.
 var largeDocumentParallelism = max(3, runtime.GOMAXPROCS(0))
 
-// repoStateFingerprint returns raw Git status output and the stat fields of
-// each dirty file: path, mtime, size, inode, mode, and ctime. The folder walk
+// addRepoState adds the raw Git status output and the stat fields of each
+// dirty file to h: path, mtime, size, inode, mode, and ctime. The folder walk
 // keeps these fields too (folderCandidate). Git status porcelain does not
 // include working-tree content hashes, so these fields detect common changes
 // to files that are already dirty. This is a metadata fingerprint, not a
 // content hash; an edit that keeps every observed field can keep the same
-// fingerprint.
+// fingerprint. A chmod changes the mode and the ctime only: a file read by
+// name only for its permissions is read again once they allow it.
 //
 // The refresh of a node hashes its capture, and the build publishes that
 // state. A dirty file that changes after the capture changes the fingerprint
 // of the next capture, so the next search builds again. The read hashes the
 // capture again to see such an edit (gitNode.prepare).
-func repoStateFingerprint(repoDir string, state repoState) string {
-	if len(state.Files) == 0 {
-		return state.RawOutput
-	}
-	var b strings.Builder
-	b.Grow(len(state.RawOutput) + len(state.Files)*80)
-	b.WriteString(state.RawOutput)
-
-	// Pre-build path prefix to avoid per-file filepath.Join allocation.
-	// Git status paths are clean relative paths (no double slashes or dots),
-	// so simple concatenation is safe.
+func addRepoState(h *keyHash, repoDir string, state repoState) {
+	h.add(state.RawOutput)
+	// Git status paths are clean relative paths, so a join by concatenation
+	// is safe and allocates less than filepath.Join.
 	pathPrefix := repoDir + "/"
-
-	// Scratch buffer for numeric formatting (avoids strconv.Format* allocs).
-	var numBuf [20]byte
-
 	for _, f := range state.Files {
 		var stat syscall.Stat_t
 		if err := syscall.Lstat(pathPrefix+f, &stat); err != nil {
-			// File may have been deleted between git status and stat;
-			// include a sentinel so deletions also change the hash.
-			b.WriteByte(0)
-			b.WriteString(f)
-			b.WriteString("\x00deleted\x00")
+			// The file can go between git status and the stat. The marker
+			// makes a deletion change the hash too.
+			h.add(f, "deleted")
 			continue
 		}
-		mtime := statMtimeNano(stat)
-		b.WriteByte(0)
-		b.WriteString(f)
-		b.WriteByte(0)
-		b.Write(strconv.AppendInt(numBuf[:0], mtime, 10))
-		b.WriteByte(0)
-		b.Write(strconv.AppendInt(numBuf[:0], stat.Size, 10))
-		b.WriteByte(0)
-		b.Write(strconv.AppendUint(numBuf[:0], stat.Ino, 10))
-		b.WriteByte(0)
-		// A chmod changes the mode and the ctime only: a file read by name
-		// only for its permissions is read again once they allow it.
-		b.Write(strconv.AppendUint(numBuf[:0], uint64(stat.Mode), 10))
-		b.WriteByte(0)
-		b.Write(strconv.AppendInt(numBuf[:0], statCtimeNano(stat), 10))
-		b.WriteByte(0)
+		h.add(f, "file").addUint(uint64(statMtimeNano(stat)), uint64(stat.Size), stat.Ino,
+			uint64(stat.Mode), uint64(statCtimeNano(stat)))
 	}
-	return b.String()
 }
 
 // readStateFile reads the cached state hash.
@@ -148,7 +120,7 @@ func deleteEmptyStateFiles(cacheDir string) {
 // deleteStateFiles removes .state, .head, and .empty, so a failed indexing
 // cycle checks the corpus again on the next search.
 //
-// It keeps .git-committed-v1. That file describes the committed family still on
+// It keeps .git-committed. That file describes the committed family still on
 // disk: a failed build did not change that family, or recorded it right after
 // its publish. Without the file, the next commit rebuilds in full. It clears
 // .head, which is only a fallback.
@@ -156,7 +128,7 @@ func deleteStateFiles(cacheDir string) {
 	removeCacheFile(cacheDir, stateFile)
 	removeCacheFile(cacheDir, headFile)
 	deleteEmptyStateFiles(cacheDir)
-	// A stale .git-committed-v1 cannot give a wrong answer.
+	// A stale .git-committed cannot give a wrong answer.
 	// prepareNativeGitDelta compares it with the commit that the shard
 	// records and rejects a delta when the two differ.
 }
@@ -1226,9 +1198,9 @@ var errNotRegularFile = fmt.Errorf("not a regular file: %w", fs.ErrNotExist)
 // writer blocks, with the build lock held. So the open does not block and does
 // not follow a symlink, and the open file must still be regular. On Linux
 // another program can hold a write lease on the file (a Samba oplock, an NFS
-// delegation): the failed open starts the break of the lease, and the same
-// open works after it (leaseBreak). That wait has no time limit of its own,
-// and the first interrupt ends it.
+// delegation). The failed open starts the break of the lease, and the same open
+// works after it (leaseBreak). That wait has no time limit of its own, and the
+// first interrupt ends it.
 func openWorkTreeFile(ctx context.Context, path string) (*os.File, error) {
 	const flags = os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW
 	var file *os.File
@@ -1341,7 +1313,7 @@ type uncommittedDelta struct {
 // uncommittedDeltaPossible returns the delta that the live uncommitted family
 // can take, or nil for a full rebuild. A delta needs:
 //   - a manifest of the cached state;
-//   - a family that matches .family-v1 (familyIntact);
+//   - a family that matches .family (familyIntact);
 //   - a contiguous family with at most maxUncommittedDeltaShards shards above
 //     the shard count of its last full build (any count when only kept files
 //     changed). With no such count in the manifest, the cap counts every
@@ -1353,7 +1325,7 @@ type uncommittedDelta struct {
 // A delta of removals only reads no file. The function writes nothing, so a
 // build can ask before the publish lock. The build lock keeps other builds
 // out, so the delta stays valid under the publish lock. A read repair can
-// still remove .family-v1 under the publish lock alone. Then familyIntact is
+// still remove .family under the publish lock alone. Then familyIntact is
 // stale, the build writes the manifest again, and the next damaged read
 // repairs once more.
 func uncommittedDeltaPossible(ctx context.Context, repoDir string, store corpusStore, cachedState string, familyIntact bool, files []string) *uncommittedDelta {

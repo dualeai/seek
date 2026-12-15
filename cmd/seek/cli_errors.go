@@ -46,8 +46,10 @@ func reportCLIError(w io.Writer, err error, verbose bool) {
 //
 // Log records use these keys for these values:
 //
-//	root    the display root of a node (plan.displayRoot)
+//	root    the display root of a node (plan.displayRoot); a node that has
+//	        no display root yet uses its canonical root
 //	path    any file or folder path; a lock path uses lock (the lock module)
+//	first   the first path of a list, in a record that counts the list
 //	error   an error value
 //	reason  a short text that says why (Debug)
 //	cause   the user text of a cause (Warn only)

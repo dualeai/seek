@@ -217,9 +217,11 @@ func readExactEOF(reader io.Reader) error {
 
 // parseNativeGitTreeRecord parses one NUL-terminated `ls-tree -z` record. It
 // accepts the blob modes 100644, 100755, and 120000, and the submodule mode
-// 160000 with the type commit. With sizes, the record comes from `ls-tree -l`:
-// the header ends with the blob size, which ls-tree pads to a column, or "-"
-// for a submodule.
+// 160000 with the type commit. With sizes, the record comes from `ls-tree -l`,
+// and the header ends with a size field. ls-tree pads the blob size to a
+// column. It prints "-" for a submodule, and "BAD" for a blob that is not in
+// the local object store (a partial clone). A missing blob has size 0: the
+// build keeps its name only.
 func parseNativeGitTreeRecord(record []byte, sizes bool) (gitTreeEntry, error) {
 	if len(record) == 0 || record[len(record)-1] != 0 {
 		return gitTreeEntry{}, fmt.Errorf("git tree record has no final NUL")
@@ -239,7 +241,7 @@ func parseNativeGitTreeRecord(record []byte, sizes bool) (gitTreeEntry, error) {
 		}
 		sizeRaw := header[cut+1:]
 		header = bytes.TrimRight(header[:cut], " ")
-		if string(sizeRaw) != "-" {
+		if raw := string(sizeRaw); raw != "-" && raw != "BAD" {
 			parsed, ok := parseGitDecimal(sizeRaw)
 			if !ok {
 				return gitTreeEntry{}, fmt.Errorf("malformed Git tree size %q", sizeRaw)

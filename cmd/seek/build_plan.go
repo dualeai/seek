@@ -7,8 +7,8 @@ type gitBuildInputs struct {
 	preState        string // the capture's state hash
 	cachedState     string // the published .state
 	dirty           bool   // the capture has dirty files
-	familyIntact    bool   // the whole family matches .family-v1
-	committedIntact bool   // the committed family matches .family-v1
+	familyIntact    bool   // the whole family matches .family
+	committedIntact bool   // the committed family matches .family
 	committedMember bool   // the committed family has a member
 	committedReady  bool   // committedSnapshotReady: the family holds head
 	vectors         bool   // the search builds the base generation
@@ -86,7 +86,7 @@ type folderBuildInputs struct {
 	stateHash    string // the walk state
 	currentState string // the published .state
 	hasShard     bool   // the family has a shard
-	intact       bool   // the family matches .family-v1
+	intact       bool   // the family matches .family
 	vectors      bool   // the search builds the vector generation
 	// semanticPresent: the generation of stateHash exists; with vectors only.
 	semanticPresent bool

@@ -263,19 +263,12 @@ func makeSemanticUnitIDBuffered(unit semanticUnit, buffer []byte) (semanticUnitI
 		len(unit.language) + len(unit.symbol)
 	buffer = slices.Grow(buffer[:0], wantBytes)
 	buffer = append(buffer, prefix...)
-	buffer = appendSemanticUnitIDField(buffer, unit.path)
-	buffer = appendSemanticUnitIDField(buffer, unit.contentID[:])
+	buffer = appendKeyField(buffer, unit.path)
+	buffer = appendKeyField(buffer, unit.contentID[:])
 	buffer = binary.LittleEndian.AppendUint64(buffer, unit.start)
 	buffer = binary.LittleEndian.AppendUint64(buffer, unit.end)
 	buffer = append(buffer, byte(unit.kind), byte(unit.parserResult))
-	buffer = appendSemanticUnitIDField(buffer, unit.language)
-	buffer = appendSemanticUnitIDField(buffer, unit.symbol)
+	buffer = appendKeyField(buffer, unit.language)
+	buffer = appendKeyField(buffer, unit.symbol)
 	return semanticUnitID(sha256.Sum256(buffer)), buffer
-}
-
-// appendSemanticUnitIDField appends the little-endian length of value, then
-// value.
-func appendSemanticUnitIDField[T ~string | ~[]byte](buffer []byte, value T) []byte {
-	buffer = binary.LittleEndian.AppendUint64(buffer, uint64(len(value)))
-	return append(buffer, value...)
 }

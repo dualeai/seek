@@ -32,12 +32,12 @@ const lateOnAcceleratedProviderName = "coreml-mlprogram-static"
 // configureLateOnProvider adds the Core ML provider to options, with its
 // model cache directory. The CPU part of the session keeps one thread, so it
 // ignores the CPU count of a call.
-func configureLateOnProvider(options *ort.SessionOptions, _ int, model []byte) error {
+func configureLateOnProvider(options *ort.SessionOptions, _ int, _ []byte) error {
 	if err := configureLateOnCPUProvider(options, 1); err != nil {
 		return err
 	}
 	providerOptions := lateOnCoreMLProviderOptions()
-	cacheDirectory, err := lateOnRunCoreMLCacheDirectory(model)
+	cacheDirectory, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		return err
 	}
@@ -59,53 +59,64 @@ func lateOnCoreMLProviderOptions() map[string]string {
 	}
 }
 
-// lateOnRunCoreMLCacheDirectory computes the cache key once for this process
-// and returns the cache directory. The key hashes the whole decoded model,
-// which takes about 10 ms. Three call sites need the directory on one cold
-// start: the session configuration, the provider check, and the cached-verdict
-// read.
-//
-// The key also carries ort.GetVersion(), which is empty until
-// ensureLateOnEnvironment runs. Every caller reaches this through
-// newLateOnRowEncoder, which a *lateOnModel owns, and that model cannot exist
-// before the environment is ready. An empty version is an error, so a broken
-// order fails at once. A key with an empty version would send writers and
-// readers to different directories. The only symptom would be a probe that
-// repeats on every run with no message.
-func lateOnRunCoreMLCacheDirectory(model []byte) (string, error) {
-	lateOnRunCoreMLCache.mutex.Lock()
-	defer lateOnRunCoreMLCache.mutex.Unlock()
-	if lateOnRunCoreMLCache.key == "" {
-		if ort.GetVersion() == "" {
-			return "", fmt.Errorf("the ONNX Runtime is not initialized yet")
-		}
-		lateOnRunCoreMLCache.key = lateOnCoreMLCacheKey(
-			model,
-			ort.GetVersion(),
-			lateOnCoreMLProviderOptions(),
-		)
-	}
-	return lateOnCoreMLCacheDirectoryForKey(lateOnRunCoreMLCache.key)
+// lateOnCoreMLKey is the Core ML cache key of this binary on this host,
+// computed once per process. The ONNX Runtime version comes from the embedded
+// manifest (semanticInferenceRuntime): ensureLateOnEnvironment loads that
+// bundle, so it is the version that the loaded library reports. So the key
+// reads no model and needs no loaded runtime, and the GC names the same folder
+// (coreMLCacheNode).
+var lateOnCoreMLKey = sync.OnceValue(func() string {
+	return lateOnCoreMLCacheKey(semanticModelCompatibility(), semanticInferenceRuntime(), lateOnCoreMLProviderOptions())
+})
+
+// lateOnRunCoreMLCacheDirectory returns the key folder of this binary
+// (lateOnCoreMLKey). Three call sites need it on one cold start: the session
+// configuration, the cached-verdict read, and the provider check.
+func lateOnRunCoreMLCacheDirectory() (string, error) {
+	return lateOnCoreMLCacheDirectoryForKey(lateOnCoreMLKey())
 }
 
-var lateOnRunCoreMLCache struct {
-	mutex sync.Mutex
-	key   string
+// Folders of the compiled Core ML models: reranker/coreml/<format>/<key>.
+// Only this target compiles one, so the names live here.
+const (
+	lateOnCoreMLDir       = "coreml"
+	lateOnCoreMLFormatDir = "mlprogram-static"
+)
+
+// lateOnCoreMLKeyDir is the folder of the compiled model of key.
+func lateOnCoreMLKeyDir(cacheRoot, key string) string {
+	return filepath.Join(cacheRoot, rerankerDir, lateOnCoreMLDir, lateOnCoreMLFormatDir, key)
 }
 
-// lateOnCoreMLCacheDirectoryForKey creates the directory on every call. Seek
-// garbage-collects compiled models, so a resolved path can disappear while the
-// process runs.
+// coreMLCacheNode is the allow-list entry of the compiled Core ML model of this
+// binary on this host: coreml/mlprogram-static/<lateOnCoreMLKey>. ONNX Runtime
+// names the files of the compiled model, so the GC keeps every name of the key
+// folder. The exception is a provider that the provider check rejected on this
+// host. Then no search reads the model (newLateOnRowEncoder takes the CPU
+// provider). Only the verdict stays, so the host does not probe again. A run
+// that pins the provider (SEEK_PROVIDER) compiles it again.
+func coreMLCacheNode(cacheRoot string) (string, *cacheNode) {
+	key := lateOnCoreMLKey()
+	verdict := readLateOnProviderRecord(filepath.Join(lateOnCoreMLKeyDir(cacheRoot, key), lateOnProviderVerdictFile)).verdict
+	return lateOnCoreMLDir, cacheFolder(lateOnCoreMLFormatDir, cacheFolder(key, &cacheNode{
+		folder:      inCoreMLKey,
+		names:       map[string]*cacheNode{lateOnProviderVerdictFile: nil},
+		keepUnknown: verdict != lateOnVerdictRejected,
+	}))
+}
+
+// lateOnCoreMLCacheDirectoryForKey returns the folder of key. It makes the
+// folder on each call (mkdirCache), so a folder that another process removed
+// is made again.
 func lateOnCoreMLCacheDirectoryForKey(key string) (string, error) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
 		return "", err
 	}
-	directory := filepath.Join(providerArtifactRoot(cacheRoot), "mlprogram-static", key)
+	directory := lateOnCoreMLKeyDir(cacheRoot, key)
 	if err := mkdirCache(directory, 0o700); err != nil {
 		return "", fmt.Errorf("create Core ML model cache: %w", err)
 	}
-	touchProviderArtifactUse(directory)
 	return directory, nil
 }
 
@@ -124,15 +135,19 @@ func lateOnHostOSBuild() string {
 	return product + "-" + build
 }
 
-// lateOnCoreMLCacheKey names the compiled model of one runtime, host OS
-// build, provider option set, and model. The option count comes before the
-// options, so the option list and the model field cannot trade bytes.
-func lateOnCoreMLCacheKey(model []byte, runtimeVersion string, providerOptions map[string]string) string {
+// lateOnCoreMLCacheKey names the compiled model. It hashes what decides the
+// compiled model. That is the model identity (semanticModelCompatibility names
+// the embedded model and tokenizer), the ONNX Runtime version, the operating
+// system build, and the provider options in key order. ONNX Runtime reuses a
+// compiled model by folder and never compares its weights, so the identity must
+// be exact. The option count comes before the options, so the option list and
+// the model field cannot trade bytes.
+func lateOnCoreMLCacheKey(modelIdentity, runtimeVersion string, providerOptions map[string]string) string {
 	k := newCacheKey("seek-coreml-cache-v3").add(runtimeVersion, lateOnHostOSBuild()).addUint(uint64(len(providerOptions)))
 	for _, key := range slices.Sorted(maps.Keys(providerOptions)) {
 		k.add(key, providerOptions[key])
 	}
-	return k.addBytes(model).hex(16)
+	return k.add(modelIdentity).hex(16)
 }
 
 // lateOnProbeSession runs the fixed probe batch through one session and hands
@@ -189,38 +204,6 @@ func lateOnRunProbe(
 	return copied, nil
 }
 
-// providerArtifactTouchInterval bounds how often a search rewrites the
-// providerArtifactUsedFile marker. It lives here, apart from the name it
-// bounds, because this file holds the only writer. gc.go compiles on every
-// target, and there the interval would be unused.
-const providerArtifactTouchInterval = 24 * time.Hour
-
-// touchProviderArtifactUse records that this compiled model is still wanted.
-// After the compile, only the rare verdict writes change the directory.
-// MkdirAll and Chmod do not change its modification time. Without the marker,
-// a model used every day ages like an unused one. The collector then removes
-// it, which costs a new compile AND a new provider check. It refreshes at most
-// once a day, so most searches pay no write.
-//
-// It skips a rejected model, which this host does not read again and the
-// collector must be free to remove. That check comes after the interval test,
-// so a warm run pays one stat and no verdict read.
-func touchProviderArtifactUse(directory string) {
-	marker := filepath.Join(directory, providerArtifactUsedFile)
-	if info, err := os.Stat(marker); err == nil &&
-		time.Since(info.ModTime()) < providerArtifactTouchInterval {
-		return
-	}
-	// A rejected verdict means every later run takes the CPU provider and does
-	// not read the compiled model. A refresh would keep tens of megabytes that
-	// the collector could never remove, on the hosts that this check is for.
-	verdict := filepath.Join(directory, lateOnProviderVerdictFile)
-	if readLateOnProviderRecord(verdict).verdict == lateOnVerdictRejected {
-		return
-	}
-	_ = touchCacheMarker(marker)
-}
-
 // lateOnVerdictRecheck, lateOnVerdictFaultsBeforeRejection and
 // lateOnProviderFaultWindow complete the on-disk record format whose two shared
 // spellings semantic_encoder.go declares. They live here because this file
@@ -258,16 +241,16 @@ const lateOnVerdictFaultsBeforeRejection = 2
 const lateOnProviderFaultWindow = 7 * 24 * time.Hour
 
 // lateOnProviderVerdictFile names the cached probe result. It is in the Core
-// ML model cache directory. The key of that directory covers the model bytes,
-// the ONNX Runtime version, the provider options and the operating system
-// build. So the verdict expires when any of those change.
+// ML model cache directory. The key of that directory covers the model
+// identity, the ONNX Runtime version, the provider options and the operating
+// system build. So the verdict expires when any of those change.
 const lateOnProviderVerdictFile = "provider-verdict"
 
 // lateOnVerdictLocation holds the path of the verdict for the provider in use.
 // rejectLateOnAcceleratedProvider runs long after selection, after a vector
 // build, scan, or ranking fault (semanticModelFuture.recordFault). This path
-// saves it from decoding the model again to rebuild a path that selection
-// knew. Selection stores it. An empty value means that selection read no
+// saves it from computing again a path that selection knew. Selection stores
+// it. An empty value means that selection read no
 // verdict in this process (a pinned provider), so there is nothing to reject.
 var lateOnVerdictLocation atomic.Value
 
@@ -371,12 +354,13 @@ func readLateOnProviderRecord(path string) lateOnProviderRecord {
 }
 
 // cachedLateOnProviderVerdict reads a recorded verdict. The cache key
-// depends only on the model bytes, the provider options, the ONNX Runtime
-// version and the operating system build. So this needs no session. It runs
-// before the accelerated session exists, so a rejected host does not compile
-// and destroy a Core ML model on every run.
-func cachedLateOnProviderVerdict(model []byte) string {
-	directory, err := lateOnRunCoreMLCacheDirectory(model)
+// depends only on the model identity, the provider options, the ONNX Runtime
+// version and the operating system build (lateOnCoreMLKey). So this needs no
+// session and no loaded runtime. It runs before the accelerated session
+// exists, so a rejected host does not compile and destroy a Core ML model on
+// every run.
+func cachedLateOnProviderVerdict(_ []byte) string {
+	directory, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		return ""
 	}
@@ -409,7 +393,7 @@ func verifyLateOnAcceleratedProvider(
 	model []byte,
 	accelerated *ort.DynamicAdvancedSession,
 ) (bool, string, error) {
-	directory, err := lateOnRunCoreMLCacheDirectory(model)
+	directory, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		return true, "", err
 	}

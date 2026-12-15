@@ -28,7 +28,7 @@ const (
 	rootTypeFile      rootType = "file"
 
 	// seekIndexGeneration v3 marks the corpora that have the published-family
-	// manifest (.family-v1). A corpus that an older binary built has no
+	// manifest (.family). A corpus that an older binary built has no
 	// manifest. To treat that as damage would rebuild every corpus on every
 	// machine at once. With a new ID, a binary that writes the manifest meets
 	// only corpora that it built. Two binary versions also do not share one
@@ -46,17 +46,21 @@ var zoektCompatibilityVersion = fmt.Sprintf(
 )
 
 // corpusFormatParts are the format versions and the build options that every
-// corpus ID of this binary holds (newCorpusPlan). A change of one gives every
-// corpus a new folder, which a new build fills, so no state hash repeats
-// them. The tag of each state hash (gitCorpusStateHash,
-// newFolderStateHasher) changes with its formula, so a new binary never reads
-// a state file that an old formula wrote.
+// corpus ID of this binary holds in its layout key (corpusLayoutKey). A change
+// of one gives every corpus a new folder, which a new build fills, so no state
+// hash repeats them. The tag of each state hash (gitCorpusStateHash,
+// newFolderStateHasher) changes with its formula. So a new binary never reads a
+// state file that an old formula wrote.
 func corpusFormatParts() []string {
 	return []string{
 		"index_generation", seekIndexGeneration,
 		"document_naming", seekDocumentNamingVersion,
 		"zoekt_compatibility", zoektCompatibilityVersion,
-		"index_options", indexOptionsHash(),
+		"ctags_must_succeed", "true",
+		// TrigramMax always equals SizeMax (indexBuildOptions), so size_max
+		// covers both.
+		"size_max", strconv.FormatInt(documentContentLimit, 10),
+		"shard_max", strconv.Itoa(shardMax),
 	}
 }
 
@@ -185,10 +189,6 @@ func planCorpora(ctx context.Context, operands []string) ([]node, error) {
 // buildGitCorpusPlan gives one physical repository one corpus identity, so
 // every route to it uses one cache directory.
 //
-// The ID part git_committed_backend=native-v1 names the reader of committed
-// content. A corpus that another committed reader built has another ID, so a
-// native delta never extends a shard family that another reader made.
-//
 // The root type is rootTypeWorktree for every on-disk layout: the corpus
 // models the working tree, not the .git layout. The identity is the file
 // identity (dev:ino) of the worktree and of the common directory, never a
@@ -199,8 +199,7 @@ func buildGitCorpusPlan(repoDir, commonDir string) (node, error) {
 	if err != nil {
 		return node{}, fmt.Errorf("stat git common dir: %w", err)
 	}
-	return newCorpusPlan(corpusKindGit, rootTypeWorktree, root,
-		"git_common_dir", commonID, "git_committed_backend", "native-v1")
+	return newCorpusPlan(corpusKindGit, rootTypeWorktree, root, "git_common_dir", commonID)
 }
 
 // planFolderCorpus plans a folder node: a directory or a single file.
@@ -223,10 +222,9 @@ func planFolderCorpus(root string, info os.FileInfo) (node, error) {
 	return plan, nil
 }
 
-// newCorpusPlan gives the node of one corpus. Its ID hashes the kind, the root
-// type, the root's file identity, the format versions, the build options
-// (indexOptionsHash), and extraIDParts. A stat error of the root names the
-// kind.
+// newCorpusPlan gives the node of one corpus. Its ID is the layout key of kind
+// (corpusLayoutKey), then a hash of the kind, the root type, the root's file
+// identity, and extraIDParts. A stat error of the root names the kind.
 func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...string) (node, error) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
@@ -245,10 +243,9 @@ func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...st
 		"kind", string(kind),
 		"root_type", string(rt),
 		"root_identity", rootID,
-	}, corpusFormatParts()...)
-	idParts = append(idParts, extraIDParts...)
-	id := newCorpusID(idParts...)
-	cacheDir := filepath.Join(cacheRoot, corporaDir, string(id))
+	}, extraIDParts...)
+	id := newCorpusID(kind, idParts...)
+	cacheDir := corpusCacheDir(cacheRoot, id)
 	return node{
 		id:          id,
 		kind:        kind,

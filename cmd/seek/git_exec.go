@@ -139,6 +139,11 @@ func (m *commandMemo[V]) get(ctx context.Context, key string, load func(context.
 			return v.(V), nil
 		}
 		v, err, _ := m.flight.Do(key, func() (any, error) {
+			// A caller can miss done just before a run stores it, and then
+			// start a new flight after that run ended: read done again.
+			if v, ok := m.done.Load(key); ok {
+				return v, nil
+			}
 			v, err := load(ctx)
 			if err == nil {
 				m.done.Store(key, v)

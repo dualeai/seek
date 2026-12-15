@@ -100,3 +100,7 @@ func TestLeaseHolderHelper(t *testing.T) {
 	_ = file.Close()
 	os.Exit(0)
 }
+
+// noKernelWaitSafetyWake does nothing on Linux: the kernel wait is a blocking
+// flock, which has no safety wake.
+func noKernelWaitSafetyWake(*testing.T) {}

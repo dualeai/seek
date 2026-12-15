@@ -84,7 +84,7 @@ func searchCapturingWarnings(t *testing.T, dir, term string, operands []string) 
 	var files []string
 	for _, record := range recorder.Records() {
 		if record.Message == "File content is not searchable" {
-			files = append(files, testLogAttrs(record)["file"].(string))
+			files = append(files, testLogAttrs(record)["path"].(string))
 		}
 	}
 	return out, files

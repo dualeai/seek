@@ -12,8 +12,9 @@ import (
 
 // kernelLockWaitSafety bounds one kevent call, so an event that the kernel
 // did not post costs one more try per second, not a wait until Ctrl-C. It is
-// a wake, not a time limit: the wait goes on after it.
-const kernelLockWaitSafety = time.Second
+// a wake, not a time limit: the wait goes on after it. It is a variable only
+// so that a test can prove that the release event alone ends a wait.
+var kernelLockWaitSafety = time.Second
 
 // kernelLockWait waits on a kqueue for NOTE_FUNLOCK on f's file and tries the
 // lock again after each event. XNU posts the event at each flock release of

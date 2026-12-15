@@ -156,7 +156,7 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan folder corpus before upgrade: %v", err)
 	}
-	optionsBefore := indexOptionsHash()
+	partsBefore := strings.Join(corpusFormatParts(), "\x00")
 
 	original := zoektCompatibilityVersion
 	zoektCompatibilityVersion = original + "-upgrade-test"
@@ -176,11 +176,14 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 		before string
 		after  string
 	}{
-		{"index options hash", optionsBefore, indexOptionsHash()},
+		{"corpus format parts", partsBefore, strings.Join(corpusFormatParts(), "\x00")},
 		{"Git corpus ID", string(gitBefore.id), string(gitAfter.id)},
 		{"Git cache directory", gitBefore.cacheDir, gitAfter.cacheDir},
+		// The GC evicts a corpus by the layout key at the start of its ID.
+		{"Git layout key", string(gitBefore.id[:corpusLayoutKeyHexLen]), string(gitAfter.id[:corpusLayoutKeyHexLen])},
 		{"folder corpus ID", string(folderBefore.id), string(folderAfter.id)},
 		{"folder cache directory", folderBefore.cacheDir, folderAfter.cacheDir},
+		{"folder layout key", string(folderBefore.id[:corpusLayoutKeyHexLen]), string(folderAfter.id[:corpusLayoutKeyHexLen])},
 	}
 	for _, check := range checks {
 		if check.before == check.after {

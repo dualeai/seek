@@ -29,13 +29,18 @@ func statDataless(st *unix.Stat_t) bool {
 
 // syncFileData writes the data of f to the drive (fsync(2)). On macOS it does
 // not flush the drive cache: syncFileBarrier orders the writes.
-func syncFileData(f *os.File) error { return unix.Fsync(int(f.Fd())) }
+func syncFileData(f *os.File) error {
+	return retryEINTR(func() error { return unix.Fsync(int(f.Fd())) })
+}
 
-// syncFileBarrier writes the data of f to the drive and puts a barrier after
-// it (fcntl F_BARRIERFSYNC), so a later write, such as the rename that
-// publishes the file or its folder, reaches the disk after it. It costs about
-// 0.7 ms against about 4 ms for F_FULLFSYNC (File.Sync).
+// syncFileBarrier writes the data of f to the drive and puts a barrier after it
+// (fcntl F_BARRIERFSYNC). So a later write, such as the rename that publishes
+// the file or its folder, reaches the disk after it. It costs about 0.7 ms
+// against about 4 ms for F_FULLFSYNC (File.Sync). A file system that has no
+// barrier gets fsync(2) (barrierOrFsync).
 func syncFileBarrier(f *os.File) error {
-	_, err := unix.FcntlInt(f.Fd(), unix.F_BARRIERFSYNC, 0)
-	return err
+	return barrierOrFsync(
+		func() error { _, err := unix.FcntlInt(f.Fd(), unix.F_BARRIERFSYNC, 0); return err },
+		func() error { return unix.Fsync(int(f.Fd())) },
+	)
 }

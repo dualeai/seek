@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 // installPrivateAsset installs fileName in directory, unless the file there
@@ -27,13 +26,8 @@ func installPrivateAsset(
 	if validFileDigest(path, wantBytes, wantSHA256) {
 		return path, nil
 	}
-	// A collection can remove an empty parent (reranker/<version>) between
-	// the steps of MkdirAll, and a second call makes it again. macOS reports
-	// that race as EINVAL, so any error gets the second call.
 	if err := mkdirCache(directory, 0o700); err != nil {
-		if err := mkdirCache(directory, 0o700); err != nil {
-			return "", err
-		}
+		return "", err
 	}
 	err := writeCacheFileAtomic(directory, fileName, 0o700, publishReplace, func(f *os.File) error {
 		return write(f)
@@ -49,11 +43,11 @@ func installPrivateAsset(
 }
 
 // installSemanticRuntime installs the bundled library of a vector engine in
-// semantic/<engine>/<asset key> of the cache, unless a file with its digest is
-// there. It returns the path of the file. engine names the library in
-// errors (USearch, NumKong), and in lowercase it names the folder. It marks
-// the folder as used for GC (touchRuntimeUse).
-func installSemanticRuntime(engine string, compressed []byte, fileName string) (string, error) {
+// its folder (semanticRuntimeDir), unless a file with its digest is there. It
+// returns the path of the file. engine names the library in errors (USearch,
+// NumKong); engineDir and key name its folder, as the GC names it
+// (seekCacheTree).
+func installSemanticRuntime(engine, engineDir, key string, compressed []byte, fileName string) (string, error) {
 	runtimeBytes, err := decodeLateOnAsset(compressed)
 	if err != nil {
 		return "", fmt.Errorf("load %s runtime: %w", engine, err)
@@ -62,11 +56,9 @@ func installSemanticRuntime(engine string, compressed []byte, fileName string) (
 	if err != nil {
 		return "", err
 	}
-	folder := strings.ToLower(engine)
-	dir := filepath.Join(cacheRoot, "semantic", folder, contentKey(compressed))
+	dir := semanticRuntimeDir(cacheRoot, engineDir, key)
 	digest := sha256.Sum256(runtimeBytes)
 	wantSHA256 := hex.EncodeToString(digest[:])
-	defer touchRuntimeUse(dir)
 	return installPrivateAsset(
 		dir,
 		fileName,

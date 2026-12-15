@@ -17,12 +17,13 @@ import (
 )
 
 // fakeCorpusHash returns a hex string of corpusHashHexLen characters made
-// from id: the same shape as newCorpusID, but cheap to make. It returns a
+// from id: the same shape as newCorpusID, but cheap to make. It is a corpus of
+// this layout, so the GC keeps it unless the budget evicts it. It returns a
 // plain string, so callers use it as a path part and convert it with
 // corpusID(...) where they need a corpusID. Distinct ids give distinct hashes
 // (zero-padded hex).
 func fakeCorpusHash(id int) string {
-	return fmt.Sprintf("%0*x", corpusHashHexLen, id)
+	return corpusLayoutKey(corpusKindFolder) + fmt.Sprintf("%0*x", corpusHashHexLen-corpusLayoutKeyHexLen, id)
 }
 
 // seededCorpusBytes is the ledger size of a seeded corpus.
@@ -1236,7 +1237,7 @@ func TestOnNetworkFS_LocalTempDir_ReturnsFalse(t *testing.T) {
 // characters, enumerateCorpusDirs skips every real corpus and GC removes
 // nothing.
 func TestGC_IsCorpusHashName_AcceptsProductionHash(t *testing.T) {
-	id := string(newCorpusID("kind", "git", "root", "/x", "extra", "y"))
+	id := string(newCorpusID(corpusKindGit, "root", "/x", "extra", "y"))
 	if !isCorpusHashName(id) {
 		t.Fatalf("isCorpusHashName must accept production newCorpusID output %q (len=%d)", id, len(id))
 	}
@@ -1310,7 +1311,7 @@ func TestGC_Integration_RunFlowEvictsStale(t *testing.T) {
 		}
 	}
 	search(envCacheBudget + "=1P")
-	staleDir := seedCorpus(t, cacheRoot, string(newCorpusID("stale", "fake")), time.Now().Add(-2*time.Hour))
+	staleDir := seedCorpus(t, cacheRoot, fakeCorpusHash(1), time.Now().Add(-2*time.Hour))
 	// An interval of 0s lets GC run at every call. The budget holds the
 	// searched corpus but not the 1 MiB stale one.
 	search(envGCInterval+"=0s", envCacheBudget+"=512K")
@@ -1357,346 +1358,27 @@ func TestRace_TrashDrainConcurrent(t *testing.T) {
 	}
 }
 
-func TestSweepAgedProviderArtifacts(t *testing.T) {
-	cacheRoot := t.TempDir()
-	base := filepath.Join(cacheRoot, "reranker", "coreml", "mlprogram-static")
-	aged := filepath.Join(base, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-	fresh := filepath.Join(base, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-	for _, dir := range []string{aged, fresh} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "provider-verdict"), []byte("trusted\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	old := time.Now().Add(-30 * 24 * time.Hour)
-	if err := os.Chtimes(aged, old, old); err != nil {
-		t.Fatal(err)
-	}
-	sweepAgedProviderArtifacts(t.Context(), nil, cacheRoot, time.Now().Add(-14*24*time.Hour))
-	if _, err := os.Stat(aged); !os.IsNotExist(err) {
-		t.Fatalf("aged compiled model survived: %v", err)
-	}
-	if _, err := os.Stat(fresh); err != nil {
-		t.Fatalf("fresh compiled model was removed: %v", err)
-	}
-	// A model in daily use carries a fresh access marker and survives, even
-	// though nothing refreshes the directory's own modification time.
-	inUse := filepath.Join(base, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
-	if err := os.MkdirAll(inUse, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(inUse, providerArtifactUsedFile), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(inUse, old, old); err != nil {
-		t.Fatal(err)
-	}
-	sweepAgedProviderArtifacts(t.Context(), nil, cacheRoot, time.Now().Add(-14*24*time.Hour))
-	if _, err := os.Stat(inUse); err != nil {
-		t.Fatalf("a model in daily use was removed: %v", err)
-	}
-	// An aged marker does not save it.
-	if err := os.Chtimes(filepath.Join(inUse, providerArtifactUsedFile), old, old); err != nil {
-		t.Fatal(err)
-	}
-	sweepAgedProviderArtifacts(t.Context(), nil, cacheRoot, time.Now().Add(-14*24*time.Hour))
-	if _, err := os.Stat(inUse); !os.IsNotExist(err) {
-		t.Fatalf("an unused model with an aged marker survived: %v", err)
-	}
-
-	// The sweep removes a directory that an earlier sweep marked and did not
-	// finish, whatever its age: a cut removal makes the directory time new.
-	leftover := filepath.Join(base, providerArtifactDiscardPrefix+"cccccccccccccccccccccccccccccccc")
-	if err := os.MkdirAll(leftover, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sweepAgedProviderArtifacts(t.Context(), nil, cacheRoot, time.Now().Add(-14*24*time.Hour))
-	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
-		t.Fatalf("an unfinished removal survived: %v", err)
-	}
-	if _, err := os.Stat(fresh); err != nil {
-		t.Fatalf("the fresh compiled model was removed: %v", err)
-	}
-
-	// A canceled collection removes no more directories.
-	aged2 := filepath.Join(base, "dddddddddddddddddddddddddddddddd")
-	if err := os.MkdirAll(aged2, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(aged2, old, old); err != nil {
-		t.Fatal(err)
-	}
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	sweepAgedProviderArtifacts(cancelled, nil, cacheRoot, time.Now().Add(-14*24*time.Hour))
-	if _, err := os.Stat(aged2); err != nil {
-		t.Fatalf("a cancelled collection still removed a directory: %v", err)
-	}
-
-	// An absent tree is not an error.
-	sweepAgedProviderArtifacts(t.Context(), nil, t.TempDir(), time.Now())
-}
-
-// TestGCDryRunReportsProviderArtifacts runs seek gc --dry-run. The plan lists
-// the aged compiled model with its count and not the fresh one, and it removes
-// nothing. A cache with no compiled model due prints no compiled-model section.
-func TestGCDryRunReportsProviderArtifacts(t *testing.T) {
-	cacheRoot := t.TempDir()
-	t.Setenv("SEEK_CACHE_DIR", cacheRoot)
-	aged := plantProviderArtifact(t, cacheRoot, "ffffffffffffffffffffffffffffffff", 30*24*time.Hour)
-	fresh := plantProviderArtifact(t, cacheRoot, "11111111111111111111111111111111", 0)
-	dryRun := func() string {
-		t.Helper()
-		return captureStdoutGC(t, func() {
-			if err := runGCCommandCmd(t.Context(), gcCmdOptions{dryRun: true, sort: "name"}); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-	plan := dryRun()
-	if !strings.Contains(plan, "compiled model files to remove: 1 (") || !strings.Contains(plan, aged) {
-		t.Fatalf("the plan omits a compiled model the sweep would remove:\n%s", plan)
-	}
-	if strings.Contains(plan, fresh) {
-		t.Fatalf("the plan lists a compiled model the sweep would keep:\n%s", plan)
-	}
-	// The plan must not remove anything.
-	if _, err := os.Stat(aged); err != nil {
-		t.Fatalf("the plan removed a compiled model: %v", err)
-	}
-	// A cache with nothing due prints no compiled-model section.
-	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
-	if empty := dryRun(); strings.Contains(empty, "compiled model files") {
-		t.Fatalf("an empty plan printed a compiled-model section:\n%s", empty)
-	}
-}
-
-func TestRunGCCollectsCompiledModelsAndRuntimes(t *testing.T) {
-	// Other tests check the helpers directly. This test proves that runGC
-	// calls both sweeps with the 14-day bound. An item of 15 days goes and one
-	// of 13 days stays, so the test fails when runGC drops a call or uses
-	// another bound.
-	cacheRoot := t.TempDir()
-	t.Setenv("SEEK_CACHE_DIR", cacheRoot)
-	aged := plantProviderArtifact(t, cacheRoot, "22222222222222222222222222222222", 15*24*time.Hour)
-	recentModel := plantProviderArtifact(t, cacheRoot, "23232323232323232323232323232323", 13*24*time.Hour)
-	runtime := plantRuntime(t, cacheRoot, "0.0.1", 15*24*time.Hour)
-	recent := plantRuntime(t, cacheRoot, "0.0.2", 13*24*time.Hour)
-	var out bytes.Buffer
-	runGC(t.Context(), gcOptions{
-		skipThrottle: true,
-		writer:       &out,
-	})
-	if _, err := os.Stat(aged); !os.IsNotExist(err) {
-		t.Fatalf("runGC did not collect an aged compiled model: %v", err)
-	}
-	if !strings.Contains(out.String(), "compiled model files removed: 1 (") {
-		t.Fatalf("the collection did not report the reclaim:\n%s", out.String())
-	}
-	if _, err := os.Stat(runtime); !os.IsNotExist(err) {
-		t.Fatalf("runGC did not remove another version's old runtime: %v", err)
-	}
-	if !strings.Contains(out.String(), "retired runtimes removed: 1 (") {
-		t.Fatalf("the collection did not report the removed runtime:\n%s", out.String())
-	}
-	if _, err := os.Stat(recent); err != nil {
-		t.Fatalf("runGC removed a recent runtime: %v", err)
-	}
-	if _, err := os.Stat(recentModel); err != nil {
-		t.Fatalf("runGC removed a recent compiled model: %v", err)
-	}
-}
-
-func TestSweepSkipsAModelAnotherSearchJustUsed(t *testing.T) {
-	// A search refreshes the access marker of a model whose directory is
-	// old. The sweep must keep the model: the marker, not the directory
-	// time, gives its age.
-	cacheRoot := t.TempDir()
-	dir := plantProviderArtifact(t, cacheRoot, "33333333333333333333333333333333", 30*24*time.Hour)
-	// The directory is due by its own timestamp, but a fresh marker
-	// overrides it.
-	if err := os.WriteFile(filepath.Join(dir, providerArtifactUsedFile), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sweepAgedProviderArtifacts(t.Context(), nil, cacheRoot, time.Now().Add(-14*24*time.Hour))
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("the sweep removed a model a search had just used: %v", err)
-	}
-}
-
-func TestGCDryRunListsCompiledModelsAndRuntimes(t *testing.T) {
-	// Other tests check the plans directly. This test proves that the dry-run
-	// command calls both with the 14-day bound and removes nothing. It lists
-	// an item of 15 days, and not one of 13 days.
-	cacheRoot := t.TempDir()
-	t.Setenv("SEEK_CACHE_DIR", cacheRoot)
-	aged := plantProviderArtifact(t, cacheRoot, "44444444444444444444444444444444", 15*24*time.Hour)
-	recentModel := plantProviderArtifact(t, cacheRoot, "45454545454545454545454545454545", 13*24*time.Hour)
-	runtime := plantRuntime(t, cacheRoot, "0.0.1", 15*24*time.Hour)
-	recent := plantRuntime(t, cacheRoot, "0.0.2", 13*24*time.Hour)
-	stdout := captureStdoutGC(t, func() {
-		if err := runGCCommandCmd(t.Context(), gcCmdOptions{dryRun: true, sort: "name"}); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if !strings.Contains(stdout, aged) {
-		t.Fatalf("the dry run did not list a compiled model it would remove:\n%s", stdout)
-	}
-	if _, err := os.Stat(aged); err != nil {
-		t.Fatalf("the dry run removed a compiled model: %v", err)
-	}
-	if !strings.Contains(stdout, runtime) {
-		t.Fatalf("the dry run did not list a runtime it would remove:\n%s", stdout)
-	}
-	if _, err := os.Stat(runtime); err != nil {
-		t.Fatalf("the dry run removed a runtime: %v", err)
-	}
-	if strings.Contains(stdout, recent) || strings.Contains(stdout, recentModel) {
-		t.Fatalf("the dry run lists a recent runtime or compiled model:\n%s", stdout)
-	}
-}
-
-// TestGCAllRemovesCompiledModelsAndOtherVersionsRuntimes plans and runs gc
-// --all: a compiled model and a runtime of another version, both one day old,
-// go too.
-func TestGCAllRemovesCompiledModelsAndOtherVersionsRuntimes(t *testing.T) {
-	cacheRoot := t.TempDir()
-	t.Setenv("SEEK_CACHE_DIR", cacheRoot)
-	recent := plantRuntime(t, cacheRoot, "0.0.2", 24*time.Hour)
-	model := plantProviderArtifact(t, cacheRoot, "56565656565656565656565656565656", 24*time.Hour)
-	stdout := captureStdoutGC(t, func() {
-		if err := runGCCommandCmd(t.Context(), gcCmdOptions{dryRun: true, all: true, sort: "name"}); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if !strings.Contains(stdout, recent) || !strings.Contains(stdout, model) {
-		t.Fatalf("the --all dry run does not list a recent runtime and a recent compiled model:\n%s", stdout)
-	}
-	runGC(t.Context(), gcOptions{skipThrottle: true, evictAll: true})
-	if _, err := os.Stat(recent); !os.IsNotExist(err) {
-		t.Fatalf("gc --all kept a recent runtime of another version: %v", err)
-	}
-	if _, err := os.Stat(model); !os.IsNotExist(err) {
-		t.Fatalf("gc --all kept a recent compiled model: %v", err)
-	}
-}
-
-// TestRetireRuntimesRenamesBeforeTheRemoval makes the removal fail part way.
-// The runtime path must be gone, and the renamed leftover waits for the next
-// sweep.
-func TestRetireRuntimesRenamesBeforeTheRemoval(t *testing.T) {
-	cacheRoot := t.TempDir()
-	runtime := plantRuntime(t, cacheRoot, "0.0.1", 30*24*time.Hour)
-	locked := filepath.Join(runtime, "locked")
-	writeFixtureFile(t, filepath.Join(locked, "lib"), "x")
-	if err := os.Chmod(locked, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	// The removal fails part way only for a user who cannot change a mode-0500
-	// folder. Root can, so the test fails for root with the cause.
-	if err := os.WriteFile(filepath.Join(locked, "probe"), nil, 0o644); err == nil {
-		t.Fatalf("the test user adds a file to the mode-0500 folder %s, so the removal cannot fail part way", locked)
-	}
-	leftover := filepath.Join(filepath.Dir(runtime), providerArtifactDiscardPrefix+filepath.Base(runtime))
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(leftover, "locked"), 0o700) })
-	stamp := time.Now().Add(-30 * 24 * time.Hour)
-	if err := os.Chtimes(runtime, stamp, stamp); err != nil {
-		t.Fatal(err)
-	}
-	sweepRetiredRuntimes(t.Context(), nil, cacheRoot, time.Now().Add(-providerArtifactMaxAge))
-	if _, err := os.Stat(runtime); !os.IsNotExist(err) {
-		t.Fatalf("a half-removed runtime stays at its path: %v", err)
-	}
-	if _, err := os.Stat(leftover); err != nil {
-		t.Fatalf("no renamed leftover: %v", err)
-	}
-}
-
-// TestRetireRuntimesSkipsARuntimeUsedAfterTheList lists an old runtime, then
-// uses it before the removal step. The step reads the age again and keeps it.
-func TestRetireRuntimesSkipsARuntimeUsedAfterTheList(t *testing.T) {
-	cacheRoot := t.TempDir()
-	runtime := plantRuntime(t, cacheRoot, "0.0.1", 30*24*time.Hour)
-	before := time.Now().Add(-providerArtifactMaxAge)
-	due := retiredRuntimes(cacheRoot, before)
-	if !slices.Contains(due, runtime) {
-		t.Fatalf("due=%v, want %s", due, runtime)
-	}
-	touchRuntimeUse(runtime)
-	var report bytes.Buffer
-	retireRuntimes(t.Context(), &report, cacheRoot, before, due)
-	if _, err := os.Stat(runtime); err != nil {
-		t.Fatalf("the sweep removed a runtime used after the list: %v", err)
-	}
-	if report.Len() > 0 {
-		t.Fatalf("report=%q, want no removed runtime", report.String())
-	}
-}
-
-// plantRuntime creates a runtime directory of another Seek version under
-// cacheRoot, ages it, and returns it.
-func plantRuntime(tb testing.TB, cacheRoot, version string, age time.Duration) string {
-	tb.Helper()
-	dir := filepath.Join(cacheRoot, rerankerDir, version, "runtime")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		tb.Fatal(err)
-	}
-	stamp := time.Now().Add(-age)
-	if err := os.Chtimes(dir, stamp, stamp); err != nil {
-		tb.Fatal(err)
-	}
-	return dir
-}
-
-// plantProviderArtifact creates a compiled model directory under cacheRoot and
-// backdates it by age when age is positive. It returns the directory.
-func plantProviderArtifact(tb testing.TB, cacheRoot, key string, age time.Duration) string {
-	tb.Helper()
-	dir := filepath.Join(cacheRoot, "reranker", "coreml", "mlprogram-static", key)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		tb.Fatal(err)
-	}
-	if age > 0 {
-		stamp := time.Now().Add(-age)
-		if err := os.Chtimes(dir, stamp, stamp); err != nil {
-			tb.Fatal(err)
-		}
-	}
-	return dir
-}
-
-// TestOrphanManifestTmpNames checks temp names that the orphan sweep removes:
-// the temporary files of the family manifest and of the .bm25-v2 and .size
-// records (cacheTempBase). The records, .state, and its temporary file stay.
-func TestOrphanManifestTmpNames(t *testing.T) {
-	for name, want := range map[string]bool{
-		familyManifestFile + cacheTempInfix + "1": true,
-		bm25StatsFile + cacheTempInfix + "1":      true,
-		corpusSizeFile + cacheTempInfix + "2":     true,
-		bm25StatsFile:                             false,
-		corpusSizeFile:                            false,
-		stateFile:                                 false,
-		stateFile + cacheTempInfix + "3":          false,
-	} {
-		if got := isOrphanManifestTmpName(name); got != want {
-			t.Errorf("isOrphanManifestTmpName(%q) = %t, want %t", name, got, want)
-		}
-	}
-}
-
-// TestSweepCorpusOrphansRemovesOldSharedTmpFiles runs the orphan sweep on a
-// corpus that holds the temp files of killed writers. The files older than
-// one hour go. A fresh temp file and the records stay.
-func TestSweepCorpusOrphansRemovesOldSharedTmpFiles(t *testing.T) {
-	dir := t.TempDir()
+// TestGCRemovesWhatTheAllowListDoesNotHold seeds the cache with the paths of
+// this binary and with paths that no process of this binary writes. A dry run
+// lists the unused paths outside the corpora and removes nothing. The GC then
+// removes every unused path, also in a corpus of this layout, and keeps every
+// path of this binary, a young temporary file of a held name, and every name
+// of the root that Seek does not own. It keeps the leftovers of a corpus that
+// a build holds, and evicts the corpus of another layout. A second GC over
+// the budget evicts a corpus of another layout first, so an older corpus of
+// this layout stays: the budget evicts the unit-store segments before any
+// corpus, so that check runs after the unit row is proven.
+func TestGCRemovesWhatTheAllowListDoesNotHold(t *testing.T) {
+	root := cacheRootForTest(t)
 	now := time.Now()
-	old := now.Add(-2 * time.Hour)
-	write := func(name string, at time.Time) string {
+	aged := now.Add(-2 * time.Hour)
+	write := func(at time.Time, parts ...string) string {
 		t.Helper()
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		path := filepath.Join(append([]string{root}, parts...)...)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chtimes(path, at, at); err != nil {
@@ -1704,163 +1386,220 @@ func TestSweepCorpusOrphansRemovesOldSharedTmpFiles(t *testing.T) {
 		}
 		return path
 	}
-	gone := []string{write(bm25StatsFile+cacheTempInfix+"1", old), write(corpusSizeFile+cacheTempInfix+"2", old)}
-	kept := []string{write(bm25StatsFile+cacheTempInfix+"3", now), write(bm25StatsFile, old), write(corpusSizeFile, old)}
-	sweepCorpusOrphans(corpusDirEntry{name: "c", path: dir}, now)
-	for _, path := range gone {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("%s stays after the sweep: %v", filepath.Base(path), err)
-		}
-	}
-	for _, path := range kept {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("the sweep removed %s: %v", filepath.Base(path), err)
-		}
-	}
-}
-
-// TestSweepRetiredRuntimesKeepsThisBinarysRuntimes plans and runs the runtime
-// sweep. The sweep removes old runtimes of other versions and a cut sweep's
-// leftover. Each runtime counts by its own age. It keeps this
-// binary's runtimes, other provider caches, and recent or used runtimes. The
-// plan lists each runtime that the sweep removes. An emptied or old empty
-// version directory goes; a new empty one stays.
-func TestSweepRetiredRuntimesKeepsThisBinarysRuntimes(t *testing.T) {
-	bundle, err := lateOnRuntimeForPlatform()
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	now := time.Now()
-	old := now.Add(-30 * 24 * time.Hour)
-	// dir makes root/parts with a file and ages every directory of the path.
-	dir := func(at time.Time, parts ...string) string {
+	// ageDir gives a folder its old time after its files are written.
+	ageDir := func(path string) string {
 		t.Helper()
-		path := filepath.Join(append([]string{root}, parts...)...)
-		writeFixtureFile(t, filepath.Join(path, "lib"), "x")
-		for p := path; p != root; p = filepath.Dir(p) {
-			if err := os.Chtimes(p, at, at); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return path
-	}
-	// touched marks a directory as used now, as touchRuntimeUse does.
-	touched := func(path string) string {
-		t.Helper()
-		if err := os.Chtimes(path, now, now); err != nil {
+		if err := os.Chtimes(path, aged, aged); err != nil {
 			t.Fatal(err)
 		}
 		return path
 	}
+	rel := func(path string) string {
+		t.Helper()
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return relative
+	}
+	bundle, err := lateOnRuntimeForPlatform()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := rel(lateOnRuntimeDir(root, bundle))
+	numkongDir := rel(semanticRuntimeDir(root, semanticNumKongDir, semanticNumKongAssetKey()))
+
 	kept := []string{
-		dir(old, rerankerDir, bundle.Version, bundle.SHA256),
-		dir(old, "semantic", "usearch", semanticUSearchAssetKey()),
-		dir(old, "semantic", "numkong", semanticNumKongAssetKey()),
-		dir(old, rerankerDir, "coreml", "mlprogram-static", "key"),
-		dir(now, rerankerDir, "0.0.2", "recent"),
-		touched(dir(old, rerankerDir, "0.0.4", "used")),
-		dir(old, rerankerDir, "otherprovider", "key"),
+		write(now, "Cache.db"),
+		write(now, "com.apple.e5rt.e5bundlecache", "26B131", "x"),
+		write(now, "search-assets-upgrade", "x"),
+		write(now, rel(semanticUnitsDirFor(root)), "00000000000000000001-1.seg"),
+		write(now, runtimeDir, bundle.FileName),
+		write(now, runtimeDir, bundle.FileName+cacheTempInfix+"1"),
+		write(now, numkongDir, semanticNumKongRuntimeFileName),
 	}
-	stale := dir(old, rerankerDir, "0.0.5", "stale")
-	touched(filepath.Dir(stale))
-	gone := []string{
-		stale,
-		dir(old, rerankerDir, "0.0.1", "retired"),
-		dir(old, rerankerDir, bundle.Version, "retired-sha"),
-		dir(old, "semantic", "usearch", "retired"),
-		dir(old, "semantic", "numkong", "retired"),
-		dir(now, "semantic", "usearch", providerArtifactDiscardPrefix+"cut"),
+	// rootGone are the paths that the dry run lists: the top of each unused
+	// subtree outside the corpora. The Core ML row is apart: its top path
+	// differs per target.
+	rootGone := []string{
+		write(now, corporaDir, "junk"),
+		filepath.Dir(write(now, corporaDir, "not-a-hash", "x")),
+		filepath.Dir(write(now, corporaDir, semanticUnitsDir, "00ff", "1-1.seg")),
+		write(aged, runtimeDir, bundle.FileName+cacheTempInfix+"2"),
+		write(now, runtimeDir, "junk"),
+		filepath.Dir(write(now, rerankerDir, "0.0.1", "x")),
+		filepath.Dir(write(now, rerankerDir, bundle.Version, "other-sha", "x")),
+		filepath.Dir(write(now, rerankerDir, bundle.Version, ".discarding-x", "x")),
+		filepath.Dir(write(now, semanticRuntimesDir, semanticNumKongDir, "0123", "x")),
+		write(now, semanticRuntimesDir, "junk"),
 	}
-	// An old empty version directory is no runtime, but it goes. A new one
-	// can be an install in progress, so it stays.
-	empty := filepath.Join(root, rerankerDir, "0.0.7")
-	newEmpty := filepath.Join(root, rerankerDir, "0.0.8")
-	for _, path := range []string{empty, newEmpty} {
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
+	gone := append(slices.Clone(rootGone),
+		write(now, rerankerDir, "coreml", "mlprogram-static", strings.Repeat("0", 32), "model.txt"))
+
+	// Corpus 1, used now: the records of this binary stay, the records of
+	// another format and the leftovers go. Its ledger counts a few bytes.
+	corpus1 := fakeCorpusHash(1)
+	seedCorpus(t, root, corpus1, now)
+	for _, name := range []string{stateFile, joinedGenerationFile, semanticLineageFile, bm25StatsFile, swappingMarkerFile} {
+		kept = append(kept, write(now, corporaDir, corpus1, name))
 	}
-	if err := os.Chtimes(empty, old, old); err != nil {
+	// The temporary file of each record writer (writeCacheFileAtomic): a young
+	// one can be a write in flight and stays, an aged one is the leftover of
+	// a killed writer and goes.
+	for _, name := range []string{
+		stateFile, headFile, emptyFile, committedGitStateFile, lexicalMissingBlobsFile,
+		semanticLineageFile, joinedGenerationFile, swappingMarkerFile,
+	} {
+		kept = append(kept, write(now, corporaDir, corpus1, name+cacheTempInfix+"young"))
+		gone = append(gone, write(aged, corporaDir, corpus1, name+cacheTempInfix+"aged"))
+	}
+	kept = append(kept,
+		write(now, corporaDir, corpus1, corpusIndexDir, "x_v16.00000"+shardSuffix),
+		write(now, corporaDir, corpus1, corpusIndexDir, "x_v16.00000"+metaSuffix),
+		write(now, corporaDir, corpus1, corpusIndexDir, familyManifestFile),
+		write(now, corporaDir, corpus1, corpusIndexDir, buildDirPrefix+"4-5-6", "x"),
+	)
+	gone = append(gone,
+		write(now, corporaDir, corpus1, ".bm25-v2"),
+		write(now, corporaDir, corpus1, ".joined-v1"),
+		write(aged, corporaDir, corpus1, folderManifestFileName+cacheTempInfix+"2"),
+		ageDir(filepath.Dir(write(aged, corporaDir, corpus1, corpusIndexDir, buildDirPrefix+"1-2-3", "x"))),
+		write(now, corporaDir, corpus1, corpusIndexDir, semanticGenerationPrefix+"0000", "x"),
+		write(now, corporaDir, corpus1, corpusIndexDir, "junk"),
+	)
+	if err := os.WriteFile(filepath.Join(root, corporaDir, corpus1, corpusSizeFile), []byte("0"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	kept = append(kept, newEmpty)
-	var report bytes.Buffer
-	// The plan is the output of seek gc --dry-run on this cache.
-	t.Setenv("SEEK_CACHE_DIR", root)
-	plan := captureStdoutGC(t, func() {
-		if err := runGCCommandCmd(t.Context(), gcCmdOptions{dryRun: true, sort: "name"}); err != nil {
-			t.Fatal(err)
+
+	// Corpus 2, used now, under a build: its leftover waits for the next GC.
+	corpus2 := fakeCorpusHash(2)
+	holdLock(t, buildLock, seedCorpus(t, root, corpus2, now), lockExclusive)
+	kept = append(kept, write(now, corporaDir, corpus2, "junk"))
+
+	// otherLayout names a corpus whose layout key is not one of this binary.
+	current := corpusLayouts()
+	otherLayout := func(id int) string {
+		t.Helper()
+		for _, prefix := range []string{"00000000", "11111111"} {
+			name := prefix + fmt.Sprintf("%0*x", corpusHashHexLen-corpusLayoutKeyHexLen, id)
+			if !current(corpusID(name)) {
+				return name
+			}
 		}
-	})
-	// Each runtime holds one byte, so the bytes show the size measure too.
-	if !strings.Contains(plan, "retired runtimes to remove: 6 (6B)") {
-		t.Errorf("plan=%q, want 6 runtimes (6B) to remove", plan)
+		t.Fatal("no prefix outside the layout keys of this binary")
+		return ""
 	}
-	for _, path := range gone {
-		if !strings.Contains(plan, path) {
-			t.Errorf("the plan does not list %s", path)
+	corpus3 := otherLayout(3)
+	gone = append(gone, seedCorpus(t, root, corpus3, now.Add(-24*time.Hour)))
+	corpus4 := fakeCorpusHash(4)
+	kept = append(kept, seedCorpus(t, root, corpus4, now.Add(-48*time.Hour)))
+
+	plan := runGCCapture(t, "--dry-run")
+	if !strings.Contains(plan, "unused files to remove:") {
+		t.Fatalf("the dry run lists no unused file:\n%s", plan)
+	}
+	for _, path := range rootGone {
+		if !strings.Contains(plan, path+"\n") {
+			t.Errorf("the dry run does not list %s:\n%s", path, plan)
 		}
 	}
-	sweepRetiredRuntimes(t.Context(), &report, root, now.Add(-providerArtifactMaxAge))
+	requireRow(t, plan, corpus3, "evicted")
+	requireRow(t, plan, corpus4, "kept")
+	for _, path := range append(slices.Clone(kept), gone...) {
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("the dry run removed %s: %v", path, err)
+		}
+	}
+
+	var out bytes.Buffer
+	runGC(t.Context(), gcOptions{skipThrottle: true, writer: &out})
 	for _, path := range kept {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("the sweep removed %s: %v", path, err)
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("the GC removed %s: %v", path, err)
 		}
 	}
 	for _, path := range gone {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Errorf("%s stays after the sweep: %v", path, err)
+		if _, err := os.Lstat(path); err == nil {
+			t.Errorf("the GC kept %s", path)
 		}
 	}
-	if !strings.Contains(report.String(), "retired runtimes removed: 6 (6B)") {
-		t.Errorf("report=%q, want 6 removed runtimes (6B)", report.String())
+	requireRow(t, out.String(), corpus3, "evicted")
+	requireRow(t, out.String(), corpus4, "kept")
+	if !strings.Contains(out.String(), "unused files removed:") {
+		t.Errorf("the GC does not count the unused files:\n%s", out.String())
 	}
-	if _, err := os.Stat(filepath.Join(root, rerankerDir, "0.0.1")); !os.IsNotExist(err) {
-		t.Errorf("the emptied version directory stays: %v", err)
-	}
-	if _, err := os.Stat(empty); !os.IsNotExist(err) {
-		t.Errorf("the old empty version directory stays: %v", err)
-	}
+
+	// Over the budget, the corpus of another layout goes first. The eviction
+	// of corpus 5 makes the cache fit, so corpus 4, older, stays. Corpora 1
+	// and 2 are used by this process, so the budget skips them.
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes*5/2))
+	corpus5 := otherLayout(5)
+	seedCorpus(t, root, corpus5, now.Add(-24*time.Hour))
+	out.Reset()
+	runGC(t.Context(), gcOptions{skipThrottle: true, writer: &out})
+	requireRow(t, out.String(), corpus5, "evicted")
+	requireRow(t, out.String(), corpus4, "kept")
 }
 
-// TestRuntimeUseTouchesItsDirectory ages the installed ONNX Runtime, USearch,
-// and NumKong directories, then uses each runtime again. Each use must move its
-// directory's time to now. sweepRetiredRuntimes reads that time.
-func TestRuntimeUseTouchesItsDirectory(t *testing.T) {
-	t.Setenv("SEEK_CACHE_DIR", t.TempDir())
+// TestGCKeepsEveryFileOfThisVersion runs the writers of this binary: the
+// runtime installs, and a folder search that builds text and vectors and then
+// a text-only search after a change. The text-only build removes the
+// descriptor and keeps the generation, which a later vector build can bind.
+// The GC must keep every file that the writers made: it uses the keys of the
+// writers.
+func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
+	requireTools(t)
+	resetNFSCheck(t)
+	root := cacheRootForTest(t)
 	bundle, err := lateOnRuntimeForPlatform()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		name    string
-		install func() (string, error)
-	}{
-		{"onnx runtime", func() (string, error) { return ensureLateOnRuntime(bundle) }},
-		{"usearch", extractSemanticUSearchRuntime},
-		{"numkong", extractSemanticNumKongRuntime},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			path, err := test.install()
-			if err != nil {
-				t.Fatal(err)
-			}
-			dir := filepath.Dir(path)
-			old := time.Now().Add(-30 * 24 * time.Hour)
-			if err := os.Chtimes(dir, old, old); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := test.install(); err != nil {
-				t.Fatal(err)
-			}
-			info, err := os.Stat(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if time.Since(info.ModTime()) > time.Hour {
-				t.Fatalf("directory time after a use: %v, want now", info.ModTime())
-			}
+	if _, err := ensureLateOnRuntime(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractSemanticUSearchRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractSemanticNumKongRuntime(); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	writeFileAt(t, dir, "a.go", "package a\n// zqallowlist one\n")
+	if out, _, err := stubSearch(t, payloadFar, "zqallowlist", dir); err != nil || !strings.Contains(out, "a.go") {
+		t.Fatalf("vector search: err=%v output:\n%s", err, out)
+	}
+	writeFileAt(t, dir, "a.go", "package a\n// zqallowlist two\n")
+	if out, err := seek(t, "--lexical-only", "zqallowlist", dir); err != nil || !strings.Contains(out, "a.go") {
+		t.Fatalf("text search: err=%v output:\n%s", err, out)
+	}
+	plans, err := planCorpora(t.Context(), []string{dir})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	if _, err := os.Stat(filepath.Join(plans[0].cacheDir, joinedGenerationFile)); err == nil {
+		t.Fatal("the text-only build kept the descriptor")
+	}
+	if generations := semanticGenerationDirsIn(plans[0].indexDir); len(generations) == 0 {
+		t.Fatal("the text-only build removed the generation")
+	}
+
+	list := func() []string {
+		return cachePathsMatching(t, root, func(name string) bool {
+			return name != gcLockFile && name != gcStampFile && name != gcTrashDir
 		})
+	}
+	before := list()
+	runGC(t.Context(), gcOptions{skipThrottle: true})
+	after := list()
+	var missing []string
+	for _, path := range before {
+		if !slices.Contains(after, path) {
+			missing = append(missing, path)
+		}
+	}
+	if len(missing) != 0 {
+		t.Fatalf("the GC removed paths of this version: %v", missing)
 	}
 }

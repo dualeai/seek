@@ -32,7 +32,7 @@ import (
 const (
 	maxFolderDeltaShards   = 64
 	folderManifestVersion  = 3
-	folderManifestFileName = ".folder-manifest-v1"
+	folderManifestFileName = ".folder-manifest"
 )
 
 // folderChecksumTable is the CRC-64 table of Zoekt's document checksum

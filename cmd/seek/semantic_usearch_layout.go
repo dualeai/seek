@@ -230,7 +230,9 @@ func (planner *semanticUSearchShardPlanner) take() []semanticUSearchShardPlan {
 	return plans
 }
 
-// semanticUSearchCutAnchor hashes a file path for the cut rule.
+// semanticUSearchCutAnchor hashes a file path for the cut rule. It keeps its
+// own framing, not keyHash: a new value would move every cut and build every
+// graph again.
 func semanticUSearchCutAnchor(path string) uint64 {
 	sum := sha256.Sum256(append([]byte("seek-usearch-cut-v1\x00"), path...))
 	return binary.LittleEndian.Uint64(sum[:8])

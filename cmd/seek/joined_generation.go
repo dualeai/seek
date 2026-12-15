@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	joinedGenerationFile    = ".joined-v1"
+	joinedGenerationFile    = ".joined"
 	joinedGenerationVersion = 2
 	// joinedGenerationMaxBytes bounds the read of a damaged descriptor. A
 	// descriptor that Seek writes holds only short hashes, far below it.

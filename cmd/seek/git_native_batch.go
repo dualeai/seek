@@ -213,6 +213,11 @@ func (b *nativeGitBatch) read(infos []gitBlobInfo, consume func(fileContent) err
 	return nil
 }
 
+// closeEstimate ends the session of a size estimate (gitStream.finish). It
+// writes no missing-blob warning: the build writes it, with the count of the
+// blobs that it reads.
+func (b *nativeGitBatch) closeEstimate() error { return b.stream.finish() }
+
 // close ends the session (gitStream.finish). It writes the missing-blob
 // warning once per repository and command.
 func (b *nativeGitBatch) close() error {

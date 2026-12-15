@@ -768,7 +768,7 @@ def main() -> int:
             )
         if 'msg="Searched semantic index" backend=usearch' not in sample_log:
             stop(f"sample {sample} did not use USearch for semantic retrieval", 1)
-        if len(list(corpora.rglob(".joined-v1"))) != 1 or len(
+        if len(list(corpora.rglob(".joined"))) != 1 or len(
             list(corpora.glob("**/semantic-*/manifest.json"))
         ) != 1:
             stop(f"sample {sample} did not publish one joined generation", 1)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,7 +36,7 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		return fmt.Errorf("resolve cache root: %w", err)
 	}
 
-	corporaPath := filepath.Join(cacheRoot, corporaDir)
+	corporaPath := cacheCorporaDir(cacheRoot)
 	if opts.dryRun {
 		// An absent cache is an empty plan. Do not create it only to report
 		// that it contains no corpora.
@@ -49,12 +48,15 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		if err != nil {
 			return fmt.Errorf("compute the cache budget: %w", err)
 		}
+		evict = planOtherLayouts(entries, evict)
 		reportGCPlan(ctx, os.Stdout, cacheRoot, entries, evict, sortKey)
-		before := time.Now().Add(-providerArtifactAge(opts.all))
-		reportDirPlan(os.Stdout, "compiled model files", agedProviderArtifacts(ctx, cacheRoot, before),
-			"Seek compiles these again when it needs them.")
-		reportDirPlan(os.Stdout, "retired runtimes", retiredRuntimes(cacheRoot, before),
-			"Seek extracts these again when a version that needs them runs.")
+		// The plan lists the paths outside the corpora that the allow-list
+		// does not hold. The leftovers inside a corpus are not listed.
+		var unused []string
+		sweepCacheDir(ctx, cacheRoot, seekCacheTree(cacheRoot), time.Now(), func(path string) {
+			unused = append(unused, path)
+		})
+		reportDirPlan(os.Stdout, "unused files", unused, "This version of Seek does not use them.")
 		return nil
 	}
 
@@ -62,10 +64,7 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		return fmt.Errorf("create cache root: %w", err)
 	}
 	if cacheOnNetworkFS() {
-		slog.Warn(
-			"Seek cache is on a network file system; gc disabled. "+gcLocalCacheHint,
-			"path", cacheRoot,
-		)
+		warnNetworkCache(cacheRoot, "gc")
 		return nil
 	}
 	if _, err := enumerateCorpusDirs(corporaPath); err != nil {
@@ -319,9 +318,14 @@ func sanitizeCell(s string) string {
 }
 
 // truncateHash fits a corpus hash in the 10-byte CORPUS column: a longer hash
-// keeps its first 5 and last 2 characters around "...".
+// keeps its first 5 and last 2 characters around "...". A corpus ID starts
+// with the layout key, which every corpus of a kind shares, so the cell skips
+// it.
 func truncateHash(h corpusID) string {
 	s := string(h)
+	if len(s) == corpusHashHexLen {
+		s = s[corpusLayoutKeyHexLen:]
+	}
 	if len(s) <= 10 {
 		return s
 	}
@@ -410,10 +414,9 @@ func corpusDirSize(path string) int64 {
 	return total
 }
 
-// reportDirPlan lists the directories outside the corpus table that a
-// collection would remove (sweepAgedProviderArtifacts, sweepRetiredRuntimes).
-// Without it, a plan would not show all that GC deletes. It prints nothing
-// when no directory is due.
+// reportDirPlan lists the paths outside the corpus table that the collection
+// would remove (sweepCacheDir on seekCacheTree). Without it, a plan would not
+// show all that GC deletes. It prints nothing when no path is due.
 func reportDirPlan(w io.Writer, label string, due []string, footer string) {
 	if len(due) == 0 {
 		return

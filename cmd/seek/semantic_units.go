@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,19 +25,11 @@ import (
 // the one cache budget. No live generation references its segments, so they
 // go first, oldest first, when the cache is over budget.
 const (
-	semanticUnitsDir         = "units"
 	semanticUnitsMagic       = "SEEKUNIT"
 	semanticUnitsHeaderBytes = len(semanticUnitsMagic) + 8
 	semanticUnitRecordBytes  = 32 + semanticFineVectorBytesPerUnit + semanticCoarseVectorBytesPerUnit
 	semanticUnitsSegmentExt  = ".seg"
 )
-
-// semanticUnitsDirFor is the store of one row-key prefix
-// (semanticRowKeyPrefix): a new model, representation, codec, or inference
-// runtime starts a new store.
-func semanticUnitsDirFor(cacheRoot string) string {
-	return filepath.Join(cacheRoot, corporaDir, semanticUnitsDir, hex.EncodeToString(semanticRowKeyPrefix()[:16]))
-}
 
 // semanticUnitSegment is one mapped segment: records sorted by key.
 type semanticUnitSegment struct {
@@ -229,7 +220,9 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 	// complete one maps as a valid segment. A writer that merges it holds its
 	// records, so this rename can fail with no loss. An eviction that removes
 	// it makes the rename fail too. That plan would also remove the renamed
-	// segment, which is as new and at least as large.
+	// segment, which is as new and at least as large. It does not use
+	// writeCacheFileAtomic: that temporary name has no .seg end, and the
+	// store has no lock.
 	name := fmt.Sprintf("%020d-%d%s", time.Now().UnixNano(), os.Getpid(), semanticUnitsSegmentExt)
 	temp := filepath.Join(dir, "."+name)
 	file, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -316,7 +309,7 @@ func semanticVectorsValid(fine *semanticFineF16Vectors, coarse *semanticCoarseSN
 // semanticUnitsSegments lists the segments of every store (one for each
 // row-key prefix) as eviction candidates.
 func semanticUnitsSegments(cacheRoot string) []corpusDirEntry {
-	base := filepath.Join(cacheRoot, corporaDir, semanticUnitsDir)
+	base := cacheUnitsDir(cacheRoot)
 	stores, err := os.ReadDir(base)
 	if err != nil {
 		return nil

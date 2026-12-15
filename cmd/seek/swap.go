@@ -282,7 +282,7 @@ func (s familyScan) familyComplete() bool {
 // familyManifestFile records the name and size of each published shard and
 // sidecar. It stays in indexDir so removing the index also removes its
 // manifest.
-const familyManifestFile = ".family-v1"
+const familyManifestFile = ".family"
 
 // writeFamilyManifest records the intended published set. The caller supplies
 // this set because a scan after publication could include an unrelated file
@@ -412,8 +412,8 @@ func newBuildDir(indexDir string) (string, error) {
 }
 
 // discardBuildDir removes a build directory after a failure, or after a
-// publish, when it holds the old live files. Best effort; the gc orphan sweep
-// (sweepOrphanBuildDirs) removes what is left.
+// publish, when it holds the old live files. Best effort; the GC removes what
+// is left (indexNameAllowed).
 func discardBuildDir(buildDir string) {
 	_ = os.RemoveAll(buildDir)
 }
@@ -577,7 +577,7 @@ const liveAsidePrefix = "live-"
 // aside, some not renamed in. So it removes that family and the state files,
 // which forces a full rebuild. It holds the corpus lock exclusive while it
 // reads the marker again and removes the family. A live swap holds that lock
-// from the marker write to its removal (publishShardFamilyLocked), so the
+// from the marker write to its removal (publishShardFamilyLocked). So the
 // repair never removes the files of a live swap, also when a second process
 // holds the build lock (a lock that does not exclude). So a second build lock
 // holder costs a second build only. With no marker it reads one missing file

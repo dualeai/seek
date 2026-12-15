@@ -19,8 +19,8 @@ import (
 // when the store changed. On a Kubernetes checkout, a check of 31,250 missing
 // blobs takes about 1 s, and the fingerprint less than 10 ms.
 const (
-	lexicalMissingBlobsFile  = ".git-missing-lexical-v1"
-	semanticMissingBlobsFile = ".git-missing-semantic-v1"
+	lexicalMissingBlobsFile  = ".git-missing-lexical"
+	semanticMissingBlobsFile = ".git-missing-semantic"
 	missingBlobsVersion      = "v1"
 	// unknownObjectStore never equals a fingerprint, so each search checks a
 	// record that has it. Such records are a damaged record, a store that Seek
@@ -276,7 +276,7 @@ func recheckMissingBlobs(
 			if err := writeMissingBlobRecord(cacheDir, name, record); err != nil {
 				// The next search checks again; the result is correct, only
 				// slower.
-				slog.Debug("Failed to refresh a missing-blob record", "file", name, "error", err)
+				slog.Debug("Failed to refresh a missing-blob record", "path", name, "error", err)
 			}
 		}
 	}

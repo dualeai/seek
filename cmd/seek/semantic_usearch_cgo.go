@@ -336,7 +336,8 @@ func semanticUSearchAssetKey() string {
 }
 
 func extractSemanticUSearchRuntime() (string, error) {
-	return installSemanticRuntime("USearch", semanticUSearchCompressedRuntime, semanticUSearchRuntimeFileName)
+	return installSemanticRuntime("USearch", semanticUSearchDir, semanticUSearchAssetKey(),
+		semanticUSearchCompressedRuntime, semanticUSearchRuntimeFileName)
 }
 
 // semanticUSearchShardsBuilt counts the graph shards that builds made, not
@@ -565,7 +566,7 @@ func prepareSemanticUSearchShard(
 			shard.semanticArtifact = source.shard.semanticArtifact
 			return shard, &reuse, nil
 		}
-		slog.Debug("USearch shard not reused", "source", source.path, "error", err)
+		slog.Debug("USearch shard not reused", "path", source.path, "error", err)
 	}
 	cpu, err := resources.acquireCPU(ctx, semanticUSearchThreads)
 	if err != nil {

@@ -15,7 +15,6 @@ import (
 	"log/slog"
 	"math"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -1074,14 +1073,13 @@ func decodeLateOnAsset(compressed []byte) ([]byte, error) {
 
 // ensureLateOnRuntime installs the ONNX Runtime library of bundle in its cache
 // folder (lateOnRuntimeDir), unless a file with its digest is there. It
-// returns the path. It marks the directory as used for GC (touchRuntimeUse).
+// returns the path.
 func ensureLateOnRuntime(bundle lateOnRuntimeBundle) (string, error) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
 		return "", err
 	}
 	directory := lateOnRuntimeDir(cacheRoot, bundle)
-	defer touchRuntimeUse(directory)
 	return installPrivateAsset(
 		directory,
 		bundle.FileName,
@@ -1110,13 +1108,6 @@ func ensureLateOnRuntime(bundle lateOnRuntimeBundle) (string, error) {
 			return nil
 		},
 	)
-}
-
-// lateOnRuntimeDir is the cache folder of the ONNX Runtime library of bundle:
-// reranker/<version>/<sha256>. The collector keeps the folder of this binary's
-// bundle and removes the others (retiredRuntimes).
-func lateOnRuntimeDir(cacheRoot string, bundle lateOnRuntimeBundle) string {
-	return filepath.Join(cacheRoot, rerankerDir, bundle.Version, bundle.SHA256)
 }
 
 func validFileDigest(path string, wantBytes int64, wantSHA256 string) bool {

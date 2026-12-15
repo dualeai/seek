@@ -145,6 +145,54 @@ func TestReadRefusesAFamilyThatAPublishLeftTorn(t *testing.T) {
 	}
 }
 
+// TestReadAcrossEvictionRepairsTheNode starts a warm search while an evictor
+// holds .lock exclusive. At the read's wait the test moves the corpus folder
+// away, with no new folder, and releases. The read gets its lock on the moved
+// file and cannot open the path again. It reports index damage, so the same
+// command builds the node again and prints its result: no node is skipped.
+func TestReadAcrossEvictionRepairsTheNode(t *testing.T) {
+	requireTools(t)
+	for _, kind := range []string{"git", "folder"} {
+		t.Run(kind, func(t *testing.T) {
+			setTestUserCache(t)
+			root := t.TempDir()
+			writeFileAt(t, root, "a.txt", "zqreadevict alpha\n")
+			if kind == "git" {
+				gitInitCommitAll(t, root)
+			}
+			search := func() (string, error) { return seek(t, "--lexical-only", "zqreadevict", root) }
+			if out, err := search(); err != nil || !strings.Contains(out, "zqreadevict alpha") {
+				t.Fatalf("warm-up search: %v\n%s", err, out)
+			}
+			plans, err := planCorpora(t.Context(), []string{root})
+			if err != nil || len(plans) != 1 {
+				t.Fatalf("plans = %d, err = %v", len(plans), err)
+			}
+			cacheDir := plans[0].cacheDir
+			release := holdLock(t, corpusLock, cacheDir, lockExclusive)
+			logs, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, cacheDir, lockShared)
+			acted := onLockWait(t, waiting, func() error { return os.Rename(cacheDir, cacheDir+".evicted") }, release)
+			out, err := search()
+			lockWaitActed(t, acted)
+			var skipped, damage int
+			for _, record := range logs.Records() {
+				switch {
+				case strings.Contains(record.Message, "Skipped a search node"):
+					skipped++
+				case strings.Contains(record.Message, "Index damage detected"):
+					damage++
+				}
+			}
+			if err != nil || !strings.Contains(out, "zqreadevict alpha") {
+				t.Fatalf("search across the eviction: %v\n%s", err, out)
+			}
+			if skipped != 0 || damage != 1 {
+				t.Fatalf("skipped = %d, damage warnings = %d; want 0 and 1", skipped, damage)
+			}
+		})
+	}
+}
+
 // TestRemoveDamagedFamilyManifestKeepsANewPublish checks that the repair
 // removes the family manifest that a damaged read saw. It keeps the manifest
 // in each other case: a peer published it after the read, the read saw none,

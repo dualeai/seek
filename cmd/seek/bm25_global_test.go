@@ -364,11 +364,11 @@ func TestBM25ShardCountsIgnoreTombstones(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var shards map[string]shardLengthStats
-		if err := json.Unmarshal(data, &shards); err != nil {
+		var file shardStatsFile
+		if err := json.Unmarshal(data, &file); err != nil {
 			t.Fatal(err)
 		}
-		return shards
+		return file.Shards
 	}
 	search()
 	before := read()
@@ -399,7 +399,7 @@ func TestBM25ShardCountsIgnoreTombstones(t *testing.T) {
 	entry := bogus[tombstoned]
 	entry.Content, entry.Ino = 1, entry.Ino+1
 	bogus[tombstoned] = entry
-	data, err := json.Marshal(bogus)
+	data, err := json.Marshal(shardStatsFile{Version: bm25StatsVersion, Shards: bogus})
 	if err != nil {
 		t.Fatal(err)
 	}

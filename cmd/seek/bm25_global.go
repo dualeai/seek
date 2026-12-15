@@ -41,7 +41,7 @@ import (
 const (
 	bm25K         = 1.2
 	bm25B         = 0.75
-	bm25StatsFile = ".bm25-v2"
+	bm25StatsFile = ".bm25"
 	// Zoekt's terms in low-priority files (tests, vendored, generated) count
 	// one fifth (index/score.go lowPriorityFilePenalty).
 	bm25LowPriorityPenalty = 5
@@ -52,9 +52,9 @@ const (
 
 // shardLengthStats are the counts of one shard that Zoekt's average reads,
 // keyed by the shard file's size, mtime and inode. The key has no ctime, so it
-// is not a fileStamp: a delta links each kept shard into its build folder and
-// the discard unlinks it, and a link or an unlink changes the ctime. A ctime
-// key would count every shard again after each delta.
+// is not a fileStamp. A delta links each kept shard into its build folder, and
+// the discard unlinks it. A link or an unlink changes the ctime. A ctime key
+// would count every shard again after each delta.
 type shardLengthStats struct {
 	Size    int64  `json:"size"`
 	MtimeNS int64  `json:"mtime_ns"`
@@ -139,6 +139,17 @@ func (command *bm25Command) average() (float64, bool) {
 	return shardsAverage(slices.Collect(maps.Values(command.shards)))
 }
 
+// bm25StatsVersion is the format of the shard record (bm25StatsFile). A
+// record of another version reads as empty, and the next search counts the
+// shards again.
+const bm25StatsVersion = 2
+
+// shardStatsFile is the content of the shard record.
+type shardStatsFile struct {
+	Version int                         `json:"version"`
+	Shards  map[string]shardLengthStats `json:"shards"`
+}
+
 // shardStatsRecord reads and extends the per-node record of shard counts.
 type shardStatsRecord struct {
 	mu      sync.Mutex
@@ -148,11 +159,14 @@ type shardStatsRecord struct {
 }
 
 // readShardStatsRecord reads the record of the node whose index is indexDir. A
-// missing or damaged record reads as empty.
+// missing or damaged record, or one of another version, reads as empty.
 func readShardStatsRecord(indexDir string) *shardStatsRecord {
 	record := &shardStatsRecord{path: filepath.Join(filepath.Dir(indexDir), bm25StatsFile), shards: map[string]shardLengthStats{}}
 	if data, err := os.ReadFile(record.path); err == nil {
-		_ = json.Unmarshal(data, &record.shards)
+		var file shardStatsFile
+		if json.Unmarshal(data, &file) == nil && file.Version == bm25StatsVersion && file.Shards != nil {
+			record.shards = file.Shards
+		}
 	}
 	return record
 }
@@ -241,7 +255,7 @@ func (record *shardStatsRecord) save(live []string) {
 			kept[filepath.Base(path)] = stats
 		}
 	}
-	data, err := json.Marshal(kept)
+	data, err := json.Marshal(shardStatsFile{Version: bm25StatsVersion, Shards: kept})
 	if err == nil {
 		err = writeCacheFile(filepath.Dir(record.path), filepath.Base(record.path), string(data))
 	}

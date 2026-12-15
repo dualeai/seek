@@ -380,7 +380,8 @@ func semanticNumKongAssetKey() string {
 // extractSemanticNumKongRuntime installs the bundled NumKong library in the
 // cache, as extractSemanticUSearchRuntime installs USearch.
 func extractSemanticNumKongRuntime() (string, error) {
-	return installSemanticRuntime("NumKong", semanticNumKongCompressedRuntime, semanticNumKongRuntimeFileName)
+	return installSemanticRuntime("NumKong", semanticNumKongDir, semanticNumKongAssetKey(),
+		semanticNumKongCompressedRuntime, semanticNumKongRuntimeFileName)
 }
 
 // semanticNumKongPack holds query tokens in the layout of one kernel family.

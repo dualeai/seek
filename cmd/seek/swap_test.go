@@ -53,17 +53,18 @@ func TestTempSwap_RecoversFromIncompleteSwap(t *testing.T) {
 	}
 }
 
-// TestTempSwap_SweepsOrphanBuildDir runs the gc orphan sweep of one corpus
-// (sweepCorpusOrphans). It removes a build directory older than buildTmpMaxAge
-// and keeps a younger one. While a build holds the build lock, it keeps both.
+// TestTempSwap_SweepsOrphanBuildDir runs the GC sweep of one corpus
+// (sweepCorpus). It removes a build directory older than cacheTempMaxAge and
+// keeps a younger one. While a build holds the build lock, it keeps both.
 func TestTempSwap_SweepsOrphanBuildDir(t *testing.T) {
 	cacheDir := t.TempDir()
+	trashDir := t.TempDir()
 	entry := corpusDirEntry{name: "c", path: cacheDir}
 	indexDir := filepath.Join(cacheDir, "index")
 	now := time.Now()
 	stale := filepath.Join(indexDir, buildDirPrefix+"1-2-3")
 	fresh := filepath.Join(indexDir, buildDirPrefix+"9-9-9")
-	for path, age := range map[string]time.Duration{stale: buildTmpMaxAge + time.Minute, fresh: buildTmpMaxAge - time.Minute} {
+	for path, age := range map[string]time.Duration{stale: cacheTempMaxAge + time.Minute, fresh: cacheTempMaxAge - time.Minute} {
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -81,18 +82,18 @@ func TestTempSwap_SweepsOrphanBuildDir(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("take the build lock: ok=%t err=%v", ok, err)
 	}
-	sweepCorpusOrphans(entry, now)
+	sweepCorpus(t.Context(), entry, trashDir, now)
 	build.release()
 	if !exists(stale) || !exists(fresh) {
 		t.Fatalf("the sweep removed a build directory while a build held the lock: stale=%t fresh=%t", exists(stale), exists(fresh))
 	}
 
-	sweepCorpusOrphans(entry, now)
+	sweepCorpus(t.Context(), entry, trashDir, now)
 	if exists(stale) {
-		t.Fatal("the sweep kept a build directory older than buildTmpMaxAge")
+		t.Fatal("the sweep kept a build directory older than cacheTempMaxAge")
 	}
 	if !exists(fresh) {
-		t.Fatal("the sweep removed a build directory younger than buildTmpMaxAge")
+		t.Fatal("the sweep removed a build directory younger than cacheTempMaxAge")
 	}
 }
 

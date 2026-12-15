@@ -138,7 +138,8 @@ func parseByteSize(value string) (int64, error) {
 		}
 	}
 	s = strings.TrimSpace(s)
-	invalid := fmt.Errorf("invalid byte size %q (examples: 500M, 20G)", value)
+	// The caller names the variable and its value (envError).
+	invalid := errors.New("invalid byte size (examples: 500M, 20G)")
 	whole, fraction, _ := strings.Cut(s, ".")
 	if whole == "" || strings.Trim(whole, "0123456789") != "" || strings.Trim(fraction, "0123456789") != "" {
 		return 0, invalid
@@ -222,7 +223,7 @@ func checkCacheBudget(ctx context.Context, plans []node, vectors bool) error {
 // corporaBytes is the ledger total of every corpus plus the unit-store
 // segments (cacheUsage). A corpora tree that cannot be listed counts 0.
 func corporaBytes(cacheRoot string) int64 {
-	corpora, err := enumerateCorpusDirs(filepath.Join(cacheRoot, corporaDir))
+	corpora, err := enumerateCorpusDirs(cacheCorporaDir(cacheRoot))
 	if err != nil {
 		return 0
 	}
@@ -238,10 +239,10 @@ type cacheUsageTotals struct {
 	total     int64
 }
 
-// cacheUsage reads the ledger size of each corpus of entries (corpusSizes;
-// record writes a measured size into the ledger) and the size of each
-// unit-store segment. The budget total and the eviction plan both count the
-// cache with it.
+// cacheUsage reads the ledger size of each corpus of entries (corpusSizes) and
+// the size of each unit-store segment. With record, it writes a measured size
+// into the ledger. The budget total and the eviction plan both count the cache
+// with it.
 func cacheUsage(cacheRoot string, entries []corpusDirEntry, record bool) cacheUsageTotals {
 	usage := cacheUsageTotals{sizes: corpusSizes(entries, record), units: semanticUnitsSegments(cacheRoot)}
 	for _, size := range usage.sizes {
@@ -615,14 +616,14 @@ func committedContentBytes(ctx context.Context, paths gitPaths, head string, pro
 			batch.abort(nil)
 			return 0, err
 		}
-		err = batch.close()
+		err = batch.closeEstimate()
 	}
 	return total, err
 }
 
 // committedDeltaBytes sums the blobs that a commit range adds or changes and
-// that the index reads (nativeGitBlobMode): one git diff-tree with the parser
-// of the delta build (readNativeGitDiff), then the build's batch
+// that the index reads (nativeGitBlobMode). It runs one git diff-tree with the
+// parser of the delta build (readNativeGitDiff), then the build's batch
 // (committedBlobBytes).
 func committedDeltaBytes(ctx context.Context, paths gitPaths, from, to string, probe bool) (int64, error) {
 	// A move to no commit (an orphan branch) has no tree and adds no
@@ -662,7 +663,7 @@ func committedDeltaBytes(ctx context.Context, paths gitPaths, from, to string, p
 		batch.abort(nil)
 		return 0, err
 	}
-	return total, batch.close()
+	return total, batch.closeEstimate()
 }
 
 // committedBlobBytes sums the blobs of entries that fit a document. The batch
@@ -716,8 +717,7 @@ func enforceCacheBudget(plans []node) {
 		// A search that published nothing did not grow the cache.
 		return
 	}
-	corporaPath := filepath.Join(cacheRoot, corporaDir)
-	entries, err := enumerateCorpusDirs(corporaPath)
+	entries, err := enumerateCorpusDirs(cacheCorporaDir(cacheRoot))
 	if err != nil {
 		return
 	}
@@ -725,15 +725,16 @@ func enforceCacheBudget(plans []node) {
 	if err != nil || len(evict) == 0 {
 		return
 	}
-	trashDir := filepath.Join(corporaPath, gcTrashDir)
-	if err := os.MkdirAll(trashDir, 0o755); err != nil {
+	// The trash comes after the plan, so a search that evicts nothing makes
+	// no folder. The next openTrash removes what an eviction left there.
+	trashDir, err := openTrash(cacheRoot)
+	if err != nil {
 		return
 	}
 	for _, entry := range entries {
 		evictIfPlanned(entry, trashDir, evict)
 	}
 	evictPlannedUnits(units, evict)
-	drainTrash(trashDir)
 }
 
 // evictPlannedUnits removes the unit-store segments of units that an eviction
@@ -786,8 +787,8 @@ func usedByARunningCommand(usedAt time.Time) bool {
 // all, it returns all of them. Else it takes the oldest unit-store segments
 // first, then the least recently used corpora, until the total size fits the
 // budget (cacheUsage). In that mode, it skips a corpus that keep holds or that
-// a command used since this one started. Corpus directories of other layout
-// versions reach the LRU end first unless an older binary still uses them.
+// a command used since this one started. A corpus of another layout reaches
+// the LRU end first; the GC evicts the rest of them (planOtherLayouts).
 // record writes measured sizes into the ledger; a dry run passes false.
 func planCorpusEviction(
 	cacheRoot string,
@@ -827,8 +828,21 @@ func planCorpusEviction(
 		evict[unit.name] = true
 		total -= usage.unitSizes[unit.name]
 	}
+	current := corpusLayouts()
 	lru := slices.Clone(entries)
-	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
+	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int {
+		// A corpus of another layout goes first: this binary never opens it,
+		// and the GC evicts it anyway (planOtherLayouts). Else a corpus of
+		// another layout with a newer use would let the loop take a current
+		// corpus, and the GC would then evict both.
+		if ca, cb := current(a.name), current(b.name); ca != cb {
+			if cb {
+				return -1
+			}
+			return 1
+		}
+		return a.usedAt.Compare(b.usedAt)
+	})
 	for _, entry := range lru {
 		if total <= budget {
 			break
@@ -850,7 +864,7 @@ func checkCacheRoot() error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(cacheRoot, corporaDir)
+	dir := cacheCorporaDir(cacheRoot)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("cache directory: %w", err)
 	}

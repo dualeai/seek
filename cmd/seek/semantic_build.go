@@ -1212,9 +1212,9 @@ func (w *semanticRowWriter) finish(ok bool) (uint64, semanticSizedArtifact, sema
 	if ok && err == nil {
 		// The fine and coarse vector files are trusted by their length only
 		// (semanticSizedArtifact). After a power cut, a published generation
-		// could keep a file whose data the disk lost, and searches would
-		// trust it and drop semantic results with no error. So the data
-		// reaches the disk before the folder is published.
+		// could keep a file whose data the disk lost. Searches would then trust
+		// it and drop semantic results with no error. So the data reaches the
+		// disk before the folder is published.
 		err = errors.Join(syncFileData(w.coarse), syncFileBarrier(w.fine))
 	}
 	err = errors.Join(err, w.fine.Close(), w.coarse.Close())

@@ -8,10 +8,10 @@ import (
 
 // lazy is a value that its owner builds once, on first use, for the owner's
 // lifetime. The build runs in its own goroutine with the owner's context, not
-// the context of the caller that comes first: a canceled first caller cannot
-// end the build or become its error for every later caller. Each caller
-// waits with its own context. close stops later builds, waits for a running
-// build, and releases a built value. After close, get returns closed.
+// the context of the first caller. So a canceled first caller cannot end the
+// build. Its cancel also cannot become the error of every later caller. Each
+// caller waits with its own context. close stops later builds, waits for a
+// running build, and releases a built value. After close, get returns closed.
 //
 // The Go context package advises against a context in a struct. lazy keeps
 // one because the value lives exactly as long as that context.

@@ -69,6 +69,13 @@ func TestParseByteSize(t *testing.T) {
 			t.Errorf("parseByteSize(%q) succeeded", value)
 		}
 	}
+	// The error of a bad SEEK_CACHE_BUDGET names the variable and its value
+	// once.
+	t.Setenv(envCacheBudget, "5Q")
+	_, _, err := cacheBudget(t.TempDir(), func() int64 { return 0 })
+	if want := `SEEK_CACHE_BUDGET="5Q": invalid byte size (examples: 500M, 20G)`; err == nil || err.Error() != want {
+		t.Fatalf("cacheBudget with a bad value: %v, want %q", err, want)
+	}
 }
 
 // TestCacheBudgetStopsBeforeBuild sets a tiny budget: the search exits 2
@@ -788,7 +795,7 @@ func TestDirtyFileReadAgainAfterChmod(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
 	// The fingerprint of d.txt must change with its mode alone, for any user.
 	dirty := repoState{Files: []string{"d.txt"}}
-	unreadable := repoStateFingerprint(repo, dirty)
+	unreadable := repoStateHash(repo, dirty)
 	unreadableHeaders := 0
 	if file, err := os.Open(path); err == nil {
 		_ = file.Close()
@@ -801,7 +808,7 @@ func TestDirtyFileReadAgainAfterChmod(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if repoStateFingerprint(repo, dirty) == unreadable {
+	if repoStateHash(repo, dirty) == unreadable {
 		t.Fatal("the chmod did not change the fingerprint of d.txt, so a search would not read it again")
 	}
 	if _, headers := searchHeaders(t, "zqdirtychmod", repo); len(headers) != 1 {
@@ -1010,7 +1017,7 @@ func TestUncommittedStageIsSwept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-2 * buildTmpMaxAge)
+	old := time.Now().Add(-2 * cacheTempMaxAge)
 	if err := os.Chtimes(stage.dir, old, old); err != nil {
 		t.Fatal(err)
 	}
