@@ -196,10 +196,10 @@ func TestFix_ConcurrentSearchDuringReindex_Stress(t *testing.T) {
 // runs and the new commit is searchable. The other TestFix_* tests only edit
 // the working tree (HEAD stays), so they never test this path.
 //
-// The publish must also hold its lock during the swap. The swap writes a
-// debug line in the publisher's goroutine when its files are in place, and
-// the probe runs there: a shared lock must fail. The build runs one swap, so
-// the line is the swap of this publish.
+// The publish must also hold its lock during the swap. The swap writes a debug
+// line in the publisher's goroutine when its files are in place, and the probe
+// runs there. A shared lock must fail there. The build runs one swap, so the
+// line is the swap of this publish.
 func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "stable.go", "package main\n// always_committed_marker\n")
@@ -481,7 +481,7 @@ func TestEvictionDuringBuildPerKind(t *testing.T) {
 			logs, waiting := signalLockWait(t, slog.LevelDebug, waitLock, cacheDir, waitMode)
 			acted := onLockWait(t, waiting, func() error { return os.Rename(cacheDir, cacheDir+".trash") }, release)
 			out, err := search()
-			preparations := preparationsLogged(logs)
+			preparations := logs.count(preparingNodeLine)
 			lockWaitActed(t, acted)
 			var skipped, damage int
 			var causes []string

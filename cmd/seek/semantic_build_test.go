@@ -28,13 +28,13 @@ import (
 // which units it sends. It cannot prove the time or memory of a real model
 // call, or anything about the vectors or the search.
 type semanticBuildTestEmbedder struct {
-	embed func(context.Context, []semanticUnit) ([]semanticUnitEmbedding, error)
+	embed func(context.Context, []semanticUnit) ([]semanticFineVectors, error)
 }
 
 func (embedder semanticBuildTestEmbedder) EmbedSemanticUnits(
 	ctx context.Context,
 	units []semanticUnit,
-) ([]semanticUnitEmbedding, error) {
+) ([]semanticFineVectors, error) {
 	return embedder.embed(ctx, units)
 }
 
@@ -99,7 +99,7 @@ func testEmbeddedBatch(rows []uint64, vector semanticVector) semanticEncodedBatc
 // offset in the vector file.
 func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 	source := &semanticGeneration{
-		vectors: testSemanticFineVectors([]semanticUnitEmbedding{
+		vectors: testSemanticFineVectors([]semanticFineVectors{
 			testSemanticUnitEmbedding(semanticVector{2: 1}), testSemanticUnitEmbedding(semanticVector{3: 1}),
 		}),
 	}
@@ -211,7 +211,7 @@ func TestEncodeSemanticBatchesAdmitsReadyWorkAfterOneCallCompletes(t *testing.T)
 		embedder := semanticBuildTestEmbedder{embed: func(
 			_ context.Context,
 			units []semanticUnit,
-		) ([]semanticUnitEmbedding, error) {
+		) ([]semanticFineVectors, error) {
 			current := active.Add(1)
 			defer active.Add(-1)
 			for observed := peak.Load(); current > observed; observed = peak.Load() {
@@ -228,7 +228,7 @@ func TestEncodeSemanticBatchesAdmitsReadyWorkAfterOneCallCompletes(t *testing.T)
 			case 3:
 				fourthOnce.Do(func() { close(fourthStarted) })
 			}
-			return make([]semanticUnitEmbedding, len(units)), nil
+			return make([]semanticFineVectors, len(units)), nil
 		}}
 		clock := time.Unix(1, 0)
 		resources := newSearchResources(
@@ -324,7 +324,7 @@ func TestEncodeSemanticBatchesTracksLiveCPULimit(t *testing.T) {
 		embedder := semanticBuildTestEmbedder{embed: func(
 			callCtx context.Context,
 			units []semanticUnit,
-		) ([]semanticUnitEmbedding, error) {
+		) ([]semanticFineVectors, error) {
 			currentPhase := phase.Load()
 			current := active.Add(1)
 			defer active.Add(-1)
@@ -352,7 +352,7 @@ func TestEncodeSemanticBatchesTracksLiveCPULimit(t *testing.T) {
 			case <-step:
 			case <-callCtx.Done():
 			}
-			return make([]semanticUnitEmbedding, len(units)), nil
+			return make([]semanticFineVectors, len(units)), nil
 		}}
 		var clock atomic.Int64
 		encoded := make(chan semanticEncodedBatch, batchCount)
@@ -422,7 +422,7 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 		embedder := semanticBuildTestEmbedder{embed: func(
 			callCtx context.Context,
 			units []semanticUnit,
-		) ([]semanticUnitEmbedding, error) {
+		) ([]semanticFineVectors, error) {
 			row := units[0].row
 			current := active.Add(1)
 			defer active.Add(-1)
@@ -444,7 +444,7 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 			case <-step:
 			case <-callCtx.Done():
 			}
-			return make([]semanticUnitEmbedding, len(units)), nil
+			return make([]semanticFineVectors, len(units)), nil
 		}}
 		var clock atomic.Int64
 		encoded := make(chan semanticEncodedBatch, batchCount)
@@ -507,7 +507,7 @@ func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 	embedder := semanticBuildTestEmbedder{embed: func(
 		context.Context,
 		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
+	) ([]semanticFineVectors, error) {
 		return nil, wantErr
 	}}
 	encoded := make(chan semanticEncodedBatch, batchCount)
@@ -549,7 +549,7 @@ func TestBuildSemanticGenerationReleasesSourceWeightOnModelFailure(t *testing.T)
 	embedder := semanticBuildTestEmbedder{embed: func(
 		context.Context,
 		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
+	) ([]semanticFineVectors, error) {
 		return nil, wantErr
 	}}
 	err := buildSemanticGeneration(
@@ -557,7 +557,7 @@ func TestBuildSemanticGenerationReleasesSourceWeightOnModelFailure(t *testing.T)
 		filepath.Join(t.TempDir(), "semantic"),
 		"source-1",
 		embedder,
-		searchResources{},
+		liveSearchResources(),
 		func(context.Context) (<-chan fileContent, func() error) {
 			return documents, func() error { return nil }
 		},
@@ -581,7 +581,7 @@ func TestBuildSemanticGenerationKeepsCollectorErrorAfterInternalCancellation(t *
 	embedder := semanticBuildTestEmbedder{embed: func(
 		context.Context,
 		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
+	) ([]semanticFineVectors, error) {
 		return nil, errors.New("unexpected model call")
 	}}
 	err := buildSemanticGeneration(
@@ -589,7 +589,7 @@ func TestBuildSemanticGenerationKeepsCollectorErrorAfterInternalCancellation(t *
 		dir,
 		"source-collector-error",
 		embedder,
-		searchResources{},
+		liveSearchResources(),
 		func(ctx context.Context) (<-chan fileContent, func() error) {
 			documents := make(chan fileContent)
 			go func() {
@@ -627,7 +627,7 @@ func TestExtractSemanticDocumentsSendsWindowError(t *testing.T) {
 		jobs <- semanticSourceDocument{content: fileContent{name: "app.go", content: []byte("package sample\nfunc Alpha() {}\n")}}
 		close(jobs)
 		results := make(chan semanticExtractedFile)
-		go extractSemanticDocuments(t.Context(), semanticStubParser{}, nil, &semanticReuseIndex{}, searchResources{}, jobs, results)
+		go extractSemanticDocuments(t.Context(), semanticStubParser{}, nil, &semanticReuseIndex{}, liveSearchResources(), jobs, results)
 		synctest.Wait()
 		select {
 		case result := <-results:
@@ -654,15 +654,15 @@ func TestBuildSemanticGenerationHashesRawContent(t *testing.T) {
 	documents := make(chan fileContent, 1)
 	documents <- fileContent{name: "raw.txt", content: []byte{'a', 0xff, 'b'}}
 	close(documents)
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-		embeddings := make([]semanticUnitEmbedding, len(units))
+	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
+		embeddings := make([]semanticFineVectors, len(units))
 		for index := range embeddings {
 			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
 		}
 		return embeddings, nil
 	}}
 	dir := filepath.Join(t.TempDir(), "semantic")
-	if err := buildSemanticGeneration(t.Context(), dir, "source-raw", embedder, searchResources{},
+	if err := buildSemanticGeneration(t.Context(), dir, "source-raw", embedder, liveSearchResources(),
 		func(context.Context) (<-chan fileContent, func() error) {
 			return documents, func() error { return nil }
 		}, &semanticReuseIndex{}); err != nil {
@@ -786,9 +786,9 @@ func TestSemanticConcurrencyControllerIgnoresSourceLimitedWindow(t *testing.T) {
 }
 
 // measureControllerWidth runs one whole measurement window at the width of
-// controller, as encodeSemanticBatches does. The calls have rows rows each and
-// end one second after start. Then it calls evaluate and returns the width
-// that evaluate sets.
+// controller, as encodeSemanticBatches does. Each call has the row count rows,
+// and the calls end one second after start. Then it calls evaluate and returns
+// the width that evaluate sets.
 func measureControllerWidth(t *testing.T, controller *semanticConcurrencyController, start time.Time, rows, cpuLimit int, available int64) int {
 	t.Helper()
 	width := controller.activeLimit(cpuLimit)
@@ -1027,8 +1027,8 @@ func TestBuildSemanticFolderGenerationFailsOnTransientRead(t *testing.T) {
 		return realOpen(ctx, path)
 	}
 	t.Cleanup(func() { folderOpenFile = realOpen })
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-		embeddings := make([]semanticUnitEmbedding, len(units))
+	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
+		embeddings := make([]semanticFineVectors, len(units))
 		for index := range embeddings {
 			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
 		}

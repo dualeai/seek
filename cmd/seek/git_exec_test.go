@@ -71,17 +71,18 @@ func TestGitCommandMissingGitIsTyped(t *testing.T) {
 }
 
 // TestRepoGitConfigRunsOnceForConcurrentFirstCalls holds the first git config
-// of a repository in a Git shim. A second read of the same repository starts
-// while the first one runs. Both share the one Git child (commandMemo), so the
-// shim sees one config call, and both reads get the same config.
+// of a repository in a Git shim (seek_test_hold). A second read of the same
+// repository starts while the first one runs. Both share the one Git child
+// (commandMemo), so the shim sees one config call, and both reads get the same
+// config.
 func TestRepoGitConfigRunsOnceForConcurrentFirstCalls(t *testing.T) {
 	requireGit(t)
 	repo := initGitRepoNoRemote(t, "a.go", "package main\n")
 	state := t.TempDir()
 	installGitShim(t, `if [ "$subcommand" = config ]; then
   echo config >> "$SEEK_TEST_STATE/log"
-  : > "$SEEK_TEST_STATE/started.$$"
-  while [ ! -e "$SEEK_TEST_STATE/go" ]; do sleep 0.01; done
+  touch "$SEEK_TEST_STATE/started"
+  seek_test_hold "$SEEK_TEST_STATE/go" "$SEEK_TEST_STATE/late"
 fi
 exec "$SEEK_TEST_REAL_GIT" "$@"
 `)
@@ -96,12 +97,7 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 		reads <- read{config: config, err: err}
 	}
 	go readConfig()
-	for {
-		if started, _ := filepath.Glob(filepath.Join(state, "started.*")); len(started) > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForFile(t, filepath.Join(state, "started"))
 	go readConfig()
 	// The second read has time to start its own Git child, if it does.
 	time.Sleep(200 * time.Millisecond)
@@ -109,6 +105,9 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 		t.Fatal(err)
 	}
 	first, second := <-reads, <-reads
+	if _, err := os.Stat(filepath.Join(state, "late")); err == nil {
+		t.Fatal("the held git config ran out of time")
+	}
 	if first.err != nil || second.err != nil {
 		t.Fatalf("reads failed: %v, %v", first.err, second.err)
 	}

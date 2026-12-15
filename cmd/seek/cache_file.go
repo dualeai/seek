@@ -15,7 +15,7 @@ import (
 )
 
 // retryEINTR runs call again while it fails with EINTR: a signal can end a
-// sync system call before the sync ends.
+// blocking system call, such as a sync, before the call ends.
 func retryEINTR(call func() error) error {
 	for {
 		if err := call(); !errors.Is(err, syscall.EINTR) {
@@ -93,6 +93,15 @@ func writeCacheFile(dir, name, value string) error {
 	})
 }
 
+// writeCacheJSON writes v as JSON and a line end to dir/name with mode 0600
+// (writeCacheFileAtomic). Every JSON cache record goes through it. The encoder
+// writes the whole record in one write.
+func writeCacheJSON(dir, name string, v any) error {
+	return writeCacheFileAtomic(dir, name, 0o600, publishReplace, func(f *os.File) error {
+		return json.NewEncoder(f).Encode(v)
+	})
+}
+
 // readCacheFile reads small cached text and removes outer white space.
 func readCacheFile(dir, name string) string {
 	data, err := os.ReadFile(filepath.Join(dir, name))
@@ -114,10 +123,10 @@ func cacheTempBase(name string) (string, bool) {
 }
 
 // touchCacheMarker sets the modification time of the empty marker at path to
-// now. It makes the marker when it is missing. The GC reads the time of a
-// corpus's use (corpusUsedPath) and of the last GC (gcStampPath); other
-// readers need only the marker to exist. An empty file is whole when it
-// exists, so it needs no temporary file.
+// now. It makes the marker when it is missing. The GC and the budget eviction
+// read the time of a corpus's use (corpusUsedPath). The GC reads the time of
+// the last GC (gcStampPath). Other readers need only the marker to exist. An
+// empty file is whole when it exists, so it needs no temporary file.
 func touchCacheMarker(path string) error {
 	now := time.Now()
 	err := os.Chtimes(path, now, now)
@@ -131,10 +140,12 @@ func touchCacheMarker(path string) error {
 	return f.Close()
 }
 
-// mkdirCache makes dir with mode perm, and fixes the mode of a folder that
-// exists with another mode. It checks first, so a warm start writes no
-// metadata.
-func mkdirCache(dir string, perm os.FileMode) error {
+// mkdirCache makes dir with mode 0700, and fixes the mode of a folder that
+// exists with another mode. Each caller makes a private folder: an asset
+// folder, a Core ML key folder or a vector generation. It checks first, so a
+// warm start writes no metadata.
+func mkdirCache(dir string) error {
+	const perm = 0o700
 	if err := os.MkdirAll(dir, perm); err != nil {
 		return err
 	}
@@ -160,14 +171,15 @@ type fileStamp struct {
 	CtimeNs int64  `json:"ctime_ns"`
 }
 
-// fileStampOf gives the stamp of info.
+// fileStampOf gives the stamp of info. Seek builds for darwin and linux only,
+// where the os package gives a *syscall.Stat_t for every FileInfo.
 func fileStampOf(info os.FileInfo) fileStamp {
-	device, inode, mtime := fileInfoIdentity(info)
+	st := info.Sys().(*syscall.Stat_t)
 	return fileStamp{
-		Device:  device,
-		Inode:   inode,
-		MtimeNs: mtime,
-		CtimeNs: statCtimeNano(*info.Sys().(*syscall.Stat_t)),
+		Device:  uint64(st.Dev),
+		Inode:   st.Ino,
+		MtimeNs: statMtimeNano(*st),
+		CtimeNs: statCtimeNano(*st),
 	}
 }
 
@@ -211,21 +223,14 @@ func openRegularCacheFile(path string) (*os.File, error) {
 // decodeStrictJSON decodes content into v and fails on an unknown field, a
 // duplicate key, or bytes after the value. A cache record that holds one entry
 // per file decodes with json.Unmarshal instead: this check is a second full
-// pass.
+// pass. The check reads the first value only; the decode finds bytes after it.
 func decodeStrictJSON(content []byte, v any) error {
-	if err := validateJSONFields(json.NewDecoder(bytes.NewReader(content))); err != nil {
+	if err := validateJSONValue(json.NewDecoder(bytes.NewReader(content))); err != nil {
 		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(content))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(v); err != nil {
-		return err
-	}
-	return requireJSONEOF(decoder)
-}
-
-func validateJSONFields(decoder *json.Decoder) error {
-	if err := validateJSONValue(decoder); err != nil {
 		return err
 	}
 	return requireJSONEOF(decoder)

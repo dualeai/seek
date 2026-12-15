@@ -65,11 +65,11 @@ const (
 func (scorer *hybridTestScorer) EmbedSemanticUnits(
 	_ context.Context,
 	units []semanticUnit,
-) ([]semanticUnitEmbedding, error) {
+) ([]semanticFineVectors, error) {
 	if scorer.embedErr != nil {
 		return nil, scorer.embedErr
 	}
-	vectors := make([]semanticUnitEmbedding, len(units))
+	vectors := make([]semanticFineVectors, len(units))
 	for index, unit := range units {
 		var vector semanticVector
 		if scorer.vectorForUnit != nil {
@@ -78,7 +78,7 @@ func (scorer *hybridTestScorer) EmbedSemanticUnits(
 			vector = payloadUnitVector(unit, scorer.mode)
 		}
 		for centroid := range semanticFineCentroidsPerUnit {
-			vectors[index].fine[centroid] = vector
+			vectors[index][centroid] = vector
 		}
 	}
 	return vectors, nil

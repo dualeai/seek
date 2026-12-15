@@ -413,14 +413,11 @@ func (pack *semanticNumKongPack) pointer() unsafe.Pointer {
 	return unsafe.Pointer(&pack.words[0])
 }
 
-func newSemanticNumKongPack(backend, tokens int, bytes C.size_t) semanticNumKongPack {
-	return semanticNumKongPack{backend: backend, tokens: tokens, words: make([]uint64, (int(bytes)+7)/8)}
-}
-
 // packSemanticF16Query packs binary16 query tokens of 48 components each for
 // a loaded backend. query must hold at least one token.
 func packSemanticF16Query(backend int, query []semanticF16Vector) semanticNumKongPack {
-	pack := newSemanticNumKongPack(backend, len(query), C.seek_nk_f16_query_bytes(C.int(backend), C.size_t(len(query))))
+	bytes := C.seek_nk_f16_query_bytes(C.int(backend), C.size_t(len(query)))
+	pack := semanticNumKongPack{backend: backend, tokens: len(query), words: make([]uint64, (int(bytes)+7)/8)}
 	C.seek_nk_f16_query_pack(
 		C.int(backend),
 		(*C.uint16_t)(unsafe.Pointer(&query[0][0])),
@@ -430,18 +427,10 @@ func packSemanticF16Query(backend int, query []semanticF16Vector) semanticNumKon
 	return pack
 }
 
-// packSemanticF32Query packs float32 query tokens of 48 components each for a
-// loaded backend. query must hold at least one token.
-func packSemanticF32Query(backend int, query []float32) semanticNumKongPack {
-	tokens := len(query) / semanticEmbeddingDimensions
-	pack := newSemanticNumKongPack(backend, tokens, C.seek_nk_f32_query_bytes(C.int(backend), C.size_t(tokens)))
-	C.seek_nk_f32_query_pack(C.int(backend), (*C.float)(unsafe.Pointer(&query[0])), C.size_t(tokens), pack.pointer())
-	return pack
-}
-
 // packF32Tokens packs tokens as the query side of the float32 dots kernel of
-// backend. It reuses the buffer of pack when that is large enough: the
-// centroid selection packs the tokens of each row into one buffer.
+// a loaded backend. tokens must hold at least one token. It reuses the buffer
+// of pack when that is large enough: the centroid selection packs the tokens
+// of each row into one buffer.
 func (pack *semanticNumKongPack) packF32Tokens(backend int, tokens []semanticVector) {
 	words := (int(C.seek_nk_f32_query_bytes(C.int(backend), C.size_t(len(tokens)))) + 7) / 8
 	if cap(pack.words) < words {

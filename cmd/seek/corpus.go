@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -380,13 +381,15 @@ func (listings dirListings) read(dir string) []os.DirEntry {
 }
 
 // realCaseEntry returns the on-disk name of parent/name, given entries, the
-// listing of parent.
+// listing of parent sorted by name (os.ReadDir). It finds an exact name by a
+// binary search of entries. Then many operands in one large folder do not
+// each scan the whole listing.
 func realCaseEntry(parent, name string, entries []os.DirEntry) string {
 	// First check for an exact on-disk byte name.
-	for _, e := range entries {
-		if e.Name() == name {
-			return name
-		}
+	if _, found := slices.BinarySearchFunc(entries, name, func(e os.DirEntry, name string) int {
+		return strings.Compare(e.Name(), name)
+	}); found {
+		return name
 	}
 	// For a case or normalization mismatch on an insensitive filesystem, find
 	// the same file by device and inode.

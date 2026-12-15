@@ -113,14 +113,12 @@ write_runtime_manifest() {
 	local file_name=$2
 	local source=$3
 	local destination=$4
-	local bytes
 	local sha256
 	local temporary="${destination}.tmp.$$"
 
-	bytes=$(wc -c < "${source}" | awk '{print $1}')
 	sha256=$(file_sha256 "${source}")
-	printf '{\n  "target": "%s",\n  "file_name": "%s",\n  "version": "%s",\n  "bytes": %s,\n  "sha256": "%s"\n}\n' \
-		"${target}" "${file_name}" "${ort_version}" "${bytes}" "${sha256}" > "${temporary}"
+	printf '{\n  "target": "%s",\n  "file_name": "%s",\n  "version": "%s",\n  "sha256": "%s"\n}\n' \
+		"${target}" "${file_name}" "${ort_version}" "${sha256}" > "${temporary}"
 	replace_if_changed "tracked ONNX Runtime ${target} manifest" \
 		"${temporary}" "${destination}" 0644
 }

@@ -56,11 +56,11 @@ func nativeGitRepository(repoDir string, snapshot gitObjectID) zoekt.Repository 
 // committed file but gitlinks. Seek indexes all content, so no path exclusion
 // file, such as .sourcegraph/ignore, applies. Thus the build needs no Git
 // process to read such a file.
-// The error channel gets one value when the stream ends. A non-nil missing
-// then holds the blobs that the stream read as missing. The stream adds to a
-// non-nil contentBytes the bytes that the shard documents of the sent
-// documents hold (heldContentBytes). It adds them before the error channel
-// gets its value. A binary blob counts as its marker.
+// The error channel gets one value when the stream ends. Then missing holds
+// the blobs that the stream read as missing. The stream adds to a non-nil
+// contentBytes the bytes that the shard documents of the sent documents hold
+// (heldContentBytes). It adds them before the error channel gets its value. A
+// binary blob counts as its marker.
 func streamNativeGitDocuments(
 	ctx context.Context,
 	repoDir string,
@@ -90,9 +90,7 @@ func streamNativeGitDocuments(
 			if err != nil {
 				return err
 			}
-			if missing != nil {
-				*missing = append(*missing, missingBlobsOf(infos)...)
-			}
+			*missing = append(*missing, missingBlobsOf(infos)...)
 			return batch.read(infos, func(document fileContent) error {
 				document.branches = headBranch
 				held := heldContentBytes(document)
@@ -118,9 +116,9 @@ func streamNativeGitDocuments(
 // indexNativeGitFull writes one captured commit to indexDir through the shared
 // Builder sink. It indexes every committed blob, skips gitlinks, and emits
 // oversize blob names without their bodies. In a partial clone, it indexes a
-// missing blob by name, and adds it to a non-nil missing. indexDir is
-// caller-owned staging; the caller validates HEAD and publishes it. It returns
-// the content bytes that it indexed, the live bytes of the committed state
+// missing blob by name, and adds it to missing. indexDir is caller-owned
+// staging; the caller validates HEAD and publishes it. It returns the content
+// bytes that it indexed, the live bytes of the committed state
 // (deltaNeedsCompaction).
 func indexNativeGitFull(
 	ctx context.Context,

@@ -44,7 +44,7 @@ func validSemanticQuery(query *semanticQueryEmbedding) bool {
 // session, plus a CPU session for the index build when the first one is sized
 // for one call. Zoekt and NumKong stay outside this boundary.
 type semanticModel interface {
-	EmbedSemanticUnits(context.Context, []semanticUnit) ([]semanticUnitEmbedding, error)
+	EmbedSemanticUnits(context.Context, []semanticUnit) ([]semanticFineVectors, error)
 	PrepareSemanticQuery(context.Context, string) (*semanticQueryEmbedding, error)
 	ScoresWithSemanticQuery(context.Context, *semanticQueryEmbedding, []rerankDocument) ([]float32, error)
 	// SemanticCallCPUs returns the estimated CPU reservation for one
@@ -138,19 +138,21 @@ func (future *semanticModelFuture) queryBuild(query string) func(context.Context
 	}
 }
 
-// startQuery begins the build of the prepared query. The future prepares one
-// query text: the first text wins, and a call with another text starts
-// nothing. Close waits for a started query even when index preparation
-// returns before the query build starts.
-func (future *semanticModelFuture) startQuery(query string) {
+// startQuery begins the build of the prepared query and reports whether query
+// is the text of the future. The future prepares one query text: the first
+// text wins, and a call with another text, or with no text, starts nothing.
+// Close waits for a started query even when index preparation returns before
+// the query build starts.
+func (future *semanticModelFuture) startQuery(query string) bool {
 	if query == "" {
-		return
+		return false
 	}
 	future.queryText.CompareAndSwap(nil, &query)
 	if *future.queryText.Load() != query {
-		return
+		return false
 	}
 	future.query.start(future.queryBuild(query))
+	return true
 }
 
 // prepareQuery waits for the model and the prepared query of the command. The
@@ -160,11 +162,7 @@ func (future *semanticModelFuture) prepareQuery(
 	ctx context.Context,
 	query string,
 ) (semanticModel, *semanticQueryEmbedding, error) {
-	if query == "" {
-		return nil, nil, errRerankUnavailable
-	}
-	future.startQuery(query)
-	if text := future.queryText.Load(); text == nil || *text != query {
+	if !future.startQuery(query) {
 		return nil, nil, errRerankUnavailable
 	}
 	result, err := future.query.get(ctx, future.queryBuild(query))

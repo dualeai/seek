@@ -36,10 +36,10 @@ func benchmarkRefreshGit(ctx context.Context, paths gitPaths, plan node) error {
 // --- Microbenchmarks of search-time functions ---
 // These cover functions that run on each search.
 
-// BenchmarkComputeStateHash_Small times the state hash of a Git node
+// BenchmarkGitCorpusStateHash_Small times the state hash of a Git node
 // (gitCorpusStateHash) for a clean repository: two path identities and the
-// git status. The name stays for the CodSpeed history.
-func BenchmarkComputeStateHash_Small(b *testing.B) {
+// git status.
+func BenchmarkGitCorpusStateHash_Small(b *testing.B) {
 	dir := b.TempDir()
 	paths := gitPaths{RepoDir: dir, CommonDir: dir}
 	// A clean repository: the two header records only, about 70 bytes.
@@ -51,11 +51,12 @@ func BenchmarkComputeStateHash_Small(b *testing.B) {
 	}
 }
 
-// BenchmarkComputeStateHash_Dirty times gitCorpusStateHash over the git status
-// of 50 dirty files. The state names no file, so the hash stats no file: the
-// BenchmarkRepoStateFingerprint_* benchmarks time those stats. The name stays
-// for the CodSpeed history.
-func BenchmarkComputeStateHash_Dirty(b *testing.B) {
+// BenchmarkGitCorpusStateHash_Dirty times gitCorpusStateHash over the git
+// status of 50 dirty files. The state lists no file (Files is nil), so the
+// hash stats only RepoDir and CommonDir, here one folder. The _10Files,
+// _50Files, and _DeletedFiles benchmarks of RepoStateFingerprint time the stats
+// of listed files.
+func BenchmarkGitCorpusStateHash_Dirty(b *testing.B) {
 	dir := b.TempDir()
 	paths := gitPaths{RepoDir: dir, CommonDir: dir}
 	// A repository with 50 dirty files and their stat fields: about 5 KB.

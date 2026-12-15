@@ -193,11 +193,7 @@ func (d *semanticDemand) vectorFiles(ctx context.Context, state string, current 
 	if current {
 		need, err = d.publishedSelection(ctx, state)
 	} else {
-		names := make([]string, len(candidates))
-		for index, candidate := range candidates {
-			names[index] = candidate.name
-		}
-		need, all, err = d.supersetSelection(ctx, names)
+		need, all, err = d.supersetSelection(ctx, candidates)
 	}
 	switch {
 	case err != nil && current:
@@ -286,13 +282,13 @@ func semanticNamesWithoutRows(names []string, rows []semanticUnit) []string {
 	return none
 }
 
-// supersetSelection gives the walk names that the read can select on the
-// family of this state, before that family exists. Each filter becomes a
-// filter of names (semanticNameSuperset), and its file: atoms get the read's
-// header rewrite (headerAtomSets). Zoekt then evaluates them on a shard that
-// holds one empty document per name. all reports every name; then no shard is
-// built.
-func (d *semanticDemand) supersetSelection(ctx context.Context, names []string) (selected map[string]struct{}, all bool, err error) {
+// supersetSelection gives the names of the walk candidates that the read can
+// select on the family of this state, before that family exists. Each filter
+// becomes a filter of names (semanticNameSuperset), and its file: atoms get the
+// read's header rewrite (headerAtomSets). Zoekt then evaluates them on a shard
+// that holds one empty document per name. all reports every name; then no
+// shard is built.
+func (d *semanticDemand) supersetSelection(ctx context.Context, candidates []folderCandidate) (selected map[string]struct{}, all bool, err error) {
 	var filters []query.Q
 	for _, filter := range d.query.model.filters {
 		mapped := query.Simplify(semanticNameSuperset(filter, true))
@@ -302,6 +298,10 @@ func (d *semanticDemand) supersetSelection(ctx context.Context, names []string) 
 	}
 	if len(filters) == 0 {
 		return nil, true, nil
+	}
+	names := make([]string, len(candidates))
+	for index, candidate := range candidates {
+		names[index] = candidate.name
 	}
 	qp := queryPlan{halves: d.query.halves, strict: &query.Const{Value: true},
 		model: &rerankQueryPlan{relaxedQ: &query.Const{Value: true}, filters: filters}}

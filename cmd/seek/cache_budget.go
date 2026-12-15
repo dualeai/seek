@@ -26,9 +26,9 @@ import (
 // covers the whole corpora tree, with the unit store. After a search, each
 // corpus that it published records its size in a ledger file. Before any
 // build, a search checks that its new generations fit. After the search, it
-// evicts until the cache fits again: the corpora of another layout, then the
-// unit-store segments, then the least recently used corpora that it did not
-// use (planCorpusEviction).
+// evicts until the cache fits again (planCorpusEviction). It evicts the
+// corpora of another layout, then the unit-store segments, then the least
+// recently used corpora that it did not use.
 const (
 	// corpusSizeFile is the ledger entry of one corpus: its bytes on disk.
 	corpusSizeFile = ".size"
@@ -187,7 +187,7 @@ func recordCorpusSize(dir string) int64 {
 }
 
 // budgetQuery is the query of a search by meaning, as the cache estimate
-// needs it: a filtered search embeds only the files that it can select. A
+// needs it. A filtered search embeds only the files that it can select. A
 // text search passes nil: it builds no vectors.
 type budgetQuery struct {
 	query    queryPlan
@@ -203,8 +203,10 @@ type budgetQuery struct {
 // of the check adds to each search by meaning. Each branch that fits returns
 // at once; work that does not decide the result does not belong here.
 func checkCacheBudget(ctx context.Context, plans []node, q *budgetQuery) error {
-	// The first pass counts every file by its stat size. Only when that does
-	// not fit does the search read file heads to count binary files as 0.
+	// The first pass counts every file by its stat size, and the vectors of
+	// every file of a folder whose generation is partial. Only when that does
+	// not fit does the probe pass count less: it reads file heads, and it
+	// opens a partial generation (plannedCacheBytes).
 	planned, rebuilds, err := plannedCacheBytes(ctx, plans, q, false)
 	if err != nil || !rebuilds {
 		// With no rebuild the cache cannot grow; the periodic GC handles a
@@ -224,7 +226,9 @@ func checkCacheBudget(ctx context.Context, plans []node, q *budgetQuery) error {
 	if err != nil || planned <= budget {
 		return err
 	}
-	if planned, _, err = plannedCacheBytes(ctx, plans, q, true); err != nil || planned <= budget {
+	// The probe pass can find that no node rebuilds: a partial folder
+	// generation holds every file that the query selects.
+	if planned, rebuilds, err = plannedCacheBytes(ctx, plans, q, true); err != nil || !rebuilds || planned <= budget {
 		return err
 	}
 	var published int64
@@ -261,24 +265,15 @@ type cacheUsageTotals struct {
 // into the ledger. The budget total and the eviction plan both count the cache
 // with it.
 func cacheUsage(cacheRoot string, entries []corpusDirEntry, record bool) cacheUsageTotals {
-	usage := cacheUsageTotals{sizes: corpusSizes(entries, record), units: semanticUnitsSegments(cacheRoot)}
+	units, unitSizes := semanticUnitsSegments(cacheRoot)
+	usage := cacheUsageTotals{sizes: corpusSizes(entries, record), units: units, unitSizes: unitSizes}
 	for _, size := range usage.sizes {
 		usage.total += size
 	}
-	usage.unitSizes = make(map[corpusID]int64, len(usage.units))
-	for _, unit := range usage.units {
-		usage.unitSizes[unit.name] = fileSize(unit.path)
-		usage.total += usage.unitSizes[unit.name]
+	for _, size := range unitSizes {
+		usage.total += size
 	}
 	return usage
-}
-
-// fileSize returns the size of path, or 0 when its stat fails.
-func fileSize(path string) int64 {
-	if info, err := os.Stat(path); err == nil {
-		return info.Size()
-	}
-	return 0
 }
 
 // corpusSizes reads the ledger of every corpus at the same time.
@@ -307,9 +302,11 @@ func corpusSizes(entries []corpusDirEntry, record bool) map[corpusID]int64 {
 // node rebuilds when it has no published state, a state other than the
 // capture, or no generation for the vectors that the search wants. probe
 // reads file heads so that binary files count 0; without it every file counts
-// by its size. A vector build copies the rows of a node's live generation. So
-// with a live generation it adds only the changed content, and with none it
-// adds all of it.
+// by its size. probe also opens a partial folder generation, so that only the
+// files that it lacks count. Without probe, such a folder always rebuilds and
+// counts the vectors of every file. A vector build copies the rows of a node's
+// live generation. So with a live generation it adds only the changed
+// content, and with none it adds all of it.
 //
 // Each estimate reads the node's capture with no freshness check. The graph
 // expansion gives every node of plans its capture (graphExpansion.plans), and
@@ -357,8 +354,18 @@ func (*folderNode) estimate(ctx context.Context, plan node, q *budgetQuery, prob
 		return publishedCorpusBytes(plan.cacheDir), false, nil
 	}
 	if published == state {
-		// A partial generation of the state can hold every file that the
-		// query selects. Then the search embeds nothing.
+		// The text index holds the state, so the build adds vectors only. A
+		// partial generation of the state can hold every file that the query
+		// selects; then the search embeds nothing. To find that out, the
+		// estimate opens the generation and, with a filter, builds a name
+		// shard of every walk name. The preparation does the same check again
+		// (semanticDemand.ready). So the first pass counts the vectors of
+		// every file, an overcount at most. Only the probe pass counts the
+		// files that the generation lacks.
+		if !probe {
+			content, err := folderContentBytes(ctx, selected, false)
+			return publishedCorpusBytes(plan.cacheDir) + semanticBytes(content), true, err
+		}
 		if missing, ok := partialGenerationMisses(ctx, plan, q, state); ok {
 			if len(missing) == 0 {
 				return publishedCorpusBytes(plan.cacheDir), false, nil
@@ -403,12 +410,8 @@ func partialGenerationMisses(ctx context.Context, plan node, q *budgetQuery, sta
 	candidates := plan.folder.value.selected
 	selected, all := map[string]struct{}(nil), true
 	if demand.bounded() {
-		names := make([]string, len(candidates))
-		for at, candidate := range candidates {
-			names[at] = candidate.name
-		}
 		var err error
-		if selected, all, err = demand.supersetSelection(ctx, names); err != nil {
+		if selected, all, err = demand.supersetSelection(ctx, candidates); err != nil {
 			return nil, false
 		}
 	}
@@ -491,7 +494,7 @@ func (g *gitNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe
 		// the text index alone, so that commit can be older than the text
 		// index's. With no live base, or a commit that Git no longer has, it
 		// counts all of HEAD: an overcount at most.
-		source, _ := liveBaseSource(plan.indexDir)
+		source := liveBaseSource(plan.indexDir)
 		content, vectorErr := committed(source)
 		if vectorErr != nil && source != "" {
 			content, vectorErr = committed("")
@@ -507,16 +510,16 @@ func (g *gitNode) estimate(ctx context.Context, plan node, q *budgetQuery, probe
 }
 
 // liveBaseSource gives the commit of a base generation in indexDir that the
-// current model can reuse.
-func liveBaseSource(indexDir string) (string, bool) {
+// current model can reuse, or "" when there is none.
+func liveBaseSource(indexDir string) string {
 	for _, dir := range semanticGenerationDirsIn(indexDir) {
 		manifest, err := readSemanticManifestUnchecked(dir)
 		if err != nil || strings.HasPrefix(manifest.Source, semanticOverlayPrefix) || validateSemanticManifest(manifest, manifest.Source) != nil {
 			continue
 		}
-		return manifest.Source, true
+		return manifest.Source
 	}
-	return "", false
+	return ""
 }
 
 // semanticManifestPresent reports a published generation of every file of
@@ -681,7 +684,7 @@ func committedContentBytes(ctx context.Context, paths gitPaths, head string, pro
 			batch.abort(nil)
 			return 0, err
 		}
-		err = batch.closeEstimate()
+		err = batch.closeQuietly()
 	}
 	return total, err
 }
@@ -728,7 +731,7 @@ func committedDeltaBytes(ctx context.Context, paths gitPaths, from, to string, p
 		batch.abort(nil)
 		return 0, err
 	}
-	return total, batch.closeEstimate()
+	return total, batch.closeQuietly()
 }
 
 // committedBlobBytes sums the blobs of entries that fit a document. The batch
@@ -759,9 +762,9 @@ func committedBlobBytes(batch *nativeGitBatch, entries []gitTreeEntry, probe boo
 
 // enforceCacheBudget runs after a search. It records the ledger size of each
 // corpus that the search used and whose ledger is stale. Then it evicts until
-// the cache fits (planCorpusEviction): the corpora of another layout, the
-// oldest unit-store segments, then the least recently used corpora that the
-// search did not use. It has no time limit: the budget is the only disk
+// the cache fits (planCorpusEviction). It evicts the corpora of another layout,
+// the oldest unit-store segments, then the least recently used corpora that
+// the search did not use. It has no time limit: the budget is the only disk
 // limit. It does nothing when the search published nothing, or when the cache
 // is on a network or FUSE file system (as gc).
 func enforceCacheBudget(plans []node) {
@@ -891,7 +894,7 @@ type evictionPlan struct {
 func planCorpusEviction(cacheRoot string, entries []corpusDirEntry, plan evictionPlan) (map[corpusID]bool, []corpusDirEntry, error) {
 	evict := make(map[corpusID]bool)
 	if plan.mode == evictAll {
-		units := semanticUnitsSegments(cacheRoot)
+		units, _ := semanticUnitsSegments(cacheRoot)
 		for _, entry := range entries {
 			evict[entry.name] = true
 		}
@@ -933,13 +936,12 @@ func planCorpusEviction(cacheRoot string, entries []corpusDirEntry, plan evictio
 	}
 	lru := slices.Clone(entries)
 	slices.SortStableFunc(lru, func(a, b corpusDirEntry) int { return a.usedAt.Compare(b.usedAt) })
-	take := func(entry corpusDirEntry) bool {
+	take := func(entry corpusDirEntry) {
 		if total <= budget || plan.keep[entry.name] || usedByARunningCommand(entry.usedAt) {
-			return false
+			return
 		}
 		evict[entry.name] = true
 		total -= usage.sizes[entry.name]
-		return true
 	}
 	if plan.mode == evictForBudget {
 		for _, entry := range lru {

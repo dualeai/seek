@@ -483,8 +483,8 @@ func indexFolderDocuments(
 			slog.Debug("Folder delta shard limit reached, falling back to full rebuild", "shards", shardCount, "base_shards", base)
 		}
 	}
-	read, done := newReadStop(ctx)
-	defer done()
+	read := newReadStop(ctx)
+	defer read.stop(nil)
 	markers := make([]int64, len(selected))
 	fileCh := streamFolderFilesWithMarkers(read.ctx, selected, parallelism, read.stop, markers)
 	indexed, err := indexDocuments(read.ctx, dir, repoName, plan.root, fileCh, parallelism)
@@ -838,10 +838,7 @@ func writeFolderManifest(cacheDir, state string, selected []folderCandidate, dea
 			Marker:   max(markers[i], 0),
 		}
 	}
-	// The encoder writes the encoded manifest to the file in one write.
-	return writeCacheFileAtomic(cacheDir, folderManifestFileName, 0o600, publishReplace, func(f *os.File) error {
-		return json.NewEncoder(f).Encode(manifest)
-	})
+	return writeCacheJSON(cacheDir, folderManifestFileName, manifest)
 }
 
 // changedFolderDocumentsFromManifest compares selected files with the manifest
@@ -924,14 +921,6 @@ func folderManifestFileMatchesCandidate(file folderManifestEntry, candidate fold
 		file.Dev == candidate.dev &&
 		file.Ino == candidate.ino &&
 		file.Dataless == candidate.dataless
-}
-
-// fileInfoIdentity returns the device, inode, and mtime in nanoseconds of
-// info. Seek builds for darwin and linux only, where the os package gives a
-// *syscall.Stat_t for every FileInfo.
-func fileInfoIdentity(info os.FileInfo) (uint64, uint64, int64) {
-	st := info.Sys().(*syscall.Stat_t)
-	return uint64(st.Dev), st.Ino, statMtimeNano(*st)
 }
 
 // newFolderStateHasher starts the state hash of a folder node with the root
@@ -1220,11 +1209,11 @@ type readStop struct {
 	stop context.CancelCauseFunc
 }
 
-// newReadStop gives a read context of ctx. The returned func ends it with no
-// cause (stop(nil)).
-func newReadStop(ctx context.Context) (readStop, func()) {
+// newReadStop gives a read context of ctx. The caller ends it with no cause
+// (stop(nil)) when the read ends.
+func newReadStop(ctx context.Context) readStop {
 	readCtx, stop := context.WithCancelCause(ctx)
-	return readStop{ctx: readCtx, stop: stop}, func() { stop(nil) }
+	return readStop{ctx: readCtx, stop: stop}
 }
 
 // err gives the *folderReadError that ended the read, or nil: a cancel with

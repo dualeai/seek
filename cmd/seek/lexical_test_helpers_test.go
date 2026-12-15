@@ -8,7 +8,7 @@ import (
 // testLexicalSearchExecution is the execution of a --lexical-only search: no
 // model and no vectors.
 func testLexicalSearchExecution() searchExecution {
-	return searchExecution{policy: lexicalOnlySearch}
+	return searchExecution{policy: lexicalOnlySearch, resources: liveSearchResources()}
 }
 
 // testSemanticSearchExecution offers a model to a corpus build, so the build
@@ -22,8 +22,9 @@ func testSemanticSearchExecution(tb testing.TB, factory semanticModelFactory) se
 	future := newSemanticModelFuture(tb.Context(), factory)
 	tb.Cleanup(func() { _ = future.Close() })
 	return searchExecution{
-		policy: semanticSearch,
-		model:  future,
+		policy:    semanticSearch,
+		model:     future,
+		resources: liveSearchResources(),
 	}
 }
 

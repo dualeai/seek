@@ -114,12 +114,12 @@ func TestCorpusLockReadsHoldAtOnce(t *testing.T) {
 }
 
 // TestCorpusLockReadWaitsForPublishUntilCancel holds the corpus lock as a
-// wedged publish would: a node read (openNodeRead) waits until its context
-// ends, with no unlocked read of the remaining shards. Once the publish ends,
-// the same wait gets the lock, however long the publish took. The test runs
-// in a synctest bubble, so each hold lasts lockWaitProof of fake time: a wait
-// deadline fails the test. The wait polls (forcePollWait), because fake time
-// does not pass during a kernel wait.
+// publish that does not end would. A node read (openNodeRead) waits until its
+// context ends, with no unlocked read of the remaining shards. Once the publish
+// ends, the same wait gets the lock, however long the publish took. The test
+// runs in a synctest bubble, so each hold lasts lockWaitProof of fake time: a
+// wait deadline fails the test. The wait polls (forcePollWait), because fake
+// time does not pass during a kernel wait.
 func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 	forcePollWait(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -175,7 +175,8 @@ func TestCorpusLockReadWaitsForPublishUntilCancel(t *testing.T) {
 // in the fake time of a synctest bubble. So a lock wait with a deadline of 10
 // minutes or less fails the test. A longer hold costs real time. The wait tries
 // the real lock every 2 to 15 ms of fake time: the poll maximum (2 or 10 ms)
-// and its jitter. So an hour of fake time makes 240,000 to 1,800,000 real tries.
+// and its jitter. So an hour of fake time makes 240,000 to 1,800,000 real
+// tries.
 const lockWaitProof = 10 * time.Minute
 
 // TestLockBuildWaitsForAnotherBuildUntilCancel holds the build lock of a node
@@ -460,7 +461,7 @@ func TestFirstInterruptEndsABuildSlotWait(t *testing.T) {
 
 // TestSearchBuildsWhileAPeerChecksItsResult holds the build lock shared, as
 // a peer that checks a build result does, and changes a file of a warm
-// folder. The text search finds that no build runs: it waits for the lock and
+// folder. The text search finds that no build runs. It waits for the lock and
 // builds, so it prints the new text and not the old shards.
 func TestSearchBuildsWhileAPeerChecksItsResult(t *testing.T) {
 	requireTools(t)
@@ -742,7 +743,7 @@ func TestLockBuildTouchesUsedAtStart(t *testing.T) {
 func TestPollRetriesOnlyAHeldLock(t *testing.T) {
 	for _, held := range []error{syscall.EWOULDBLOCK, syscall.EAGAIN, syscall.EINTR} {
 		calls := 0
-		err := pollUntil(t.Context(), time.Millisecond, time.Millisecond, func() error {
+		err := pollUntil(t.Context(), time.Millisecond, func() error {
 			if calls++; calls == 1 {
 				return held
 			}
@@ -754,7 +755,7 @@ func TestPollRetriesOnlyAHeldLock(t *testing.T) {
 	}
 	for _, lasting := range []error{syscall.ENOLCK, syscall.EIO} {
 		calls := 0
-		err := pollUntil(t.Context(), time.Millisecond, time.Millisecond, func() error {
+		err := pollUntil(t.Context(), time.Millisecond, func() error {
 			calls++
 			return lasting
 		})

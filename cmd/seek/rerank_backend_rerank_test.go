@@ -1401,10 +1401,10 @@ func newTestLateOnModel(t *testing.T) *lateOnModel {
 // heldBuildContext is the owner context of a model whose encoder build a test
 // holds (newHeldLateOnModel). Both newLateOnRowEncoder and
 // newLateOnCPUBuildEncoder read the context error first, in the build of the
-// model's lazy encoder.
-// After the test arms it, the first Err call closes started and waits until
-// release closes. So the build stays running for that time. Before that, Err
-// only reads the error, so the model can start.
+// model's lazy encoder. After the test turns on the hold (armed), the first Err
+// call closes started and waits until release closes. So the build stays
+// running for that time. Before that, Err only reads the error, so the model
+// can start.
 type heldBuildContext struct {
 	context.Context
 	armed   atomic.Bool
@@ -1441,10 +1441,10 @@ func newHeldLateOnModel(t *testing.T, parent context.Context) (*lateOnModel, *he
 
 // closeDuringBuild starts a call of model that builds an encoder for the index
 // build, and holds the build at its start. held is the owner context of model
-// (newHeldLateOnModel), and each encoder builds with it (lazy). The test arms
-// it just before the call. The call builds the first encoder, or the build
-// session when the first one is built. The test starts Close while it holds
-// the build, then lets the build go on. The call passed the closed check
+// (newHeldLateOnModel), and each encoder builds with it (lazy). The test turns
+// on its hold just before the call. The call builds the first encoder, or the
+// build session when the first one is built. The test starts Close while it
+// holds the build, then lets the build go on. The call passed the closed check
 // before Close, so it must get its encoder. Close must wait for the build and
 // close what it made.
 func closeDuringBuild(t *testing.T, model *lateOnModel, held *heldBuildContext) {

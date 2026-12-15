@@ -113,9 +113,7 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 	if err != nil {
 		return repoState{}, "", err
 	}
-	lockDev, _, _ := fileInfoIdentity(lockInfo)
-	treeDev, _, _ := fileInfoIdentity(tree)
-	if lockDev != treeDev {
+	if fileStampOf(lockInfo).Device != fileStampOf(tree).Device {
 		return repoState{}, "", errors.New("the work tree is on another file system")
 	}
 	index, walk, ctx, err := lockIndexWalk(ctx, cacheDir, paths.IndexFile)
@@ -145,9 +143,7 @@ func gitRepoStateOnCopy(ctx context.Context, paths gitPaths) (repoState, string,
 	// The last value of a name wins: Git saves the untracked cache only when
 	// it can lock the copy.
 	cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+copyPath, "GIT_OPTIONAL_LOCKS=1")
-	if _, err := read.passTo(cmd); err != nil {
-		return repoState{}, "", err
-	}
+	read.passTo(cmd)
 	state, err := runGitStatus(ctx, paths.RepoDir, cmd)
 	if err != nil {
 		return repoState{}, "", err
@@ -292,13 +288,14 @@ func seedIndexCopy(ctx context.Context, cacheDir, indexFile string, mode publish
 // These are the copies, walk locks, and walked markers of older stamps. They
 // are also the temporary files and lock files that a killed seed or Git left.
 // It keeps the copy, the walk lock, and the walked marker of the current stamp
-// of indexFile: another process can use them now. It also keeps a young temporary file of
-// that copy (sweepCacheDir). The temp rule of the sweep also removes an aged
-// temporary file of another name: it is a leftover (cacheTempMaxAge). It takes
-// the corpus lock exclusive with no wait, so no Git reads a copy while it
-// removes. A held lock skips the prune, and the next new copy prunes. The node
-// of the sweep names no lock folder, so the walk locks of older stamps go too.
-// A late capture that holds one walks once more, and no more.
+// of indexFile: another process can use them now. It also keeps a young
+// temporary file of that copy (sweepCacheDir). The temp rule of the sweep also
+// removes an aged temporary file of another name: it is a leftover
+// (cacheTempMaxAge). It takes the corpus lock exclusive with no wait, so no Git
+// reads a copy while it removes. A held lock skips the prune, and the next new
+// copy prunes. The node of the sweep names no lock folder, so the walk locks of
+// older stamps go too. A late capture that holds one walks once more, and no
+// more.
 func pruneIndexCopies(ctx context.Context, cacheDir, indexFile string) {
 	prune, ok, err := corpusLock.try(cacheDir, lockExclusive)
 	if err != nil || !ok {

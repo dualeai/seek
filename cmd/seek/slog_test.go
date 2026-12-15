@@ -72,11 +72,24 @@ func (r *testLogRecorder) Records() []slog.Record {
 	return records
 }
 
+// count returns the number of records whose message is message.
+func (r *testLogRecorder) count(message string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, record := range r.records {
+		if record.Message == message {
+			n++
+		}
+	}
+	return n
+}
+
 // testLogHandler records each record at minLevel or above. With a signaled
 // channel or an act function, it also reads the records below minLevel. It
 // sends on signaled for each record whose message is signal and whose "lock"
 // attribute is signalLock. It calls act for each record whose message is
-// action and, when actionLock is set, whose "lock" attribute is actionLock.
+// action.
 type testLogHandler struct {
 	recorder   *testLogRecorder
 	minLevel   slog.Level
@@ -84,7 +97,6 @@ type testLogHandler struct {
 	signalLock string
 	signaled   chan struct{}
 	action     string
-	actionLock string
 	act        func()
 }
 
@@ -93,7 +105,7 @@ func (h *testLogHandler) Enabled(_ context.Context, level slog.Level) bool {
 }
 
 func (h *testLogHandler) Handle(_ context.Context, record slog.Record) error {
-	if h.act != nil && record.Message == h.action && (h.actionLock == "" || testLogAttrs(record)["lock"] == h.actionLock) {
+	if h.act != nil && record.Message == h.action {
 		h.act()
 	}
 	if h.signaled != nil && record.Message == h.signal && testLogAttrs(record)["lock"] == h.signalLock {

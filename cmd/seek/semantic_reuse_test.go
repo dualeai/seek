@@ -170,32 +170,43 @@ func TestRunFolderChangeEmbedsOnlyChangedFile(t *testing.T) {
 
 // TestRowsIntegrityCheckedOnceAtBind builds a generation, then opens it for a
 // search: the open runs no full check of rows.bin. A touched rows.bin runs the
-// full check again.
+// full check again. The manifest holds a wrong digest, so an open that passes
+// ran no full check, and a full check fails.
 func TestRowsIntegrityCheckedOnceAtBind(t *testing.T) {
 	units, embeddings := testSemanticRowsAndVectors(t)
 	dir := filepath.Join(t.TempDir(), "semantic")
 	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head", units, embeddings); err != nil {
 		t.Fatal(err)
 	}
-	open := func() int64 {
-		t.Helper()
-		before := semanticRowsHashed.Load()
+	setWrongRowsDigest(t, dir)
+	open := func() error {
 		generation, err := openSemanticGeneration(dir, "head")
-		if err != nil {
-			t.Fatal(err)
-		}
 		_ = generation.Close()
-		return semanticRowsHashed.Load() - before
+		return err
 	}
-	if checks := open(); checks != 0 {
-		t.Fatalf("a search open ran %d full checks, want 0", checks)
+	if err := open(); err != nil {
+		t.Fatalf("a search open ran the full check: %v", err)
 	}
 	later := time.Now().Add(time.Minute)
 	if err := os.Chtimes(filepath.Join(dir, semanticRowsFile), later, later); err != nil {
 		t.Fatal(err)
 	}
-	if checks := open(); checks == 0 {
-		t.Fatal("a touched rows.bin opened with no full check")
+	if err := open(); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("a touched rows.bin opened with no full check: err=%v", err)
+	}
+}
+
+// setWrongRowsDigest writes a valid digest that does not match rows.bin into
+// the manifest of dir. rows.bin keeps its stamp.
+func setWrongRowsDigest(t *testing.T, dir string) {
+	t.Helper()
+	manifest, err := readSemanticManifestUnchecked(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.RowsFile.SHA256 = strings.Repeat("0", 2*sha256.Size)
+	if err := writeCacheJSON(dir, semanticManifestFile, manifest); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -218,7 +229,7 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 		documents := make(chan fileContent, 1)
 		documents <- makeFileContent(t, path, content)
 		close(documents)
-		if err := buildSemanticGeneration(t.Context(), dir, "source", embedder, searchResources{},
+		if err := buildSemanticGeneration(t.Context(), dir, "source", embedder, liveSearchResources(),
 			func(context.Context) (<-chan fileContent, func() error) {
 				return documents, func() error { return nil }
 			},
@@ -354,27 +365,37 @@ func fileRowCount(t *testing.T, dir string) int {
 }
 
 // TestRowsCheckRefreshedAfterAFullCheck touches rows.bin: the next open runs
-// the full check and records it, so the open after that hashes nothing.
+// the full check and records the new stamp. Then the manifest gets a wrong
+// digest, and the open after that still passes: it hashes nothing.
 func TestRowsCheckRefreshedAfterAFullCheck(t *testing.T) {
 	units, embeddings := testSemanticRowsAndVectors(t)
 	dir := filepath.Join(t.TempDir(), "semantic")
 	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head", units, embeddings); err != nil {
 		t.Fatal(err)
 	}
+	rowsPath := filepath.Join(dir, semanticRowsFile)
 	later := time.Now().Add(time.Minute)
-	if err := os.Chtimes(filepath.Join(dir, semanticRowsFile), later, later); err != nil {
+	if err := os.Chtimes(rowsPath, later, later); err != nil {
 		t.Fatal(err)
 	}
-	for index, wantHashed := range []bool{true, false} {
-		before := semanticRowsHashed.Load()
+	open := func() error {
 		generation, err := openSemanticGeneration(dir, "head")
-		if err != nil {
-			t.Fatal(err)
-		}
 		_ = generation.Close()
-		if hashed := semanticRowsHashed.Load() > before; hashed != wantHashed {
-			t.Fatalf("open %d hashed=%t, want %t", index, hashed, wantHashed)
-		}
+		return err
+	}
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(rowsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest, err := readSemanticManifestUnchecked(dir); err != nil || manifest.RowsCheck != fileStampOf(info) {
+		t.Fatalf("the full check did not record the stamp of rows.bin: err=%v", err)
+	}
+	setWrongRowsDigest(t, dir)
+	if err := open(); err != nil {
+		t.Fatalf("the open after a recorded check ran the full check: %v", err)
 	}
 }
 
@@ -815,7 +836,7 @@ func TestUnitStoreSegmentsStayFew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	segments := semanticUnitsSegments(cacheRoot)
+	segments, _ := semanticUnitsSegments(cacheRoot)
 	if len(segments) == 0 || len(segments) > 4 {
 		t.Fatalf("segments=%d after 8 archives, want 1 to 4 (about log2 of the records)", len(segments))
 	}

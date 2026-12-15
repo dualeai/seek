@@ -138,7 +138,7 @@ func TestNativeGitSHA256FullAndDelta(t *testing.T) {
 		t.Fatalf("build SHA-256 delta: %v", err)
 	}
 	fullDir := t.TempDir()
-	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, fullDir, target, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, fullDir, target, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("build SHA-256 full: %v", err)
 	}
 	if got, want := nativeVisibleDocuments(t, deltaDir), nativeVisibleDocuments(t, fullDir); !slices.Equal(got, want) {
@@ -170,7 +170,7 @@ func TestNativeGitFullKeepsHeadInEveryShard(t *testing.T) {
 	swapForTest(t, &shardMax, 64)
 
 	indexDir := t.TempDir()
-	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("native full: %v", err)
 	}
 	shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
@@ -253,7 +253,7 @@ func TestNativeGitFullIndexesEveryCommittedBlob(t *testing.T) {
 	gitRunIn(t, repoDir, "commit", "-m", "scope")
 	snapshot := captureHeadForTest(t, repoDir)
 	indexDir := t.TempDir()
-	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("native full: %v", err)
 	}
 	if got, want := zoektIndexedPaths(t, indexDir), []string{".sourcegraph/ignore", "other/out.go", "scope/ignored.go", "scope/keep.go"}; !slices.Equal(got, want) {

@@ -27,9 +27,9 @@ import (
 //
 // A state hash holds its xxHash64 digest as a value, with no interface, so
 // each write is a direct call. newStateHash inlines, so a state hash that its
-// caller does not keep stays on the stack. BenchmarkComputeStateHash_Small gave
-// 42.41 ns and 1 allocation (the hex string), against 64.95 ns and 4 with a
-// hash.Hash digest.
+// caller does not keep stays on the stack. The state hash of a 69-byte git
+// status took 42.41 ns and 1 allocation (the hex string). With a hash.Hash
+// digest, it took 64.95 ns and 4 allocations.
 type keyHash struct {
 	// sha is the SHA-256 digest of a cache key, nil for a state hash.
 	sha *shaKey
@@ -94,11 +94,11 @@ func (k *keyHash) addWord(value uint64) {
 	_, _ = k.xx.Write(k.buf[:])
 }
 
-// appendKeyField appends one string or byte field of a key: its length
-// (appendKeyLength), then the field. A key that hashes one buffer, such as the
-// unit ID (makeSemanticUnitIDBuffered), frames its fields with it.
+// appendKeyField appends one string or byte field of a key: its length as 8
+// little-endian bytes, then the field. A key that hashes one buffer, such as
+// the unit ID (makeSemanticUnitIDBuffered), frames its fields with it.
 func appendKeyField[T ~string | ~[]byte](buf []byte, field T) []byte {
-	return append(appendKeyLength(buf, len(field)), field...)
+	return append(binary.LittleEndian.AppendUint64(buf, uint64(len(field))), field...)
 }
 
 // appendKeyTokenIDs appends each token ID of a row key as 4 little-endian
@@ -111,38 +111,23 @@ func appendKeyTokenIDs(buf []byte, ids []int) []byte {
 	return buf
 }
 
-// appendKeyLength appends n as 8 little-endian bytes: the length before a
-// field of a key.
-func appendKeyLength(buf []byte, n int) []byte {
-	return binary.LittleEndian.AppendUint64(buf, uint64(n))
-}
+// sum returns the 32-byte SHA-256 sum of a cache key. Only the row-key prefix
+// needs the raw bytes.
+func (k *keyHash) sum() []byte { return k.sha.h.Sum(nil) }
 
-// sum returns the whole sum: 32 bytes for a cache key, and for a state hash
+// hex returns the hex of the first n bytes of the digest. A state hash gives
 // its xxHash64 value as 8 big-endian bytes.
-func (k *keyHash) sum() []byte {
+func (k *keyHash) hex(n int) string {
 	if k.sha != nil {
-		return k.sha.h.Sum(nil)
-	}
-	return binary.BigEndian.AppendUint64(nil, k.xx.Sum64())
-}
-
-// hex returns the hex of the first bytes bytes of the sum.
-func (k *keyHash) hex(bytes int) string {
-	if k.sha != nil {
-		return hex.EncodeToString(k.sha.h.Sum(nil)[:bytes])
+		return hex.EncodeToString(k.sha.h.Sum(nil)[:n])
 	}
 	binary.BigEndian.PutUint64(k.buf[:], k.xx.Sum64())
-	return hex.EncodeToString(k.buf[:bytes])
+	return hex.EncodeToString(k.buf[:n])
 }
 
-// sum64 is the first 8 bytes of the sum, big-endian: the xxHash64 value of a
-// state hash.
-func (k *keyHash) sum64() uint64 {
-	if k.sha != nil {
-		return binary.BigEndian.Uint64(k.sha.h.Sum(nil))
-	}
-	return k.xx.Sum64()
-}
+// sum64 returns the xxHash64 value of a state hash. Only the digest of a
+// walked folder needs the number.
+func (k *keyHash) sum64() uint64 { return k.xx.Sum64() }
 
 // contentKey names one blob by its content: the hex of the first 16 bytes of
 // its SHA-256. One blob needs no framing.

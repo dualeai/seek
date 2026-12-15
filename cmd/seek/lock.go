@@ -21,9 +21,9 @@ import (
 // Every lock of seek, and every wait for a hold of another process or for a
 // gate in the lock order, goes through this module. The module is lock.go,
 // lock_table.go, lock_corpus.go, lock_wait_darwin.go, lock_wait_linux.go, and
-// lock_netfs_*.go. Each lock is a row that declareLock adds (lock_table.go).
-// The calls in this file take it, wait for it, and release it. No other file
-// calls flock, opens a lock file, or waits for a hold of another process.
+// lock_netfs_*.go. Each lock is a row (lock_table.go). The calls in this file
+// take it, wait for it, and release it. No other file calls flock, opens a
+// lock file, or waits for a hold of another process.
 //
 // The primitive is flock(2) on a regular file in the cache. The kernel releases
 // a flock when the last descriptor of its open file closes, also when the
@@ -232,9 +232,9 @@ func (h *lockHold) release() {
 // held returns ctx marked with the rank of h. The work under h runs with it,
 // so a wait in that work that breaks the lock order fails (errLockOrder). A
 // wait returns its context marked; a try hold, and a hold from another owner
-// (move), need this call. held of nil returns ctx.
+// (move), need this call.
 func (h *lockHold) held(ctx context.Context) context.Context {
-	if h == nil || h.rank <= heldRank(ctx) {
+	if h.rank <= heldRank(ctx) {
 		return ctx
 	}
 	return context.WithValue(ctx, heldRankKey{}, h.rank)
@@ -243,9 +243,6 @@ func (h *lockHold) held(ctx context.Context) context.Context {
 // move gives h to a new owner: it returns a hold of the same lock. h holds
 // nothing after it, so a deferred h.release() does nothing.
 func (h *lockHold) move() *lockHold {
-	if h == nil || h.done {
-		return nil
-	}
 	moved := *h
 	h.done = true
 	return &moved
@@ -260,9 +257,6 @@ func (h *lockHold) move() *lockHold {
 // allocation: a C string of the path. A move shows only in a stat of the path:
 // the path is gone, or it names a file other than the held one.
 func (h *lockHold) checkPath() error {
-	if h == nil || h.done || h.f == nil || h.gone == nil {
-		return fmt.Errorf("%w: a path check of a lock with no path rule", errInvariant)
-	}
 	var held, now unix.Stat_t
 	if err := unix.Fstat(int(h.f.Fd()), &held); err != nil {
 		return fmt.Errorf("lock %s: %w", h.name, err)
@@ -279,19 +273,14 @@ func (h *lockHold) checkPath() error {
 	return nil
 }
 
-// passTo gives the lock file to cmd as its next extra file and returns its
-// descriptor number in the child (3 for the first). Call it before cmd.Start.
-// flock acts on the open file, which the child then shares: a LOCK_UN by the
-// parent would end the child's hold too. So after passTo, release only closes
-// the parent's descriptor. The lock stays until the child, and any process
-// that inherits the descriptor from it, exits.
-func (h *lockHold) passTo(cmd *exec.Cmd) (int, error) {
-	if h == nil || h.done || h.f == nil || h.child || cmd.Process != nil {
-		return 0, fmt.Errorf("%w: a lock given to a child twice, after its release, or after the start", errInvariant)
-	}
+// passTo gives the lock file to cmd as its next extra file. Call it before
+// cmd.Start. flock acts on the open file, which the child then shares: a
+// LOCK_UN by the parent would end the child's hold too. So after passTo,
+// release only closes the parent's descriptor. The lock stays until the child,
+// and any process that inherits the descriptor from it, exits.
+func (h *lockHold) passTo(cmd *exec.Cmd) {
 	cmd.ExtraFiles = append(cmd.ExtraFiles, h.f)
 	h.child = true
-	return 2 + len(cmd.ExtraFiles), nil
 }
 
 // path returns the lock file of l in dir.
@@ -353,11 +342,7 @@ func (l *fileLock) makeFile(dir string) error {
 // fs.ErrNotExist.
 func (l *fileLock) take(ctx context.Context, dir string, mode lockMode, wait, existing bool) (*lockHold, bool, error) {
 	path := l.path(dir)
-	line := l.waitLine(mode)
 	if wait {
-		if line == "" {
-			return nil, false, fmt.Errorf("%w: the lock %s has no wait in mode %d", errInvariant, path, mode)
-		}
 		if err := checkRank(ctx, path, l.rank); err != nil {
 			return nil, false, err
 		}
@@ -387,7 +372,7 @@ func (l *fileLock) take(ctx context.Context, dir string, mode lockMode, wait, ex
 			slog.Debug("Skipped a lock that another holder has", "lock", path)
 			return nil, false, nil
 		case !ok:
-			waitCtx, done := beginWait(ctx, line, path)
+			waitCtx, done := beginWait(ctx, l.waitLine(mode), path)
 			err = awaitFlock(waitCtx, f, mode, l.poll) // owns f on error
 			done(err)
 			if err != nil {
@@ -449,7 +434,7 @@ func (w *retryWait) retry(ctx context.Context, path string, call func() error) e
 		return err
 	}
 	wait, done := beginWait(ctx, w.line, path)
-	err = pollUntil(wait, w.first, w.max, call)
+	err = pollUntil(wait, w.poll, call)
 	ended := err != nil && wait.Err() != nil
 	done(err)
 	if ended {
@@ -533,7 +518,7 @@ func awaitFlock(wait context.Context, f *os.File, mode lockMode, poll time.Durat
 	if !cacheOnNetworkFS() {
 		return kernelLockWait(wait, f, mode)
 	}
-	err := pollUntil(wait, lockPollFirst, poll, func() error {
+	err := pollUntil(wait, poll, func() error {
 		return syscall.Flock(int(f.Fd()), int(mode)|syscall.LOCK_NB)
 	})
 	if err != nil {
@@ -543,11 +528,11 @@ func awaitFlock(wait context.Context, f *os.File, mode lockMode, poll time.Durat
 }
 
 // pollUntil calls try until it returns nil or an error that lockHeld does not
-// report as held, or until wait ends (context.Cause). It sleeps from first,
-// doubling up to longest, with jitter up to half the sleep. So processes that
-// poll one lock do not try at the same time.
-func pollUntil(wait context.Context, first, longest time.Duration, try func() error) error {
-	backoff := first
+// report as held, or until wait ends (context.Cause). It sleeps from
+// lockPollFirst, doubling up to longest, with jitter up to half the sleep. So
+// processes that poll one lock do not try at the same time.
+func pollUntil(wait context.Context, longest time.Duration, try func() error) error {
+	backoff := lockPollFirst
 	for {
 		err := try()
 		if err == nil || !lockHeld(err) {

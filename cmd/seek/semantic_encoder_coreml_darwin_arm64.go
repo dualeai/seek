@@ -86,8 +86,18 @@ var lateOnCoreMLKey = sync.OnceValue(func() string {
 // lateOnRunCoreMLCacheDirectory returns the key folder of this binary
 // (lateOnCoreMLKey). Three call sites need it on one cold start: the compile
 // turn (beginLateOnCompile), the cached-verdict read, and the provider check.
+// It makes the folder on each call (mkdirCache), so a folder that another
+// process removed is made again.
 func lateOnRunCoreMLCacheDirectory() (string, error) {
-	return lateOnCoreMLCacheDirectoryForKey(lateOnCoreMLKey())
+	cacheRoot, err := seekUserCacheRoot()
+	if err != nil {
+		return "", err
+	}
+	directory := lateOnCoreMLKeyDir(cacheRoot, lateOnCoreMLKey())
+	if err := mkdirCache(directory); err != nil {
+		return "", fmt.Errorf("create Core ML model cache: %w", err)
+	}
+	return directory, nil
 }
 
 // Folders of the compiled Core ML models: reranker/coreml/<format>/<key>.
@@ -133,7 +143,7 @@ func coreMLCacheNode(cacheRoot string) (string, *cacheNode) {
 // lateOnCoreMLCompiledDir is the published Core ML compile in the key folder
 // (lateOnCoreMLKeyDir). A holder of compileLock compiles in a new folder
 // compiled.tmp-<random>, the temporary shape that cacheTempBase reads. It
-// publishes the folder with one rename (lateOnCompileTurn.end).
+// publishes the folder with one rename (lateOnCompileTurn.publish).
 //
 // ONNX Runtime treats a model as compiled when its output folder exists. It
 // writes that folder in place with no lock, in ONNX Runtime 1.30.0 and 1.32.0:
@@ -157,10 +167,10 @@ const lateOnCoreMLCompiledDir = "compiled"
 // After the wait, the holder looks for a published compile again: a peer that
 // published leaves no work. Each holder compiles in a folder of its own
 // (compiled.tmp-*) and publishes it with one rename. With two holders the
-// rename of the second fails because compiled is not empty, and end removes
-// its folder. Its holder takes no other lock. The lock is a regular file in the
-// key folder: the macOS NFS client accepts a lock on a folder and locks
-// nothing. Only this target compiles, so the row lives here.
+// rename of the second fails because compiled is not empty, and publish
+// removes its folder. Its holder takes no other lock. The lock is a regular
+// file in the key folder: the macOS NFS client accepts a lock on a folder and
+// locks nothing. Only this target compiles, so the row lives here.
 var compileLock = declareLock(&fileLock{
 	name: lockFile, folder: inCoreMLKey, rank: rankCompile,
 	waitEX: "Waiting for another process to compile the Core ML model", poll: buildLockPollMax,
@@ -179,9 +189,9 @@ type lateOnCompileTurn struct {
 // Else it waits for compileLock, so one process on the host compiles and checks
 // the provider while the others wait. It looks again after the wait: a peer can
 // publish, or reject the provider, during it. The holder compiles in a new
-// folder of its own, and end publishes it. Before, each process that started on
-// a new key compiled and probed: tens of processes during one compile on a
-// loaded host.
+// folder of its own and then publishes it (publish). Before, each process that
+// started on a new key compiled and probed: tens of processes during one
+// compile on a loaded host.
 //
 // The wait runs in the first-encoder build of the model, which builds with the
 // command's context (lazy). The first interrupt or the end of the command ends
@@ -241,10 +251,11 @@ func (turn *lateOnCompileTurn) directory() string {
 	return lateOnCoreMLCompiledPath(turn.key)
 }
 
-// end ends the turn of the lock holder: publish, then release. For a turn
-// with no lock, and on a second call, it does nothing.
-func (turn *lateOnCompileTurn) end(publish bool) {
-	turn.publish(publish)
+// end ends the turn of the lock holder with no publish: it removes the
+// compile folder of this process and releases compileLock. For a turn with no
+// lock, and after publish and release, it does nothing.
+func (turn *lateOnCompileTurn) end() {
+	turn.publish(false)
 	turn.release()
 }
 
@@ -297,10 +308,11 @@ func (turn *lateOnCompileTurn) release() {
 }
 
 // syncLateOnCompile orders the files of a finished compile on the disk before
-// the rename publishes them. It runs syncFileData on each file and folder.
-// Then one syncFileBarrier on the folder keeps the rename behind them. After a
-// power loss a published compile is whole, or there is none and the next
-// holder compiles again. A trusted verdict never uses a compile with lost data.
+// the rename publishes them. It runs fsync(2) on each file and folder. On macOS
+// fsync(2) does not flush the drive cache, so one syncFileBarrier on the folder
+// then keeps the rename behind them. After a power loss a published compile is
+// whole, or there is none and the next holder compiles again. A trusted
+// verdict never uses a compile with lost data.
 func syncLateOnCompile(dir string) error {
 	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
 		if err != nil {
@@ -311,7 +323,7 @@ func syncLateOnCompile(dir string) error {
 			return err
 		}
 		defer func() { _ = file.Close() }()
-		return syncFileData(file)
+		return retryEINTR(func() error { return unix.Fsync(int(file.Fd())) })
 	})
 	if err != nil {
 		return err
@@ -322,21 +334,6 @@ func syncLateOnCompile(dir string) error {
 	}
 	defer func() { _ = root.Close() }()
 	return syncFileBarrier(root)
-}
-
-// lateOnCoreMLCacheDirectoryForKey returns the folder of key. It makes the
-// folder on each call (mkdirCache), so a folder that another process removed
-// is made again.
-func lateOnCoreMLCacheDirectoryForKey(key string) (string, error) {
-	cacheRoot, err := seekUserCacheRoot()
-	if err != nil {
-		return "", err
-	}
-	directory := lateOnCoreMLKeyDir(cacheRoot, key)
-	if err := mkdirCache(directory, 0o700); err != nil {
-		return "", fmt.Errorf("create Core ML model cache: %w", err)
-	}
-	return directory, nil
 }
 
 // lateOnHostOSBuild reports the macOS product version and kernel build. The

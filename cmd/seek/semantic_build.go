@@ -62,7 +62,7 @@ func (owner *semanticBuildOwner) done() {
 
 type semanticEncodedBatch struct {
 	units      []semanticUnit
-	embeddings []semanticUnitEmbedding
+	embeddings []semanticFineVectors
 	err        error
 }
 
@@ -91,10 +91,10 @@ type semanticDocumentSource func(context.Context) (<-chan fileContent, func() er
 // *folderReadError ends the read context, the finish function returns it.
 func folderReadSource(stream func(context.Context, context.CancelCauseFunc) <-chan fileContent) semanticDocumentSource {
 	return func(streamCtx context.Context) (<-chan fileContent, func() error) {
-		read, done := newReadStop(streamCtx)
+		read := newReadStop(streamCtx)
 		documents := stream(read.ctx, read.stop)
 		return documents, func() error {
-			defer done()
+			defer read.stop(nil)
 			return read.err()
 		}
 	}
@@ -204,9 +204,9 @@ func (controller *semanticConcurrencyController) noteInputClosed() {
 	controller.invalidateWindow()
 }
 
-// noteCompletion counts one finished call of rows rows in the window. It
-// reports true when the window holds enough calls to evaluate: the width in
-// calls for the warm-up, and twice the width after it.
+// noteCompletion counts one finished call in the window, with its row count
+// (rows). It reports true when the window holds enough calls to evaluate: the
+// width in calls for the warm-up, and twice the width after it.
 func (controller *semanticConcurrencyController) noteCompletion(rows int) bool {
 	if !controller.windowSaturated || controller.windowLimit != controller.limit {
 		return false
@@ -402,8 +402,8 @@ func buildSemanticGeneration(
 	reuse *semanticReuseIndex,
 ) error {
 	started := time.Now()
-	if err := prepareSemanticGenerationDirectory(dir); err != nil {
-		return err
+	if err := mkdirCache(dir); err != nil {
+		return fmt.Errorf("create semantic staging directory: %w", err)
 	}
 	if err := checkCtagsCached(); err != nil {
 		return err
@@ -969,9 +969,9 @@ func newSemanticRowWriter(dir string) (*semanticRowWriter, error) {
 }
 
 // writeEmbedded encodes and writes the vectors that the model gave units.
-func (w *semanticRowWriter) writeEmbedded(units []semanticUnit, embeddings []semanticUnitEmbedding) error {
+func (w *semanticRowWriter) writeEmbedded(units []semanticUnit, embeddings []semanticFineVectors) error {
 	return w.writeRuns(len(units), func(i int) uint64 { return units[i].row }, func(i int, fine []byte) error {
-		if err := encodeSemanticFineVectors(fine, &embeddings[i].fine, units[i].row); err != nil {
+		if err := encodeSemanticFineVectors(fine, &embeddings[i], units[i].row); err != nil {
 			return errors.Join(err, fmt.Errorf("semantic row %d fine vectors", units[i].row))
 		}
 		return nil

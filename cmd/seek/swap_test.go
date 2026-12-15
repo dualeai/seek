@@ -324,10 +324,7 @@ func TestPublishStepFailureKeepsTheLiveFamily(t *testing.T) {
 			unlock := lockFolderTree(t, blocker)
 			logs := captureTestLogs(t, slog.LevelWarn)
 			out := search()
-			warned := false
-			for _, record := range logs.Records() {
-				warned = warned || record.Message == "Index update failed; using the existing index"
-			}
+			warned := logs.count("Index update failed; using the existing index") > 0
 			for index := range 4 {
 				if !warned || !strings.Contains(out, fmt.Sprintf("f%d.txt", index)) {
 					t.Fatalf("want the whole live family with a warning: warned=%t, f%d.txt missing:\n%s", warned, index, out)

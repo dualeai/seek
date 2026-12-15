@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"os"
 	"syscall"
 )
@@ -16,11 +15,7 @@ import (
 func kernelLockWait(wait context.Context, f *os.File, mode lockMode) error {
 	done := make(chan error, 1)
 	go func() {
-		err := syscall.Flock(int(f.Fd()), int(mode))
-		for errors.Is(err, syscall.EINTR) {
-			err = syscall.Flock(int(f.Fd()), int(mode))
-		}
-		done <- err
+		done <- retryEINTR(func() error { return syscall.Flock(int(f.Fd()), int(mode)) })
 	}()
 	select {
 	case err := <-done:

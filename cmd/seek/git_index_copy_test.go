@@ -12,7 +12,7 @@ import (
 )
 
 // makeCorpusLock makes the corpus folder of the Git node at paths and its
-// .lock, as the first build does: it makes the index folder, then takes and
+// .lock, as the first build does. It makes the index folder, then takes and
 // frees the build lock (lockBuild). Then the next git status of the node uses
 // a private index copy. It returns the corpus folder.
 func makeCorpusLock(t *testing.T, paths gitPaths) string {
@@ -36,17 +36,7 @@ func makeCorpusLock(t *testing.T, paths gitPaths) string {
 // not their walk locks or temporary files.
 func indexCopies(t *testing.T, cacheDir string) []string {
 	t.Helper()
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, entry := range entries {
-		if isGitIndexCopyName(entry.Name()) {
-			names = append(names, entry.Name())
-		}
-	}
-	return names
+	return slices.DeleteFunc(copyPrefixNames(t, cacheDir), func(name string) bool { return !isGitIndexCopyName(name) })
 }
 
 // copyPrefixNames returns the names in cacheDir that start with the copy
@@ -261,9 +251,8 @@ exec "$SEEK_TEST_REAL_GIT" "$@"
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, inode, _ := fileInfoIdentity(lock)
 				fd3, _ := os.ReadFile(filepath.Join(marks, "fd3"))
-				if fields := strings.Fields(string(fd3)); len(fields) == 0 || fields[0] != strconv.FormatUint(inode, 10) {
+				if fields := strings.Fields(string(fd3)); len(fields) == 0 || fields[0] != strconv.FormatUint(fileStampOf(lock).Inode, 10) {
 					t.Errorf("git status did not hold the corpus .lock as file descriptor 3: %q", fd3)
 				}
 			} else if err := os.RemoveAll(cacheDir); err != nil {

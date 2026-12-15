@@ -44,13 +44,13 @@ var lateOnCompressedModel []byte
 var lateOnCompressedTokenizer []byte
 
 // lateOnRuntimeBundle is the ONNX Runtime library that this target embeds:
-// the fields of its manifest (rerank_backend_assets_<target>.go), and the
-// compressed library.
+// the fields of its manifest (rerank_backend_assets_<target>.go) that Seek
+// reads, and the compressed library. The install reads the size from the
+// compressed frame (installPrivateAsset), so the manifest size stays unread.
 type lateOnRuntimeBundle struct {
 	Target     string `json:"target"`
 	FileName   string `json:"file_name"`
 	Version    string `json:"version"`
-	Bytes      int64  `json:"bytes"`
 	SHA256     string `json:"sha256"`
 	compressed []byte
 }
@@ -166,7 +166,7 @@ func lateOnRuntimeForPlatform() (lateOnRuntimeBundle, error) {
 
 // lateOnRuntimeBundleFromManifest decodes the manifest of the embedded
 // runtime. It checks that the manifest names this target and its library file,
-// with a version, a size and a SHA-256.
+// with a version and a SHA-256.
 func lateOnRuntimeBundleFromManifest(
 	manifestJSON []byte,
 	compressed []byte,
@@ -187,7 +187,7 @@ func lateOnRuntimeBundleFromManifest(
 	if runtime.GOOS == "darwin" {
 		wantFileName = "libonnxruntime.dylib"
 	}
-	if bundle.FileName != wantFileName || bundle.Version == "" || bundle.Bytes <= 0 {
+	if bundle.FileName != wantFileName || bundle.Version == "" {
 		return lateOnRuntimeBundle{}, fmt.Errorf("runtime manifest is incomplete")
 	}
 	if !validSHA256Hex(bundle.SHA256) {
@@ -328,7 +328,7 @@ func runLateOnSessionRows(
 func (s *lateOnModel) EmbedSemanticUnits(
 	ctx context.Context,
 	units []semanticUnit,
-) ([]semanticUnitEmbedding, error) {
+) ([]semanticFineVectors, error) {
 	encoder, err := s.semanticRowEncoder(ctx, false)
 	if err != nil {
 		return nil, err
@@ -348,7 +348,7 @@ func (s *lateOnModel) embedSemanticUnitBatch(
 	ctx context.Context,
 	encoder *lateOnStaticRowEncoder,
 	units []semanticUnit,
-) ([]semanticUnitEmbedding, error) {
+) ([]semanticFineVectors, error) {
 	// A window row holds its token IDs; only a unit without them needs a
 	// tokenizer.
 	var tokenizer *lateOnTokenizer
@@ -369,7 +369,7 @@ func (s *lateOnModel) embedSemanticUnitBatch(
 	if tokenizeErr != nil {
 		return nil, tokenizeErr
 	}
-	vectors := make([]semanticUnitEmbedding, len(units))
+	vectors := make([]semanticFineVectors, len(units))
 	err := encoder.Run(ctx, inputIDs, attention, len(units), func(embeddings []float32) error {
 		var workspace semanticCentroidWorkspace
 		for row := range vectors {
@@ -786,20 +786,20 @@ func lateOnMaxSimPrepared(
 		len(documents) != len(documentMasks)*queryRowBytes {
 		return nil, fmt.Errorf("invalid prepared LateOn tensor size")
 	}
-	var kept []float32
+	var kept []semanticVector
 	for queryToken, keepQuery := range queryMask {
 		if keepQuery {
-			kept = append(kept, query[queryToken*semanticEmbeddingDimensions:(queryToken+1)*semanticEmbeddingDimensions]...)
+			kept = append(kept, semanticVector(query[queryToken*semanticEmbeddingDimensions:(queryToken+1)*semanticEmbeddingDimensions]))
 		}
 	}
-	tokens := len(kept) / semanticEmbeddingDimensions
+	tokens := len(kept)
 	var packed semanticNumKongPack
 	if tokens > 0 {
 		backend, err := semanticNumKongBackend()
 		if err != nil {
 			return nil, err
 		}
-		packed = packSemanticF32Query(backend, kept)
+		packed.packF32Tokens(backend, kept)
 	}
 	// One kernel call scores lateOnMaxSimBlockDocuments documents, so its dot
 	// products stay in the CPU cache.

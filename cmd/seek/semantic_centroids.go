@@ -12,13 +12,9 @@ import (
 // the pass count (zero), so a change cannot reuse an old generation.
 const semanticFineCentroidsPerUnit = 20
 
+// semanticFineVectors holds the vectors of one row: the fine centroids for
+// exact scoring.
 type semanticFineVectors [semanticFineCentroidsPerUnit]semanticVector
-
-// semanticUnitEmbedding is the stored vectors of one row: the fine centroids
-// for exact scoring.
-type semanticUnitEmbedding struct {
-	fine semanticFineVectors
-}
 
 // semanticCentroidWorkspace holds the buffers of one centroid build, so a
 // worker reuses them for each row. pack grows when a row needs more packed
@@ -31,14 +27,14 @@ type semanticCentroidWorkspace struct {
 }
 
 // makeUnitEmbedding builds the fine centroids of one model output row.
-func (workspace *semanticCentroidWorkspace) makeUnitEmbedding(embeddings []float32, mask []bool, row int) (semanticUnitEmbedding, error) {
+func (workspace *semanticCentroidWorkspace) makeUnitEmbedding(embeddings []float32, mask []bool, row int) (semanticFineVectors, error) {
 	tokenCount, err := workspace.loadTokens(embeddings, mask, row)
 	if err != nil {
-		return semanticUnitEmbedding{}, err
+		return semanticFineVectors{}, err
 	}
-	var result semanticUnitEmbedding
-	if err := workspace.selectCentroids(workspace.tokens[:tokenCount], result.fine[:]); err != nil {
-		return semanticUnitEmbedding{}, err
+	var result semanticFineVectors
+	if err := workspace.selectCentroids(workspace.tokens[:tokenCount], result[:]); err != nil {
+		return semanticFineVectors{}, err
 	}
 	return result, nil
 }

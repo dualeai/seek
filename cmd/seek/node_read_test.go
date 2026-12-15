@@ -16,8 +16,9 @@ import (
 )
 
 // TestNodeReadSharesOneLoad gives a read one load of two shards. Two searches
-// use the same searchers and close none. Two calls of close close each shard
-// once. A search after close is a defect, not index damage.
+// use the same searchers and close none. The read closes each shard once, also
+// after a second call of close. A search after close is a defect, not index
+// damage.
 func TestNodeReadSharesOneLoad(t *testing.T) {
 	cacheDir := t.TempDir()
 	plan := node{cacheDir: cacheDir, indexDir: filepath.Join(cacheDir, "index")}
@@ -70,17 +71,8 @@ func TestNodeReadLoadsShardsOnce(t *testing.T) {
 	if _, _, err := stubSearch(t, payloadAccept, "zqonce alpha file:go", repo); err != nil {
 		t.Fatal(err)
 	}
-	// shardLoads counts the loads that the logs saw: nodeRead.shards writes
-	// one debug line for each load.
-	shardLoads := func(logs *testLogRecorder) int {
-		loads := 0
-		for _, record := range logs.Records() {
-			if record.Message == "Loaded the node's shards" {
-				loads++
-			}
-		}
-		return loads
-	}
+	// nodeRead.shards writes this debug line for each load.
+	const shardsLoaded = "Loaded the node's shards"
 	t.Run("strict", func(t *testing.T) {
 		// The file: atom makes the strict route also run its file listing
 		// (nodeHeaderQuery).
@@ -89,7 +81,7 @@ func TestNodeReadLoadsShardsOnce(t *testing.T) {
 		if err != nil || !strings.Contains(out, "b.go") {
 			t.Fatalf("err=%v output:\n%s", err, out)
 		}
-		if got := shardLoads(logs); got != 1 {
+		if got := logs.count(shardsLoaded); got != 1 {
 			t.Fatalf("shard loads=%d, want 1", got)
 		}
 	})
@@ -101,7 +93,7 @@ func TestNodeReadLoadsShardsOnce(t *testing.T) {
 		if err != nil || !strings.Contains(out, "b.go") {
 			t.Fatalf("err=%v output:\n%s", err, out)
 		}
-		if got := shardLoads(logs); got != 1 {
+		if got := logs.count(shardsLoaded); got != 1 {
 			t.Fatalf("shard loads=%d, want 1", got)
 		}
 		scored := slices.ContainsFunc(scorer.documents(), func(document rerankDocument) bool { return document.Path == "c.go" })
@@ -119,7 +111,7 @@ func TestNodeReadLoadsShardsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	read.close()
-	if got := shardLoads(logs); got != 0 {
+	if got := logs.count(shardsLoaded); got != 0 {
 		t.Fatalf("a read with no search loaded the shards %d times", got)
 	}
 }

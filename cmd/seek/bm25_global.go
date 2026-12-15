@@ -255,11 +255,8 @@ func (record *shardStatsRecord) save(live []string) {
 			kept[filepath.Base(path)] = stats
 		}
 	}
-	data, err := json.Marshal(shardStatsFile{Version: bm25StatsVersion, Shards: kept})
-	if err == nil {
-		err = writeCacheFile(filepath.Dir(record.path), filepath.Base(record.path), string(data))
-	}
-	if err != nil {
+	if err := writeCacheJSON(filepath.Dir(record.path), filepath.Base(record.path),
+		shardStatsFile{Version: bm25StatsVersion, Shards: kept}); err != nil {
 		slog.Debug("Failed to write the BM25 shard record", "path", record.path, "error", err)
 	}
 }

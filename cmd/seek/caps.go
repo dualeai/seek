@@ -85,10 +85,10 @@ type indexWindowKey struct{}
 
 // withIndexWindow sets the window of a command whose graph has nodes nodes,
 // before its first build. At most that many builds run. So the two windows of
-// the one build of a one-node search take the whole build budget
-// (buildWindowBytes). A search of many nodes splits the budget among its build
-// slots. Each build takes its two windows from the build slot (buildSlot), so
-// commands that run at the same time share the budget.
+// the one build of a one-node search take the whole build slot (buildSlot). A
+// search of many nodes splits the slot among its builds. Each build takes its
+// two windows from the build slot, so commands that run at the same time share
+// it.
 func withIndexWindow(ctx context.Context, nodes int) context.Context {
 	return context.WithValue(ctx, indexWindowKey{}, indexWindowFor(readBudgetBytes, nodes))
 }

@@ -502,8 +502,14 @@ func removeDamagedFamilyManifest(ctx context.Context, plan node, err error) {
 	}
 }
 
+// preparingNodeLine is the debug line that prepareNode writes before each
+// prepare of a node kind. A command prepares a node once, and once more after a
+// repair or a tree change. So the count of these lines shows a duplicate
+// preparation.
+const preparingNodeLine = "Preparing the node"
+
 // prepareNode makes the index of one node current through its kind
-// (nodeKind.prepare).
+// (nodeKind.prepare). It writes preparingNodeLine first.
 func prepareNode(
 	ctx context.Context,
 	plan node,
@@ -512,6 +518,7 @@ func prepareNode(
 	if plan.behavior == nil {
 		return openedNode{}, fmt.Errorf("%w: the %s node %s has no kind behavior", errInvariant, plan.kind, plan.root)
 	}
+	slog.Debug(preparingNodeLine, "root", plan.displayRoot)
 	return plan.behavior.prepare(ctx, plan, execution)
 }
 
@@ -644,14 +651,6 @@ func interruptedChild(err error) bool {
 	return false
 }
 
-// buildWindowBytes is the read budget that running node builds take: two
-// maximum-weight documents stay free. Each build takes the two windows of its
-// command (the lexical and the semantic consumer). So the builds of every
-// command in the process keep the deadlock proof. The preparation of a ready
-// node and every search take none. The build slot (buildSlot) is the gate of
-// this budget.
-var buildWindowBytes = max(readBudgetBytes-2*maxReadWeightBytes, 1)
-
 // searchNodes runs every node of the graph at the same time: search opens one
 // node and reads it. It skips a node that fails to open, with one warning.
 // The others still answer: exit 0 on matches, 1 on none, never 2 for a node
@@ -750,7 +749,7 @@ func withCommandWarnings(ctx context.Context) context.Context {
 }
 
 // warnOnce reports whether this command has not yet warned for kind and
-// root, and records it. Every command sets the registry (searchGraph). A
+// root, and records it. Every search sets the registry (searchGraph). A
 // context with no registry is a Seek defect, and its warnings can repeat. So
 // warnOnce then writes a warning with errInvariant and reports true: the
 // warning of the caller still shows.
@@ -1058,8 +1057,9 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	for _, result := range strict {
 		strictPaths[result.file.FileName] = struct{}{}
 	}
-	pending := make(map[string]struct{}, len(semanticFiles)+len(overlayFiles))
-	for _, candidate := range slices.Concat(semanticFiles, overlayFiles) {
+	candidates := slices.Concat(semanticFiles, overlayFiles)
+	pending := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
 		if _, ok := strictPaths[candidate.unit.path]; !ok {
 			pending[candidate.unit.path] = struct{}{}
 		}
@@ -1093,8 +1093,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	// read gives an overlay file its work-tree copy.
 	tail.Go(func() error {
 		var err error
-		evidence, err = readSemanticEvidence(tailCtx, read, node, slices.Concat(semanticFiles, overlayFiles),
-			max(config.opts.NumContextLines, searchContextLines))
+		evidence, err = readSemanticEvidence(tailCtx, read, node, candidates, max(config.opts.NumContextLines, searchContextLines))
 		return err
 	})
 	if err := tail.Wait(); err != nil {

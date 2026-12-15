@@ -35,7 +35,7 @@ type lateOnCompileTurn struct{}
 
 func beginLateOnCompile(context.Context) (*lateOnCompileTurn, error) { return nil, nil }
 func (*lateOnCompileTurn) directory() string                         { return "" }
-func (*lateOnCompileTurn) end(bool)                                  {}
+func (*lateOnCompileTurn) end()                                      {}
 func (*lateOnCompileTurn) publish(bool) bool                         { return false }
 func (*lateOnCompileTurn) release()                                  {}
 

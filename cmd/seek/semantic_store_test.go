@@ -36,7 +36,7 @@ func TestSemanticModelCompatibilityCoversModelAndTokenizer(t *testing.T) {
 
 // testSemanticRowsAndVectors gives the one unit of a 3-line Go file whose path
 // is not valid UTF-8, and its embedding: every centroid is (0.6, 0.8).
-func testSemanticRowsAndVectors(t *testing.T) ([]semanticUnit, []semanticUnitEmbedding) {
+func testSemanticRowsAndVectors(t *testing.T) ([]semanticUnit, []semanticFineVectors) {
 	t.Helper()
 	content := []byte("one\ntwo\nthree\n")
 	units := extractSemanticUnits("raw/\xff.go", content, nil, nil)
@@ -48,15 +48,15 @@ func testSemanticRowsAndVectors(t *testing.T) ([]semanticUnit, []semanticUnitEmb
 	vector := semanticVector{}
 	vector[0] = 0.6
 	vector[1] = 0.8
-	return units, []semanticUnitEmbedding{testSemanticUnitEmbedding(vector)}
+	return units, []semanticFineVectors{testSemanticUnitEmbedding(vector)}
 }
 
 // testSemanticUnitEmbedding gives an embedding whose every fine centroid is
 // vector.
-func testSemanticUnitEmbedding(vector semanticVector) semanticUnitEmbedding {
-	var embedding semanticUnitEmbedding
-	for centroid := range embedding.fine {
-		embedding.fine[centroid] = vector
+func testSemanticUnitEmbedding(vector semanticVector) semanticFineVectors {
+	var embedding semanticFineVectors
+	for centroid := range embedding {
+		embedding[centroid] = vector
 	}
 	return embedding
 }
@@ -81,11 +81,11 @@ func testSemanticRowVector(row int) semanticVector {
 
 // testSemanticFineVectors encodes the fine centroids of each embedding as the
 // vectors file stores them.
-func testSemanticFineVectors(embeddings []semanticUnitEmbedding) []semanticFineF16Vectors {
+func testSemanticFineVectors(embeddings []semanticFineVectors) []semanticFineF16Vectors {
 	vectors := make([]semanticFineF16Vectors, len(embeddings))
 	for row := range embeddings {
-		for centroid := range embeddings[row].fine {
-			stored, err := encodeSemanticF16Vector(&embeddings[row].fine[centroid])
+		for centroid := range embeddings[row] {
+			stored, err := encodeSemanticF16Vector(&embeddings[row][centroid])
 			if err != nil {
 				panic(err)
 			}
@@ -96,7 +96,7 @@ func testSemanticFineVectors(embeddings []semanticUnitEmbedding) []semanticFineF
 }
 
 func testSemanticStoredFineVectors(vector semanticVector) semanticFineF16Vectors {
-	return testSemanticFineVectors([]semanticUnitEmbedding{testSemanticUnitEmbedding(vector)})[0]
+	return testSemanticFineVectors([]semanticFineVectors{testSemanticUnitEmbedding(vector)})[0]
 }
 
 // testSemanticQuery gives a query with one scoring token, vector.
@@ -122,7 +122,7 @@ func writeTestSemanticGeneration(
 	dir string,
 	source string,
 	units []semanticUnit,
-	embeddings []semanticUnitEmbedding,
+	embeddings []semanticFineVectors,
 ) (semanticManifest, error) {
 	if err := ctx.Err(); err != nil {
 		return semanticManifest{}, err
@@ -134,7 +134,7 @@ func writeTestSemanticGeneration(
 			len(embeddings),
 		)
 	}
-	if err := prepareSemanticGenerationDirectory(dir); err != nil {
+	if err := mkdirCache(dir); err != nil {
 		return semanticManifest{}, err
 	}
 	batchCount := (len(units) + semanticModelBatchRows - 1) / semanticModelBatchRows
@@ -626,7 +626,7 @@ func TestMappedSemanticF16RejectsAccessedDamage(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = generation.Close() })
 			if _, err := exactSemanticSearch(
-				t.Context(), generation.vectors, testSemanticQuery(embeddings[0].fine[0]), nil, noSemanticFloor,
+				t.Context(), generation.vectors, testSemanticQuery(embeddings[0][0]), nil, noSemanticFloor,
 			); err == nil {
 				t.Fatal("damaged accessed vector was accepted")
 			}
@@ -640,13 +640,14 @@ func TestDecodeSemanticManifestRejectsUnknownAndDuplicateFields(t *testing.T) {
 		`{"unknown":1}`,
 		`{} {}`,
 	} {
-		if _, err := decodeSemanticManifest([]byte(content)); err == nil {
+		var manifest semanticManifest
+		if err := decodeStrictJSON([]byte(content), &manifest); err == nil {
 			t.Fatalf("manifest %q must fail", content)
 		}
 	}
 }
 
-// testLargeSemanticManifest returns a valid manifest of rows rows.
+// testLargeSemanticManifest returns a valid manifest with the row count rows.
 func testLargeSemanticManifest(t *testing.T, rows uint64) semanticManifest {
 	t.Helper()
 	manifest := semanticManifest{
@@ -926,10 +927,7 @@ func TestFullCheckRejectsRowWithWrongID(t *testing.T) {
 	}
 	manifest.RowsFile = artifact
 	manifest.RowsCheck = fileStamp{}
-	if err := os.Remove(filepath.Join(dir, semanticManifestFile)); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeSemanticManifest(filepath.Join(dir, semanticManifestFile), manifest); err != nil {
+	if err := writeCacheJSON(dir, semanticManifestFile, manifest); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := openSemanticGeneration(dir, "head"); err == nil {

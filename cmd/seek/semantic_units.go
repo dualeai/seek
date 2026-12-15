@@ -296,14 +296,16 @@ func semanticVectorsValid(fine *semanticFineF16Vectors) bool {
 }
 
 // semanticUnitsSegments lists the segments of every store (one for each
-// row-key prefix) as eviction candidates.
-func semanticUnitsSegments(cacheRoot string) []corpusDirEntry {
+// row-key prefix) as eviction candidates, and the size of each by its name.
+// One lstat of each segment gives its time and its size.
+func semanticUnitsSegments(cacheRoot string) ([]corpusDirEntry, map[corpusID]int64) {
 	base := cacheUnitsDir(cacheRoot)
 	stores, err := os.ReadDir(base)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var entries []corpusDirEntry
+	sizes := make(map[corpusID]int64)
 	for _, store := range stores {
 		segments, err := os.ReadDir(filepath.Join(base, store.Name()))
 		if err != nil {
@@ -317,12 +319,14 @@ func semanticUnitsSegments(cacheRoot string) []corpusDirEntry {
 			if err != nil {
 				continue
 			}
+			name := corpusID(semanticUnitsDir + "/" + store.Name() + "/" + segment.Name())
 			entries = append(entries, corpusDirEntry{
-				name:   corpusID(semanticUnitsDir + "/" + store.Name() + "/" + segment.Name()),
+				name:   name,
 				path:   filepath.Join(base, store.Name(), segment.Name()),
 				usedAt: info.ModTime(),
 			})
+			sizes[name] = info.Size()
 		}
 	}
-	return entries
+	return entries, sizes
 }

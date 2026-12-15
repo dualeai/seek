@@ -281,7 +281,7 @@ func newLateOnRowEncoder(ctx context.Context, modelPath string, interactive bool
 		if turnErr != nil && (errors.Is(turnErr, errLockWaitEnded) || canceled(ctx, turnErr)) {
 			return nil, turnErr
 		}
-		defer turn.end(false)
+		defer turn.end()
 		if turnErr == nil && forced == "" {
 			// A holder writes its verdict before it releases compileLock.
 			// After a wait, a rejection takes the CPU provider, and the next

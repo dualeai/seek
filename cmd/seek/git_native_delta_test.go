@@ -298,7 +298,7 @@ func TestNativeGitDeltaMatchesCleanFull(t *testing.T) {
 			}
 
 			fullDir := t.TempDir()
-			if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, fullDir, target, 1, nil); err != nil {
+			if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, fullDir, target, 1, new([]missingBlob)); err != nil {
 				t.Fatalf("build clean full: %v", err)
 			}
 			if got, want := nativeVisibleDocuments(t, deltaDir), nativeVisibleDocuments(t, fullDir); !slices.Equal(got, want) {

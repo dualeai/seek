@@ -1697,7 +1697,7 @@ func TestGCKeepsEveryFileOfThisVersion(t *testing.T) {
 			t.Fatalf("Git vector search: err=%v output:\n%s", err, out)
 		}
 	}
-	if len(semanticUnitsSegments(root)) == 0 {
+	if units, _ := semanticUnitsSegments(root); len(units) == 0 {
 		t.Fatal("no bind wrote a unit-store segment, so the test proves nothing for the store")
 	}
 

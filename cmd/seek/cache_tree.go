@@ -10,14 +10,15 @@ import (
 	"time"
 )
 
-// This file is the one list of the cache. It holds the folder names and path
-// builders of the paths that this binary writes under the cache root
-// (seekUserCacheRoot). Only the Core ML compile, which one target builds, keeps
-// its names and its node in its own file (coreMLCacheNode). This file also
-// holds the allow-list that the GC reads (seekCacheTree, corpusCacheNode). A
-// new cache path is one builder here, which its writer calls, and one entry in
-// the tree. So the GC and the writer use one name, and the GC never removes a
-// live path of this binary. Each cache object follows these rules:
+// This file is the one list of the cache. It holds the allow-list that the GC
+// reads (seekCacheTree, corpusCacheNode). It also holds the folder names of
+// the cache root and the corpus. It holds the path builders of the root
+// folders, the assets, and the GC stamp. The file of each writer declares its
+// other names: the corpus files, the Git index copies, the lock files, the
+// build, generation, and swap folders. The Core ML compile, which one target
+// builds, keeps its names and its node in its own file (coreMLCacheNode). Each
+// entry of the tree uses the name that its writer uses. So the GC never
+// removes a live path of this binary. Each cache object follows these rules:
 //   - its name is a constant or a key from newCacheKey;
 //   - a file is written by writeCacheFileAtomic; a folder is built aside (a
 //     build folder, a staging folder) and published by one rename. An empty

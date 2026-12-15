@@ -83,12 +83,8 @@ func (r gcRowResult) String() string {
 
 // shortErr renders an error for the ACTION cell. It keeps the first line and
 // at most 60 bytes, cut on a rune boundary (utf8Prefix). So a
-// "trashed: <reason>" or "failed: <reason>" row stays on one terminal line. A
-// nil error gives "unknown", so the table never fails.
+// "trashed: <reason>" or "failed: <reason>" row stays on one terminal line.
 func shortErr(err error) string {
-	if err == nil {
-		return "unknown"
-	}
 	s := err.Error()
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = s[:i]
@@ -415,14 +411,9 @@ func enumerateCorpusDirs(corporaPath string) ([]corpusDirEntry, error) {
 	}
 	out := make([]corpusDirEntry, 0, len(entries))
 	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
+		// isCorpusHashName rejects .trash and the unit store.
 		name := ent.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if !isCorpusHashName(name) {
+		if !ent.IsDir() || !isCorpusHashName(name) {
 			continue
 		}
 		path := filepath.Join(corporaPath, name)

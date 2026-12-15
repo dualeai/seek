@@ -1,14 +1,6 @@
 package main
 
-import (
-	"context"
-	"log/slog"
-)
-
-// preparingNodeLine is the debug line that each prepare of a node kind writes
-// first. A command prepares a node once, and once more after a repair or a
-// tree change. So the count of these lines shows a duplicate preparation.
-const preparingNodeLine = "Preparing the node"
+import "context"
 
 // nodeKind is the behavior of one node kind: *gitNode or *folderNode. The
 // node's kind field (corpusKind) is the data tag for display, the corpus ID
@@ -16,10 +8,11 @@ const preparingNodeLine = "Preparing the node"
 type nodeKind interface {
 	// prepare makes the node's index current and returns what its read
 	// needs. After a failed build or during a peer's build, it keeps the
-	// last complete index (corpusStale). It writes preparingNodeLine first.
+	// last complete index (corpusStale).
 	prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error)
 	// estimate gives the cache bytes of the node's next generation and
-	// whether the search rebuilds it (cache_budget.go).
+	// whether the search can rebuild it (cache_budget.go). Without probe it
+	// can report a rebuild that the probe pass rules out.
 	estimate(ctx context.Context, plan node, q *budgetQuery, probe bool) (bytes int64, rebuild bool, err error)
 }
 
@@ -31,7 +24,6 @@ type folderNode struct{}
 
 // prepare refreshes the Git index from one git status capture.
 func (g *gitNode) prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error) {
-	slog.Debug(preparingNodeLine, "root", plan.displayRoot)
 	state, err := gitNodeState(ctx, plan, g.paths)
 	if err != nil {
 		return openedNode{}, newCorpusError(corpusKindGit, g.paths.RepoDir, plan.indexDir, err)
@@ -65,7 +57,6 @@ func (g *gitNode) prepare(ctx context.Context, plan node, execution searchExecut
 // prepare builds the folder's index. A folder whose update fails while shards
 // exist serves them with a warning.
 func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error) {
-	slog.Debug(preparingNodeLine, "root", plan.displayRoot)
 	demand := &semanticDemand{plan: plan, query: execution.query, operands: execution.operands}
 	indexState, err := ensureFolderCorpusFreshWithExecution(ctx, plan, execution, demand)
 	if err != nil {

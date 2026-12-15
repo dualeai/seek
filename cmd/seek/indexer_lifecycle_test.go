@@ -443,22 +443,21 @@ func TestReader_BackPressureQueuesAcquires(t *testing.T) {
 // (indexWindowBytes) to half of budget. So the large-document windows, the
 // delta payload limits, and the build slots fit the small budget. This is not
 // the rule of the process budget, which keeps two maximum-weight documents
-// free: a test budget is smaller than one such document.
+// free: a test budget holds at most one such document.
 // TestProcessBuildBudgetKeepsTheProof checks the process values.
 func swapReadSemaphoreForTest(budget int64) func() {
 	mustHoldTestReadSemMu()
 	old := readSemaphore
-	oldSem, oldSize, oldWindowBytes := buildSlot.sem, buildSlot.size, buildWindowBytes
+	oldSem, oldSize := buildSlot.sem, buildSlot.size
 	readSemaphore = semaphore.NewWeighted(budget)
 	// The build slots share the test budget too: a build takes two windows
 	// of it, so the slots limit the builds of a small budget.
-	buildWindowBytes = budget
 	buildSlot.sem, buildSlot.size = semaphore.NewWeighted(budget), budget
 	restoreWindow := swapIndexWindowBytesForTest(budget / 2)
 	return func() {
 		restoreWindow()
 		readSemaphore = old
-		buildSlot.sem, buildSlot.size, buildWindowBytes = oldSem, oldSize, oldWindowBytes
+		buildSlot.sem, buildSlot.size = oldSem, oldSize
 	}
 }
 
@@ -523,15 +522,15 @@ func TestFolderReader_FileGrew_NoLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, ino, mtime := fileInfoIdentity(info)
+	stamp := fileStampOf(info)
 	c := folderCandidate{
 		name:  "grew.go",
 		path:  path,
 		mode:  info.Mode(),
 		size:  claimedSize, // smaller than the file
-		mtime: mtime,
-		dev:   dev,
-		ino:   ino,
+		mtime: stamp.MtimeNs,
+		dev:   stamp.Device,
+		ino:   stamp.Inode,
 	}
 
 	// The folder build gives streamFolderFilesWithMarkers the cancel of its

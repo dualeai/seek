@@ -655,7 +655,7 @@ func (g *gitNode) buildLocked(
 	}
 	if partial != nil {
 		// No state: the next search builds again and reads the kept files.
-		_ = os.Remove(filepath.Join(cacheDir, stateFile))
+		removeCacheFile(cacheDir, stateFile)
 		deleteEmptyStateFiles(cacheDir)
 	} else if err := writeStateFile(cacheDir, preState); err != nil {
 		deleteStateFiles(cacheDir)
@@ -1177,11 +1177,7 @@ var (
 // the file type, the size and the cloud-only flag. As os.Lstat does, it tries
 // again after EINTR and puts the path in the error.
 func lstatWorkTreeFile(path string, st *unix.Stat_t) error {
-	err := unix.Lstat(path, st)
-	for errors.Is(err, unix.EINTR) {
-		err = unix.Lstat(path, st)
-	}
-	if err != nil {
+	if err := retryEINTR(func() error { return unix.Lstat(path, st) }); err != nil {
 		return &fs.PathError{Op: "lstat", Path: path, Err: err}
 	}
 	return nil
@@ -1448,8 +1444,8 @@ func buildUncommittedStage(ctx context.Context, repoDir, indexDir string, state 
 	if err != nil {
 		return nil, err
 	}
-	read, done := newReadStop(ctx)
-	defer done()
+	read := newReadStop(ctx)
+	defer read.stop(nil)
 	stage := &uncommittedStage{dir: dir, failure: &dirtyFailure{keep: true, stop: read.stop}, entries: entries}
 	markers := make(map[string]int64)
 	fileCh := recordNameOnlyMarkers(streamDirtyFiles(read.ctx, repoDir, state.Files, parallelism, stage.failure), markers)
@@ -1590,8 +1586,8 @@ func readUncommittedCandidates(ctx context.Context, repoDir string, candidates [
 	for i, c := range candidates {
 		files[i] = c.Name
 	}
-	read, done := newReadStop(ctx)
-	defer done()
+	read := newReadStop(ctx)
+	defer read.stop(nil)
 	failure := &dirtyFailure{keep: true, stop: read.stop}
 	ch := streamDirtyFiles(read.ctx, repoDir, files, runtime.GOMAXPROCS(0), failure)
 	docs := make([]fileContent, 0, len(files))

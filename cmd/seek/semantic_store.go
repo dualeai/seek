@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +15,6 @@ import (
 	"runtime"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -41,12 +39,6 @@ const (
 	semanticMetadataFieldMax       = 1 << 20
 )
 
-// semanticRowsHashed counts the full checks of rows.bin. A full check reads the
-// whole file, which a warm search must not do again. The count is one atomic
-// add at that read, and the read costs much more than the add. Tests read it
-// to prove that a search trusts a checked file.
-var semanticRowsHashed atomic.Int64
-
 // semanticNormalizedSquaredNormTolerance limits the squared norms of accepted
 // float32 centroids and query tokens. The stored-vector tolerance of the
 // binary16 codec comes from it.
@@ -60,8 +52,8 @@ const semanticNormalizedSquaredNormTolerance = 1e-3
 //
 // It is a constant because the binary embeds both assets. Before, each process
 // that read vectors hashed the compressed model and tokenizer (31.7 MB) to
-// compute it. The cache budget check did this too, before any build or search:
-// 9 to 15 ms of CPU at a SHA-256 rate of 2.2 to 3.4 GB/s.
+// compute it. The cache budget check did this too, before any build or search.
+// That took 9 to 14 ms of CPU at a SHA-256 rate of 2.2 to 3.4 GB/s.
 // TestRerankAcceptanceCalibrationContract computes it from the embedded bytes.
 // So a new model, tokenizer, or semanticModelAlgorithmRevision fails that test,
 // which prints the new value.
@@ -178,18 +170,11 @@ func semanticGenerationKey(source string) string {
 	).hex(16)
 }
 
-func prepareSemanticGenerationDirectory(dir string) error {
-	if err := mkdirCache(dir, 0o700); err != nil {
-		return fmt.Errorf("create semantic staging directory: %w", err)
-	}
-	return nil
-}
-
 // writeSemanticGenerationFromParts writes rows.bin and the manifest of a
-// generation whose vector file is in dir. The build made dir
-// (prepareSemanticGenerationDirectory) before it wrote that file. partial
-// holds, in walk order, the names that a partial folder build read
-// (semanticManifest.Partial); nil writes a generation of every file.
+// generation whose vector file is in dir. The build made dir (mkdirCache)
+// before it wrote that file. partial holds, in walk order, the names that a
+// partial folder build read (semanticManifest.Partial); nil writes a
+// generation of every file.
 func writeSemanticGenerationFromParts(
 	ctx context.Context,
 	dir string,
@@ -221,7 +206,7 @@ func writeSemanticGenerationFromParts(
 		return fmt.Errorf("write semantic generation: %w", err)
 	}
 
-	return writeSemanticManifest(filepath.Join(dir, semanticManifestFile), semanticManifest{
+	if err := writeCacheJSON(dir, semanticManifestFile, semanticManifest{
 		Format:         semanticFormatVersion,
 		Source:         source,
 		Model:          semanticModelCompatibility,
@@ -238,7 +223,10 @@ func writeSemanticGenerationFromParts(
 		ModelPathBase:  modelPathBase,
 		Partial:        partial != nil,
 		NoRowFiles:     semanticNamesWithoutRows(partial, units),
-	})
+	}); err != nil {
+		return fmt.Errorf("write semantic manifest: %w", err)
+	}
+	return nil
 }
 
 // writeSemanticRows writes the rows file. It starts with the magic and a
@@ -314,47 +302,6 @@ func writeSemanticArtifact(path string, write func(io.Writer) error) (semanticAr
 	return semanticArtifact{Bytes: uint64(info.Size()), SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
 }
 
-// semanticManifestBytes is the content of a manifest file: its JSON and a
-// line end.
-func semanticManifestBytes(manifest semanticManifest) ([]byte, error) {
-	content, err := json.Marshal(manifest)
-	if err != nil {
-		return nil, err
-	}
-	return append(content, '\n'), nil
-}
-
-func writeSemanticManifest(path string, manifest semanticManifest) error {
-	content, err := semanticManifestBytes(manifest)
-	if err != nil {
-		return err
-	}
-	if _, err := writeSemanticArtifact(path, func(writer io.Writer) error {
-		_, err := writer.Write(content)
-		return err
-	}); err != nil {
-		return fmt.Errorf("write semantic manifest: %w", err)
-	}
-	return nil
-}
-
-// inspectSemanticArtifact returns the length and the SHA-256 of the regular
-// file at path. The length is the count of bytes that the hash read, so both
-// describe the same bytes, and the read needs no stat.
-func inspectSemanticArtifact(path string) (semanticArtifact, error) {
-	file, err := openRegularCacheFile(path)
-	if err != nil {
-		return semanticArtifact{}, err
-	}
-	defer func() { _ = file.Close() }()
-	hash := sha256.New()
-	size, err := io.Copy(hash, file)
-	if err != nil {
-		return semanticArtifact{}, err
-	}
-	return semanticArtifact{Bytes: uint64(size), SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
-}
-
 // openSemanticGeneration opens the generation of source in dir: its checked
 // manifest, its rows, and its mapped fine vectors. It trusts with no hash a
 // rows.bin that matches its recorded check. Search, publish, bind, reuse, and
@@ -402,8 +349,8 @@ func readSemanticManifestUnchecked(dir string) (semanticManifest, error) {
 	if err := errors.Join(readErr, closeErr); err != nil {
 		return semanticManifest{}, err
 	}
-	manifest, err := decodeSemanticManifest(content)
-	if err != nil {
+	var manifest semanticManifest
+	if err := decodeStrictJSON(content, &manifest); err != nil {
 		return semanticManifest{}, fmt.Errorf("decode semantic manifest: %w", err)
 	}
 	return manifest, nil
@@ -419,14 +366,6 @@ func (generation *semanticGeneration) Close() error {
 	generation.vectorMap = nil
 	generation.vectors = nil
 	return err
-}
-
-func decodeSemanticManifest(content []byte) (semanticManifest, error) {
-	var manifest semanticManifest
-	if err := decodeStrictJSON(content, &manifest); err != nil {
-		return semanticManifest{}, err
-	}
-	return manifest, nil
 }
 
 func validateSemanticManifest(manifest semanticManifest, source string) error {
@@ -446,7 +385,10 @@ func validateSemanticManifest(manifest semanticManifest, source string) error {
 		!rowsOK || manifest.RowsFile.Bytes < minimumRowsBytes {
 		return fmt.Errorf("semantic generation has invalid lengths")
 	}
-	return validateSemanticDigest(manifest.RowsFile.SHA256)
+	if !validSHA256Hex(manifest.RowsFile.SHA256) {
+		return fmt.Errorf("semantic artifact has an invalid SHA-256")
+	}
+	return nil
 }
 
 func checkedSemanticRowsMinimumBytes(rows uint64) (uint64, bool) {
@@ -464,14 +406,6 @@ func checkedSemanticVectorBytes(rows uint64) (uint64, bool) {
 		return 0, false
 	}
 	return rows * rowBytes, true
-}
-
-// validateSemanticDigest checks that value is a hex SHA-256 digest.
-func validateSemanticDigest(value string) error {
-	if !validSHA256Hex(value) {
-		return fmt.Errorf("semantic artifact has an invalid SHA-256")
-	}
-	return nil
 }
 
 // validSHA256Hex reports whether value is a SHA-256 digest in hexadecimal, in
@@ -508,31 +442,16 @@ func readCheckedSemanticRows(dir string, manifest semanticManifest) ([]semanticU
 }
 
 // refreshSemanticRowsCheck rewrites a generation's manifest with a new rows
-// check. A failure keeps the old check: the next open checks again.
+// check. It replaces the manifest file through a temporary file
+// (writeCacheJSON), so a reader sees the old manifest or the new one. A
+// failure keeps the old check: the next open checks again.
 func refreshSemanticRowsCheck(dir string, check fileStamp) {
-	rewriteSemanticManifest(dir, func(manifest *semanticManifest) bool {
-		manifest.RowsCheck = check
-		return true
-	})
-}
-
-// rewriteSemanticManifest reads the manifest of dir and lets update change it.
-// When update returns true, it replaces the manifest file through a temporary
-// file (writeCacheFileAtomic). So a reader sees the old manifest or the new
-// one. A failure keeps the old manifest.
-func rewriteSemanticManifest(dir string, update func(*semanticManifest) bool) {
 	manifest, err := readSemanticManifestUnchecked(dir)
-	if err != nil || !update(&manifest) {
-		return
-	}
-	content, err := semanticManifestBytes(manifest)
 	if err != nil {
 		return
 	}
-	_ = writeCacheFileAtomic(dir, semanticManifestFile, 0o600, publishReplace, func(f *os.File) error {
-		_, err := f.Write(content)
-		return err
-	})
+	manifest.RowsCheck = check
+	_ = writeCacheJSON(dir, semanticManifestFile, manifest)
 }
 
 // readVerifiedSemanticRows is the full check of rows.bin. It parses count
@@ -543,7 +462,6 @@ func readVerifiedSemanticRows(
 	wantSHA256 string,
 	count uint64,
 ) ([]semanticUnit, error) {
-	semanticRowsHashed.Add(1)
 	hash := sha256.New()
 	rows, err := readSemanticRowsFrom(io.TeeReader(reader, hash), count, true)
 	if err != nil {

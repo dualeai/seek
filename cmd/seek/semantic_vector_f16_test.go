@@ -17,13 +17,13 @@ const semanticF16One = 0x3c00
 // TestSemanticF16LittleEndianGolden. Fine vector 0 is (-0.5, 0.5, sqrt(0.5)).
 // Fine vector c, for c from 1 to 18, is 1 at dimension c. Fine vector 19 is -1
 // at dimension 47.
-func testSemanticGoldenEmbedding() semanticUnitEmbedding {
-	var embedding semanticUnitEmbedding
-	embedding.fine[0] = semanticVector{0: -0.5, 1: 0.5, 2: float32(math.Sqrt(0.5))}
+func testSemanticGoldenEmbedding() semanticFineVectors {
+	var embedding semanticFineVectors
+	embedding[0] = semanticVector{0: -0.5, 1: 0.5, 2: float32(math.Sqrt(0.5))}
 	for centroid := 1; centroid < 19; centroid++ {
-		embedding.fine[centroid][centroid] = 1
+		embedding[centroid][centroid] = 1
 	}
-	embedding.fine[19][47] = -1
+	embedding[19][47] = -1
 	return embedding
 }
 
@@ -184,7 +184,7 @@ func TestEncodeSemanticFineVectorsLayout(t *testing.T) {
 	for index := range buffer {
 		buffer[index] = 0xa5
 	}
-	if err := encodeSemanticFineVectors(buffer, &embedding.fine, 7); err != nil {
+	if err := encodeSemanticFineVectors(buffer, &embedding, 7); err != nil {
 		t.Fatal(err)
 	}
 	encoded := buffer[:semanticFineVectorBytesPerUnit]
@@ -207,7 +207,7 @@ func TestEncodeSemanticFineVectorsLayout(t *testing.T) {
 		}
 	}
 	invalid := testSemanticUnitEmbedding(semanticVector{0: 1, 1: 1})
-	if err := encodeSemanticFineVectors(buffer, &invalid.fine, 0); err == nil {
+	if err := encodeSemanticFineVectors(buffer, &invalid, 0); err == nil {
 		t.Fatal("a vector that is not normalized was accepted")
 	}
 }
@@ -221,7 +221,7 @@ func TestSemanticF16LittleEndianGolden(t *testing.T) {
 	}
 	encoded := make([]byte, rowBytes)
 	golden := testSemanticGoldenEmbedding()
-	if err := encodeSemanticFineVectors(encoded, &golden.fine, 0); err != nil {
+	if err := encodeSemanticFineVectors(encoded, &golden, 0); err != nil {
 		t.Fatal(err)
 	}
 	want := make([]byte, rowBytes)
@@ -371,10 +371,10 @@ func TestCheckedSemanticVectorBytesUsesF16Stride(t *testing.T) {
 func BenchmarkEncodeSemanticFineVectors(b *testing.B) {
 	const rows = semanticModelBatchRows
 	vector := testSemanticRowVector(7)
-	embeddings := make([]semanticUnitEmbedding, rows)
+	embeddings := make([]semanticFineVectors, rows)
 	for row := range embeddings {
-		for centroid := range embeddings[row].fine {
-			embeddings[row].fine[centroid] = vector
+		for centroid := range embeddings[row] {
+			embeddings[row][centroid] = vector
 		}
 	}
 	buffer := make([]byte, rows*semanticFineVectorBytesPerUnit)
@@ -382,7 +382,7 @@ func BenchmarkEncodeSemanticFineVectors(b *testing.B) {
 	for b.Loop() {
 		for row := range embeddings {
 			at := row * semanticFineVectorBytesPerUnit
-			if err := encodeSemanticFineVectors(buffer[at:at+semanticFineVectorBytesPerUnit], &embeddings[row].fine, uint64(row)); err != nil {
+			if err := encodeSemanticFineVectors(buffer[at:at+semanticFineVectorBytesPerUnit], &embeddings[row], uint64(row)); err != nil {
 				b.Fatal(err)
 			}
 		}

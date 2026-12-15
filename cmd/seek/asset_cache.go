@@ -39,8 +39,8 @@ import (
 // that it does not name. Processes install with no lock: each writes the same
 // bytes, and the last rename wins. The folder and the file get mode 0700.
 //
-// The GC of another seek version removes the folders of this version at once:
-// they are not in its allow-list, and an install takes no lock. A folder make,
+// The GC of another seek version removes the folders of this version at once.
+// They are not in its allow-list, and an install takes no lock. A folder make,
 // a temporary file, or a rename then fails with ENOENT. After such a failure
 // the install makes the folder and writes the file once more.
 func installPrivateAsset(directory, fileName string, compressed []byte) (string, error) {
@@ -65,7 +65,7 @@ func installPrivateAssetWith(directory, fileName string, compressed []byte, writ
 		return path, nil
 	}
 	install := func() error {
-		if err := mkdirCache(directory, 0o700); err != nil {
+		if err := mkdirCache(directory); err != nil {
 			return err
 		}
 		return writeCacheFileAtomic(directory, fileName, 0o700, publishReplace, func(f *os.File) error {

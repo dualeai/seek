@@ -533,7 +533,7 @@ func TestNativeGitMissingObjectKeepsPublishedFamily(t *testing.T) {
 			restore := hideLooseGitObject(t, paths.CommonDir, oid)
 			if tc.name == "tree" {
 				stagedDir := t.TempDir()
-				_, stagedErr := indexNativeGitFull(t.Context(), paths.RepoDir, stagedDir, target, 1, nil)
+				_, stagedErr := indexNativeGitFull(t.Context(), paths.RepoDir, stagedDir, target, 1, new([]missingBlob))
 				if stagedErr == nil || !shardsExist(stagedDir) {
 					t.Fatalf("late tree failure: error=%v shards=%t", stagedErr, shardsExist(stagedDir))
 				}
@@ -2307,7 +2307,7 @@ func TestRun_FirstNativeFailureDoesNotOpenLegacyGeneration(t *testing.T) {
 		t.Fatal("native Git identity did not rotate the cache")
 	}
 	snapshot := captureHeadForTest(t, paths.RepoDir)
-	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, legacyPlan.indexDir, snapshot, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, legacyPlan.indexDir, snapshot, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("build legacy-generation decoy: %v", err)
 	}
 	if matches, err := searchPlannedCorpusForTest(t.Context(), legacyPlan, "LEGACY_GENERATION_DECOY"); err != nil || len(matches) != 1 {
@@ -2457,13 +2457,7 @@ func TestRun_GitWarmCacheReportsIndexerFailureOnce(t *testing.T) {
 				t.Fatalf("dirty stale run output=%q error=%v, want no stale committed match", out, err)
 			}
 
-			warningCount := 0
-			for _, record := range logs.Records() {
-				if record.Level == slog.LevelWarn && record.Message == "Index update failed; using the existing index" {
-					warningCount++
-				}
-			}
-			if warningCount != 1 {
+			if warningCount := logs.count("Index update failed; using the existing index"); warningCount != 1 {
 				t.Fatalf("stale-index warning count=%d, want 1", warningCount)
 			}
 		})

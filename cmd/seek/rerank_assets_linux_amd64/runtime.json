@@ -2,6 +2,5 @@
   "target": "linux-amd64",
   "file_name": "libonnxruntime.so",
   "version": "1.30.0",
-  "bytes": 28985152,
   "sha256": "245a6f8c38127551057a1cd1ffd59f0a186a227ade4f3492dea2494eb565542e"
 }

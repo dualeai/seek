@@ -267,8 +267,8 @@ func benchmarkLateOnScoring(b *testing.B, documentCount int) {
 // with a fixed set of prepared model rows. Each pass gets the live resources of
 // a command and the model's call cost. So the calls wait at the CPU gate, as
 // in a build. Setup, model creation, and one warm provider call stay outside
-// the timer. The timed pass includes input packing,
-// model inference, and the production fine vector calculation.
+// the timer. The timed pass includes input packing, model inference, and the
+// production fine vector calculation.
 func BenchmarkSemanticModelPass100k(b *testing.B) {
 	b.Setenv("SEEK_CACHE_DIR", b.TempDir())
 	scorer, err := newLateOnSemanticModel(b.Context())

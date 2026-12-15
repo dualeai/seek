@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 
@@ -115,17 +116,19 @@ func validGitObjectID(raw []byte) bool {
 	return true
 }
 
-// parseGitDecimal parses a decimal count of Git output. The caller gives a
-// non-empty field (splitGitHeader).
+// parseGitDecimal parses a decimal count of Git output. An empty field is no
+// count.
 func parseGitDecimal(raw []byte) (int64, bool) {
-	const maxInt64 = int64(^uint64(0) >> 1)
+	if len(raw) == 0 {
+		return 0, false
+	}
 	var n int64
 	for _, c := range raw {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
 		digit := int64(c - '0')
-		if n > (maxInt64-digit)/10 {
+		if n > (math.MaxInt64-digit)/10 {
 			return 0, false
 		}
 		n = n*10 + digit

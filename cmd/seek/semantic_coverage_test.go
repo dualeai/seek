@@ -65,15 +65,6 @@ func TestLazyFolderVectorsMatchAFullGeneration(t *testing.T) {
 		}
 		return manifest
 	}
-	logged := func(logs *testLogRecorder, message string) int {
-		count := 0
-		for _, record := range logs.Records() {
-			if record.Message == message {
-				count++
-			}
-		}
-		return count
-	}
 	filters := []string{"file:a/", "file:b/", `file:s\.go$`}
 	outputs := map[string]string{}
 
@@ -84,9 +75,9 @@ func TestLazyFolderVectorsMatchAFullGeneration(t *testing.T) {
 		// loads no reuse source.
 		logs := captureTestLogs(t, slog.LevelDebug)
 		output, model, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:nosuch/", ".")
-		if !errors.Is(err, errNoMatch) || output != "" || model.embeds.Load() != 0 || logged(logs, "Built semantic index") != 0 {
+		if !errors.Is(err, errNoMatch) || output != "" || model.embeds.Load() != 0 || logs.count("Built semantic index") != 0 {
 			t.Fatalf("empty selection: err=%v embeds=%d builds=%d output:\n%s",
-				err, model.embeds.Load(), logged(logs, "Built semantic index"), output)
+				err, model.embeds.Load(), logs.count("Built semantic index"), output)
 		}
 		plans, err := planCorpora(t.Context(), []string{"."})
 		if err != nil || len(plans) != 1 {
@@ -99,7 +90,7 @@ func TestLazyFolderVectorsMatchAFullGeneration(t *testing.T) {
 		if _, _, err := stubSearch(t, payloadAccept, "zqalpha zqbeta file:nosuch/", "."); !errors.Is(err, errNoMatch) {
 			t.Fatal(err)
 		}
-		if count := logged(logs, "Loaded semantic reuse sources"); count != 0 {
+		if count := logs.count("Loaded semantic reuse sources"); count != 0 {
 			t.Fatalf("a covered empty selection loaded reuse sources %d times", count)
 		}
 
@@ -118,9 +109,9 @@ func TestLazyFolderVectorsMatchAFullGeneration(t *testing.T) {
 		logs = captureTestLogs(t, slog.LevelDebug)
 		warm, embedded := search(t, "zqalpha zqbeta file:a/")
 		release()
-		if warm != output || len(embedded) != 0 || logged(logs, "Loaded the node's shards") != 1 {
+		if warm != output || len(embedded) != 0 || logs.count("Loaded the node's shards") != 1 {
 			t.Fatalf("warm file:a/: embedded %v, shard loads %d, output:\n%s\nwant:\n%s",
-				embedded, logged(logs, "Loaded the node's shards"), warm, output)
+				embedded, logs.count("Loaded the node's shards"), warm, output)
 		}
 
 		output, embedded = search(t, "zqalpha zqbeta file:b/")
@@ -214,16 +205,12 @@ func TestSemanticNameSupersetHoldsTheSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			names := make([]string, len(candidates))
-			for index, candidate := range candidates {
-				names[index] = candidate.name
-			}
 			qp, err := planQuery("zqalpha zqbeta "+test.filter, semanticSearch)
 			if err != nil || qp.model == nil {
 				t.Fatalf("plan: model %v, err %v", qp.model, err)
 			}
 			demand := &semanticDemand{plan: plans[0], query: qp, operands: newDisplayOperands([]string{test.operand})}
-			selected, all, err := demand.supersetSelection(t.Context(), names)
+			selected, all, err := demand.supersetSelection(t.Context(), candidates)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -252,10 +239,10 @@ func TestSemanticNameSupersetHoldsTheSelection(t *testing.T) {
 	}
 }
 
-// TestCoversNeedsEachSelectedFile checks covers on sets written by hand. A
-// full generation (nil) covers every selection. No generation (an empty set)
-// covers only an empty selection. A partial generation covers a selection of
-// its own files, and never every file (a nil selection).
+// TestCoversNeedsEachSelectedFile checks covers on sets that the test writes by
+// hand. A full generation (nil) covers every selection. No generation (an empty
+// set) covers only an empty selection. A partial generation covers a selection
+// of its own files, and never every file (a nil selection).
 func TestCoversNeedsEachSelectedFile(t *testing.T) {
 	set := func(names ...string) map[string]struct{} {
 		files := map[string]struct{}{}
@@ -302,8 +289,8 @@ func TestSemanticNamesWithoutRows(t *testing.T) {
 // TestSemanticNameSupersetKeepsOnlyNameAtoms maps filters to filters of names,
 // as supersetSelection does. A file: atom stays. An atom that reads more than
 // the name becomes true under an even count of negations, and false under an
-// odd count. So the map can only add files. The wanted filters are written by
-// hand.
+// odd count. So the map can only add files. The test writes the wanted
+// filters by hand.
 func TestSemanticNameSupersetKeepsOnlyNameAtoms(t *testing.T) {
 	parse := func(source string) query.Q {
 		t.Helper()

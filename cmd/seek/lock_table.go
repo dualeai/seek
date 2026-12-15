@@ -2,22 +2,24 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/sync/semaphore"
 )
 
-// Every lock of seek is one row, declared with declareLock. A row names the
-// lock file (or the in-process gate), its folder, and its rank in the lock
-// order. It also names the debug line of a wait in each mode. For a lock file
-// that GC can move, it also names the error of a lost file. lock.go opens,
-// takes, waits for, and releases a lock from its row, so a call names only the
-// row, the folder, and the mode. The comment of each row gives its job, its
-// holders, the check after a wait, and the writer that keeps two holders safe.
-// The rows live in this file. A row that only one build target reads lives in
-// the file of that target (compileLock). Lint reports a row variable that no
-// code of a target reads.
+// Every lock of seek is one row. A row names the lock file (or the in-process
+// gate), its folder, and its rank in the lock order. It also names the debug
+// line of a wait in each mode. For a lock file that GC can move, it also names
+// the error of a lost file. lock.go opens, takes, waits for, and releases a
+// lock from its row, so a call names only the row, the folder, and the mode.
+// The comment of each row gives its job, its holders, the check after a wait,
+// and the writer that keeps two holders safe. The rows live in this file. A
+// row that only one build target reads lives in the file of that target
+// (compileLock). declareLock adds each lock file row to lockDecls, so the GC
+// keeps its file (isLockFile). Lint reports a row variable that no code of a
+// target reads.
 
 // lockRank is the place of a lock in the lock order. A goroutine waits for a
 // lock only when every lock that it holds has a lower rank. So each edge "holds
@@ -36,8 +38,8 @@ import (
 // another process holds the build lock (lockBuild). The exception is a folder
 // search whose text index holds the walk state and whose vectors miss. The
 // build lock lets one process at a time build an index. So that search waits
-// for the peer's build and checks its result under a shared build hold. A folder
-// preparation can take the read lock to check its vectors
+// for the peer's build and checks its result under a shared build hold. A
+// folder preparation can take the read lock to check its vectors
 // (semanticDemand.ready). It takes it with no lock held, under that shared
 // hold, or under the build lock. On a hit it hands the read lock to the node
 // read (warmNodeRead) with no wait between. So a peer's publish waits for the
@@ -121,8 +123,8 @@ type fileLock struct {
 	name   string // the file name in its folder
 	folder lockFolder
 	rank   lockRank
-	waitSH string        // the debug line of a shared wait; "": no shared wait
-	waitEX string        // the debug line of an exclusive wait; "": no exclusive wait
+	waitSH string        // the debug line of a shared wait
+	waitEX string        // the debug line of an exclusive wait
 	poll   time.Duration // the longest sleep of a poll wait (network file system)
 	// gone, when not nil, is the error of a lock file that GC moved with its
 	// folder. After each lock the module checks that the path still names the
@@ -145,15 +147,15 @@ type gateLock struct {
 // retryWait declares a wait for another program that seek sees only as a failed
 // call. The call fails with a held error (lockHeld) while the other program
 // keeps its hold. The wait polls the call under the one wait rule, with a sleep
-// from first, doubling up to max.
+// from lockPollFirst, doubling up to poll.
 type retryWait struct {
-	name       string
-	rank       lockRank
-	line       string // the debug line of a wait
-	first, max time.Duration
+	name string
+	rank lockRank
+	line string        // the debug line of a wait
+	poll time.Duration // the longest sleep of the poll
 }
 
-// lockDecl is a lock row (declareLock).
+// lockDecl is a lock file row (declareLock).
 type lockDecl interface {
 	// holdsFile reports whether name, in a folder of kind folder, is the lock
 	// file of the row.
@@ -163,9 +165,6 @@ type lockDecl interface {
 func (l *fileLock) holdsFile(folder lockFolder, name string) bool {
 	return l.folder == folder && l.name == name
 }
-
-func (*gateLock) holdsFile(lockFolder, string) bool  { return false }
-func (*retryWait) holdsFile(lockFolder, string) bool { return false }
 
 // keyedLock declares a lock file per key: the name is the key and suffix, and
 // every key starts with prefix. key gives the fileLock of one key.
@@ -186,8 +185,8 @@ func (k *keyedLock) key(name string) *fileLock {
 	return &l
 }
 
-// lockDecls are the rows. declareLock adds a row where it is declared, as
-// flag.String adds a flag, so no second list can miss one.
+// lockDecls are the lock file rows. declareLock adds a row where it is
+// declared, as flag.String adds a flag, so no second list can miss one.
 var lockDecls []lockDecl
 
 // declareLock adds the row l to lockDecls and returns it.
@@ -200,12 +199,7 @@ func declareLock[T lockDecl](l T) T {
 // a lock row. A sweep of a lock folder (sweepCacheDir) never removes one: with
 // a new file at the path, a second holder would lock another inode.
 func isLockFile(folder lockFolder, name string) bool {
-	for _, l := range lockDecls {
-		if l.holdsFile(folder, name) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(lockDecls, func(l lockDecl) bool { return l.holdsFile(folder, name) })
 }
 
 // The names of the lock files of the rows below.
@@ -263,13 +257,19 @@ var (
 		waitEX: "Waiting for another build of the node", poll: buildLockPollMax,
 	})
 
-	// buildSlot keeps the deadlock proof of the read budget (caps.go): the
-	// running builds of this process take at most buildWindowBytes of it. A
-	// build takes its slot after its build lock (lockBuild).
-	buildSlot = declareLock(&gateLock{
-		name: "build slot", rank: rankSlot, line: "Waiting for a build slot of this process",
-		sem: semaphore.NewWeighted(buildWindowBytes), size: buildWindowBytes,
-	})
+	// buildSlot keeps the deadlock proof of the read budget (caps.go). Its size
+	// is the read budget less two maximum-weight documents, which stay free.
+	// Each build takes the two windows of its command (the lexical and the
+	// semantic consumer). So the running builds of every command in the
+	// process keep the proof. A build takes its slot after its build lock
+	// (lockBuild). The preparation of a ready node and every search take none.
+	buildSlot = func() *gateLock {
+		size := max(readBudgetBytes-2*maxReadWeightBytes, 1)
+		return &gateLock{
+			name: "build slot", rank: rankSlot, line: "Waiting for a build slot of this process",
+			sem: semaphore.NewWeighted(size), size: size,
+		}
+	}()
 
 	// corpusLock keeps the output correct and fails closed. Shared: a node read
 	// (openNodeRead), and a git status on the private index copy of a Git node
@@ -296,9 +296,9 @@ var (
 	// kernel removes it after its lease-break time. That time is 45 s by
 	// default; 0 means never. No kernel event reports the release, so the wait
 	// polls. macOS never fails this open with EWOULDBLOCK.
-	leaseBreak = declareLock(&retryWait{
+	leaseBreak = &retryWait{
 		name: "lease break", rank: rankLease,
-		line:  "Waiting for another program to release its lease on the file",
-		first: lockPollFirst, max: buildLockPollMax,
-	})
+		line: "Waiting for another program to release its lease on the file",
+		poll: buildLockPollMax,
+	}
 )

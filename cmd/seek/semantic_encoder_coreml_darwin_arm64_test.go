@@ -24,20 +24,15 @@ func TestLateOnCoreMLCacheDirectoryTracksModel(t *testing.T) {
 	t.Setenv("SEEK_CACHE_DIR", cacheRoot)
 	options := lateOnCoreMLProviderOptions()
 	version := ort.GetVersion()
-	first, err := lateOnCoreMLCacheDirectoryForKey(
-		lateOnCoreMLCacheKey("first model", version, options),
-	)
+	if lateOnCoreMLCacheKey("first model", version, options) == lateOnCoreMLCacheKey("second model", version, options) {
+		t.Fatal("different models shared a Core ML cache key")
+	}
+	first, err := lateOnRunCoreMLCacheDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := lateOnCoreMLCacheDirectoryForKey(
-		lateOnCoreMLCacheKey("second model", version, options),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first == second {
-		t.Fatal("different models shared a Core ML cache directory")
+	if filepath.Base(first) != lateOnCoreMLKey() {
+		t.Fatalf("Core ML cache folder %q is not named by the key of this binary", first)
 	}
 	if !filepath.IsAbs(first) || filepath.Dir(filepath.Dir(filepath.Dir(first))) != filepath.Join(cacheRoot, "reranker") {
 		t.Fatalf("unexpected Core ML cache path %q", first)
@@ -306,18 +301,14 @@ func TestFirstCoreMLCompileWaitsAndPublishesWhole(t *testing.T) {
 	}
 	lockWaitActed(t, acted)
 
-	counts := map[string]int{}
-	for _, record := range records.Records() {
-		counts[record.Message]++
-	}
 	// The holder builds its session again on the published path: Core ML
 	// keys its compiled-program cache by that path.
 	for _, message := range []string{
 		"Compiling the Core ML model", "Published the Core ML model", compileLock.waitEX,
 		"Built the session again on the published Core ML model",
 	} {
-		if counts[message] != 1 {
-			t.Errorf("%q was logged %d times, want once", message, counts[message])
+		if n := records.count(message); n != 1 {
+			t.Errorf("%q was logged %d times, want once", message, n)
 		}
 	}
 	folders, err := os.ReadDir(compiled)
@@ -421,22 +412,18 @@ func TestPinnedProviderCompilesUnderTheLockAfterARejection(t *testing.T) {
 	if _, err := model.semanticRowEncoder(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
-	counts := map[string]int{}
-	for _, record := range records.Records() {
-		counts[record.Message]++
-	}
 	for _, message := range []string{"Compiling the Core ML model", "Published the Core ML model"} {
-		if counts[message] != 1 {
-			t.Errorf("%q was logged %d times, want once", message, counts[message])
+		if n := records.count(message); n != 1 {
+			t.Errorf("%q was logged %d times, want once", message, n)
 		}
 	}
 }
 
-// TestCompileEndKeepsAPeersPublish has two holders of compileLock, as on a
+// TestCompilePublishKeepsAPeersPublish has two holders of compileLock, as on a
 // network file system whose locks do not exclude. The rename of the second
-// fails because compiled is not empty. Then end keeps the peer's compile,
-// removes its own folder, and releases the lock.
-func TestCompileEndKeepsAPeersPublish(t *testing.T) {
+// fails because compiled is not empty. Then publish keeps the peer's compile
+// and removes its own folder, and release releases the lock.
+func TestCompilePublishKeepsAPeersPublish(t *testing.T) {
 	key := t.TempDir()
 	writeFixtureFile(t, filepath.Join(key, lateOnCoreMLCompiledDir, "peer"), "peer")
 	private, err := os.MkdirTemp(key, lateOnCoreMLCompiledDir+cacheTempInfix+"*")
@@ -448,7 +435,11 @@ func TestCompileEndKeepsAPeersPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	(&lateOnCompileTurn{key: key, private: private, hold: hold}).end(true)
+	turn := &lateOnCompileTurn{key: key, private: private, hold: hold}
+	if turn.publish(true) {
+		t.Fatal("publish reported a publish over the peer's compile")
+	}
+	turn.release()
 	entries, err := os.ReadDir(filepath.Join(key, lateOnCoreMLCompiledDir))
 	if err != nil {
 		t.Fatal(err)
@@ -457,11 +448,11 @@ func TestCompileEndKeepsAPeersPublish(t *testing.T) {
 		t.Fatalf("the published compile holds %v, want only the peer's file", entries)
 	}
 	if _, err := os.Lstat(private); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("end kept the folder of the second holder: %v", err)
+		t.Fatalf("publish kept the folder of the second holder: %v", err)
 	}
 	again, ok, err := compileLock.try(key, lockExclusive)
 	if err != nil || !ok {
-		t.Fatalf("end did not release compileLock: ok=%v err=%v", ok, err)
+		t.Fatalf("release did not release compileLock: ok=%v err=%v", ok, err)
 	}
 	again.release()
 }
@@ -531,9 +522,10 @@ func TestRecordFaultOnlyActsOnProviderFaults(t *testing.T) {
 
 // pinAcceleratedProviderForTest sets the state that a real selection leaves:
 // the accelerated provider in use, and its verdict at a path in a temporary
-// folder. It returns that path. TestProviderProbeStoresTheRuleVerdict and
-// TestRecheckVerdictMakesTheNextProcessMeasureAgain check that the selection
-// stores this state.
+// folder. It returns that path.
+// TestRecheckVerdictMakesTheNextProcessMeasureAgain checks that the selection
+// stores the verdict path. On a host whose probe keeps Core ML,
+// TestProviderProbeStoresTheRuleVerdict checks the stored provider and path.
 func pinAcceleratedProviderForTest(t *testing.T) string {
 	t.Helper()
 	verdict := filepath.Join(t.TempDir(), lateOnProviderVerdictFile)
@@ -753,7 +745,7 @@ func TestRejectDoesNotDowngradeASettledRejection(t *testing.T) {
 
 // TestRecheckVerdictMakesTheNextProcessMeasureAgain reads each stored record
 // through the cached-verdict path of the selection. A trusted or rejected
-// record settles the provider; any other record means measure again. The read
+// record decides the provider; any other record means measure again. The read
 // must also store the verdict path, which the fault recording later uses.
 func TestRecheckVerdictMakesTheNextProcessMeasureAgain(t *testing.T) {
 	restoreProviderStateAfter(t)

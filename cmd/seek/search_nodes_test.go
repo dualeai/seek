@@ -221,9 +221,9 @@ func TestCommandWindowFollowsTheGraph(t *testing.T) {
 func TestProcessBuildBudgetKeepsTheProof(t *testing.T) {
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
-	if buildSlot.size != buildWindowBytes || buildSlot.size+2*maxReadWeightBytes > readBudgetBytes {
-		t.Fatalf("build slot=%d (budget %d) of read budget %d, want two maximum-weight documents free",
-			buildSlot.size, buildWindowBytes, readBudgetBytes)
+	if want := max(readBudgetBytes-2*maxReadWeightBytes, 1); buildSlot.size != want || buildSlot.size+2*maxReadWeightBytes > readBudgetBytes {
+		t.Fatalf("build slot=%d (want %d) of read budget %d, want two maximum-weight documents free",
+			buildSlot.size, want, readBudgetBytes)
 	}
 	slots := int64(buildSlotLimit(readBudgetBytes))
 	if weight := buildSlotWeight(context.Background()); indexWindowBytes < maxReadWeightBytes || slots*weight > buildSlot.size {
@@ -308,10 +308,10 @@ func awaitBuildSlotWaiter(ended <-chan error) (waited bool, err error) {
 }
 
 // TestRunSizesTheWindowFromTheGraph runs a search of one node. Its build takes
-// the whole build budget. So while it runs, the build of a command with many
-// nodes cannot take a slot. The test holds a read lock on the node, so the
-// build waits to publish while it holds its slot. During that wait, the test
-// tries the slot of the other command.
+// the whole build slot (buildSlot). So while it runs, the build of a command
+// with many nodes cannot take a slot. The test holds a read lock on the node,
+// so the build waits to publish while it holds its slot. During that wait, the
+// test tries the slot of the other command.
 func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -577,18 +577,6 @@ func TestSearchNodesRealIndexingBeyondTheWindow(t *testing.T) {
 	}
 }
 
-// preparationsLogged counts the node preparations that logs saw: each prepare
-// of a node kind writes preparingNodeLine first. logs must record debug lines.
-func preparationsLogged(logs *testLogRecorder) int {
-	count := 0
-	for _, record := range logs.Records() {
-		if record.Message == preparingNodeLine {
-			count++
-		}
-	}
-	return count
-}
-
 // TestPipelinePreparesEachNodeOnce runs a description over two nodes, with a
 // model that accepts every row. The command prepares each node once (2
 // preparations). One model session serves the command, with one prepared
@@ -606,7 +594,7 @@ func TestPipelinePreparesEachNodeOnce(t *testing.T) {
 	if _, err := seekWith(t, model.factory(), "alpha beta", f.path("one"), f.path("two")); err != nil {
 		t.Fatal(err)
 	}
-	if got := preparationsLogged(logs); got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want one per node (2)", got)
 	}
 	if model.starts.Load() != 1 || model.prepares.Load() != 1 {
@@ -836,7 +824,7 @@ func TestPersistentShardDamageFailsOnce(t *testing.T) {
 		t.Fatalf("err=%v output:\n%s", err, out)
 	}
 	// The repo: the first preparation and the repair; the folder: one.
-	if got := preparationsLogged(logs); got != 3 {
+	if got := logs.count(preparingNodeLine); got != 3 {
 		t.Fatalf("preparations=%d, want 3", got)
 	}
 	var skipped, damage int
@@ -897,7 +885,7 @@ func TestCommittedShardDamageRepairsOnce(t *testing.T) {
 		t.Fatalf("the repair must find the file: err=%v output:\n%s", err, out)
 	}
 	// The first preparation, then the one of the repair.
-	if got := preparationsLogged(logs); got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want 2", got)
 	}
 	damage := 0
@@ -950,7 +938,7 @@ func TestDescriptionSearchWhileAPeerBuilds(t *testing.T) {
 	if strings.Contains(out, "a.txt") {
 		t.Fatalf("the search read vectors while a peer builds:\n%s", out)
 	}
-	if got := preparationsLogged(logs); got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want 1 per node", got)
 	}
 	for _, record := range logs.Records() {
@@ -989,7 +977,7 @@ func TestDescriptionReadRetriesAfterADirtyFileChanges(t *testing.T) {
 	}
 	lockWaitActed(t, acted)
 	// The first preparation, then the one after the read saw the change.
-	if got := preparationsLogged(logs); got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want 2", got)
 	}
 	if !strings.Contains(out, "b.txt") || !strings.Contains(out, "zqretry fresh") {

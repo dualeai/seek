@@ -267,13 +267,7 @@ func searchShape(t *testing.T, mode payloadMode, query, folder string) (string, 
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", query, err, output)
 	}
-	searches := 0
-	for _, record := range logs.Records() {
-		if record.Message == "Searched semantic index" {
-			searches++
-		}
-	}
-	return output, scorer.prepares.Load(), searches
+	return output, scorer.prepares.Load(), logs.count("Searched semantic index")
 }
 
 // TestEveryQueryShapeUsesVectors searches with a model that accepts every

@@ -13,9 +13,9 @@ import (
 // (semanticConcurrencyController) read CPU changes while work is queued. Zoekt
 // and tokenizer worker pools take a cpuLimit snapshot when each pool starts.
 type searchResources struct {
-	now             func() time.Time
-	effectiveCPUs   func() int
-	availableMemory func() int64
+	currentTime   func() time.Time
+	effectiveCPUs func() int
+	freeMemory    func() int64
 	// callCPUs is the estimated gate reservation for one model call. Zero
 	// skips CPU-gate admission for an accelerated provider. It does not say
 	// that the provider uses no physical CPU.
@@ -30,31 +30,14 @@ func liveSearchResources() searchResources {
 // newSearchResources gives the resources of one command from its clock and
 // probes. It is the one place that makes the CPU gate. The gate reads its limit
 // from effectiveCPUs while work is queued.
-func newSearchResources(now func() time.Time, effectiveCPUs func() int, availableMemory func() int64) searchResources {
-	resources := searchResources{now: now, effectiveCPUs: effectiveCPUs, availableMemory: availableMemory}
+func newSearchResources(currentTime func() time.Time, effectiveCPUs func() int, freeMemory func() int64) searchResources {
+	resources := searchResources{currentTime: currentTime, effectiveCPUs: effectiveCPUs, freeMemory: freeMemory}
 	resources.cpu = newDynamicCPUGate(resources.cpuLimit)
 	return resources
 }
 
 func (resources searchResources) cpuLimit() int {
-	if resources.effectiveCPUs == nil {
-		return max(1, runtime.GOMAXPROCS(0))
-	}
 	return max(1, resources.effectiveCPUs())
-}
-
-func (resources searchResources) currentTime() time.Time {
-	if resources.now == nil {
-		return time.Now()
-	}
-	return resources.now()
-}
-
-func (resources searchResources) freeMemory() int64 {
-	if resources.availableMemory == nil {
-		return semanticHostAvailableMemory()
-	}
-	return resources.availableMemory()
 }
 
 func (resources searchResources) withModelCallCost(callCPUs int) searchResources {
@@ -67,7 +50,7 @@ func (resources searchResources) callLimit() int {
 }
 
 func (resources searchResources) acquireCPU(ctx context.Context, cost int) (cpuLease, error) {
-	if resources.cpu == nil || cost <= 0 {
+	if cost <= 0 {
 		return cpuLease{}, nil
 	}
 	return resources.cpu.acquire(ctx, cost)

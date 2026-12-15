@@ -46,20 +46,24 @@ func runGCCommandCmd(ctx context.Context, opts gcCmdOptions) error {
 		}
 		// The live GC empties the trash and removes the unused paths before
 		// it plans, so the plan counts them as removed. The leftovers inside
-		// a corpus are not listed.
+		// a corpus are not listed. The sweep measures each unused path once,
+		// for the plan and for the list.
 		var unused []string
-		unusedBytes := corpusDirSize(cacheTrashDir(cacheRoot))
+		var sizes []int64
+		var unusedBytes int64
 		sweepCacheDir(ctx, cacheRoot, seekCacheTree(cacheRoot), time.Now(), func(path string) {
-			unused = append(unused, path)
-			unusedBytes += corpusDirSize(path)
+			size := corpusDirSize(path)
+			unused, sizes = append(unused, path), append(sizes, size)
+			unusedBytes += size
 		})
 		evict, _, budgetErr := planCorpusEviction(cacheRoot, entries, evictionPlan{
-			mode: gcEvictionMode(opts.all), unused: unused, unusedBytes: unusedBytes,
+			mode: gcEvictionMode(opts.all), unused: unused,
+			unusedBytes: corpusDirSize(cacheTrashDir(cacheRoot)) + unusedBytes,
 		})
 		// On a budget error the live GC still evicts the corpora of another
 		// layout, so the plan shows them before the error returns.
 		reportGCPlan(ctx, os.Stdout, cacheRoot, entries, evict, sortKey)
-		reportDirPlan(os.Stdout, "unused files", unused, "This version of Seek does not use them.")
+		reportUnusedPlan(os.Stdout, unused, sizes, unusedBytes)
 		if budgetErr != nil {
 			return fmt.Errorf("compute the cache budget: %w", budgetErr)
 		}
@@ -421,25 +425,18 @@ func corpusDirSize(path string) int64 {
 	return total
 }
 
-// reportDirPlan lists the paths outside the corpus table that the collection
-// would remove (sweepCacheDir on seekCacheTree). Without it, a plan would not
-// show all that GC deletes. It prints nothing when no path is due.
-func reportDirPlan(w io.Writer, label string, due []string, footer string) {
-	if len(due) == 0 {
+// reportUnusedPlan lists the paths outside the corpus table that the
+// collection would remove (sweepCacheDir on seekCacheTree). Without it, a plan
+// would not show all that GC deletes. It prints the sizes and the total that
+// the sweep measured, so it walks no path again. It prints nothing when no
+// path is due.
+func reportUnusedPlan(w io.Writer, unused []string, sizes []int64, total int64) {
+	if len(unused) == 0 {
 		return
 	}
-	// Measure each entry once. corpusDirSize walks the whole subtree, and
-	// that walk is most of the cost of a plan, so the total and the rows share
-	// it.
-	sizes := make([]int64, len(due))
-	var total int64
-	for i, path := range due {
-		sizes[i] = corpusDirSize(path)
-		total += sizes[i]
-	}
-	_, _ = fmt.Fprintf(w, "\n%s to remove: %d (%s)\n", label, len(due), humanBytes(total))
-	for i, path := range due {
+	_, _ = fmt.Fprintf(w, "\nunused files to remove: %d (%s)\n", len(unused), humanBytes(total))
+	for i, path := range unused {
 		_, _ = fmt.Fprintf(w, "  %s  %s\n", humanBytes(sizes[i]), path)
 	}
-	_, _ = fmt.Fprintln(w, footer)
+	_, _ = fmt.Fprintln(w, "This version of Seek does not use them.")
 }

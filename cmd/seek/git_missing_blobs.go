@@ -328,8 +328,7 @@ func presentGitBlobs(ctx context.Context, repoDir string, oids []gitObjectID) (m
 			}
 		}
 	}
-	batch.missing = 0
-	return present, batch.close()
+	return present, batch.closeQuietly()
 }
 
 // missingBlobsOf returns the files of infos that the read found missing.

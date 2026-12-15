@@ -49,7 +49,6 @@ func TestGC_GCRowResultString(t *testing.T) {
 		{gcRowResult{action: actionGone}, "gone"},
 		{gcRowResult{action: actionTrashed, err: errors.New("boom")}, "trashed: boom"},
 		{gcRowResult{action: actionFailed, err: errors.New("nope")}, "failed: nope"},
-		{gcRowResult{action: actionTrashed}, "trashed: unknown"}, // no error
 		// The cell keeps the first 60 bytes of a longer error.
 		{
 			gcRowResult{action: actionFailed, err: errors.New(strings.Repeat("x", 70))},

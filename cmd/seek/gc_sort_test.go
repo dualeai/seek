@@ -253,13 +253,13 @@ func TestGCCmd_SortedCtxCancel_EvictsNothing(t *testing.T) {
 // fail, so only this test covers it. A check for actionEvicted alone would
 // count too few.
 func TestGC_EmitGCRow_TrashedCountsAsEvicted(t *testing.T) {
-	for _, action := range []gcAction{actionEvicted, actionTrashed} {
+	for _, res := range []gcRowResult{{action: actionEvicted}, {action: actionTrashed, err: errors.New("remove trash entry")}} {
 		stats := &gcTableStats{}
 		row := gcRow{entry: corpusDirEntry{name: "x"}, size: 4096}
-		emitGCRow(io.Discard, stats, row, time.Now(), gcRowResult{action: action})
+		emitGCRow(io.Discard, stats, row, time.Now(), res)
 		if stats.evictCount != 1 || stats.evictBytes != 4096 {
 			t.Errorf("action %d: evictCount=%d evictBytes=%d, want 1/4096",
-				action, stats.evictCount, stats.evictBytes)
+				res.action, stats.evictCount, stats.evictBytes)
 		}
 	}
 	// A kept row must NOT count toward the freed total.

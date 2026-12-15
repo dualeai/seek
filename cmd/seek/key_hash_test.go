@@ -6,12 +6,15 @@ import (
 	"testing"
 )
 
-// TestKeyHashKeepsRowKeyAndModelBytes checks keyHash against golden values. A
-// change of the bytes of a cache key would embed every stored row again. A
-// change of a state hash would build each corpus again once. Tools outside
-// seek gave each golden: shasum -a 256 for SHA-256 and xxhsum -H64 for
-// xxHash64. Their input is the framed fields: each field after its length as
-// 8 little-endian bytes, and a number as 8 little-endian bytes.
+// TestKeyHashKeepsRowKeyAndModelBytes checks keyHash against fixed expected
+// values. A change of the bytes of a cache key would embed every stored row
+// again. A change of a state hash would build each corpus again once. Tools
+// outside seek gave the three fixed values: shasum -a 256 for SHA-256, and
+// xxhsum -H64 for xxHash64. For the cache key and the state hash, the input is
+// the framed fields. Each field comes after its length as 8 little-endian
+// bytes, and a number is 8 little-endian bytes. For the content key, the input
+// is the blob. The row-key prefix subtest checks the order of its fields
+// against a cache key of the same fields.
 func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 	t.Run("cache key", func(t *testing.T) {
 		const want = "8c4f2b7fec4df9d1ff70cbe1814f94dd33c6fa6e7d9b9354af2de88e74f49f4d"
@@ -21,7 +24,7 @@ func TestKeyHashKeepsRowKeyAndModelBytes(t *testing.T) {
 	})
 
 	// The row-key prefix is a cache key of these fields, in this order. The
-	// golden above pins the bytes of that key.
+	// cache-key subtest above pins the framing of such a key.
 	t.Run("row key prefix", func(t *testing.T) {
 		want := newCacheKey("seek-semantic-row-key-v1").add(
 			semanticModelCompatibility,

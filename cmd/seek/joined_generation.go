@@ -1,7 +1,8 @@
 package main
 
 import (
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -62,8 +63,9 @@ func runJoinedIndexBuilds(lexical, semantic func()) {
 
 // readJoinedGeneration reads the joined descriptor in cacheDir. It fails on a
 // file that is not regular or is larger than joinedGenerationMaxBytes. It also
-// fails on JSON that is not strict (decodeStrictJSON), on another format, and
-// on a missing field.
+// fails on JSON that is not strict (decodeStrictJSON) and on another format.
+// Then it fails on no state, on no generation key (semantic or overlay), and on
+// a family digest that is not SHA-256 hex.
 func readJoinedGeneration(cacheDir string) (joinedGenerationDescriptor, error) {
 	path := filepath.Join(cacheDir, joinedGenerationFile)
 	file, err := openRegularCacheFile(path)
@@ -103,19 +105,13 @@ func (store corpusStore) writeJoinedGenerations(
 	if err != nil {
 		return err
 	}
-	descriptor := joinedGenerationDescriptor{
+	return writeCacheJSON(store.cacheDir, joinedGenerationFile, joinedGenerationDescriptor{
 		Format:      joinedGenerationVersion,
 		State:       state,
 		FamilySHA:   familySHA,
 		SemanticKey: joinedKey(source),
 		OverlayKey:  joinedKey(overlay),
-	}
-	content, err := json.Marshal(descriptor)
-	if err != nil {
-		return err
-	}
-	content = append(content, '\n')
-	return writeCacheFile(store.cacheDir, joinedGenerationFile, string(content))
+	})
 }
 
 // joinedGenerationsMatch is the fast activation check for a joined index
@@ -158,19 +154,31 @@ func (store corpusStore) joinedGenerations(state, source, overlay string) (seman
 	return base, true
 }
 
+// joinedFamilyDigest gives the SHA-256 of the Zoekt family manifest of
+// indexDir in hexadecimal. The descriptor records it, so a publish that changes
+// the family unbinds the generations.
 func joinedFamilyDigest(indexDir string) (string, error) {
-	artifact, err := inspectSemanticArtifact(filepath.Join(indexDir, familyManifestFile))
-	return artifact.SHA256, err
+	file, err := openRegularCacheFile(filepath.Join(indexDir, familyManifestFile))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // publishSemanticGeneration moves the build in stagingDir to the generation
 // of source and checks it. A valid generation of source stays, and the
 // function discards the build, unless replace is set. A generation that holds
 // a name-only file whose blob arrived is valid but stale. The build after that
-// arrival sets replace.
+// arrival sets replace, and so does a build that grows a partial generation.
+// With replace, the function does not open the old generation.
 func publishSemanticGeneration(indexDir, stagingDir, source string, replace bool) error {
 	finalDir := semanticGenerationDir(indexDir, source)
-	if err := validateSemanticGeneration(indexDir, source); err == nil && !replace {
+	if !replace && validateSemanticGeneration(indexDir, source) == nil {
 		discardBuildDir(stagingDir)
 		return nil
 	}

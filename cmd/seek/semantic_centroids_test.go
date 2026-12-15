@@ -28,10 +28,10 @@ func TestLateOnSemanticCentroidsAreStableNormalizedAndAnchored(t *testing.T) {
 	if !reflect.DeepEqual(first, second) {
 		t.Fatal("same semantic tokens produced different centroids")
 	}
-	if first.fine[0][0] != 1 {
+	if first[0][0] != 1 {
 		t.Fatal("first scoreable token did not remain the fixed centroid")
 	}
-	for index, vector := range first.fine {
+	for index, vector := range first {
 		var norm float64
 		for _, value := range vector {
 			norm += float64(value) * float64(value)
@@ -58,10 +58,10 @@ func TestLateOnSemanticCentroidsMatchHandCalculatedOrthonormalCase(t *testing.T)
 		t.Fatal(err)
 	}
 	for centroid, want := range wantFine {
-		assertSemanticVectorClose(t, got.fine[centroid], want)
+		assertSemanticVectorClose(t, got[centroid], want)
 	}
-	assertSemanticVectorClose(t, got.fine[5], wantFine[0])
-	assertSemanticVectorClose(t, got.fine[19], wantFine[4])
+	assertSemanticVectorClose(t, got[5], wantFine[0])
+	assertSemanticVectorClose(t, got[19], wantFine[4])
 }
 
 // TestSelectCentroidsMatchesFarthestFirstReference selects the centroids of

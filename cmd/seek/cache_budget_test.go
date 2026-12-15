@@ -1247,10 +1247,10 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 }
 
 // TestCacheBudgetCountsEveryFileOfAPartialFolder builds the vectors of the
-// files that one filtered search selects. The next estimate of a search with
-// no filter counts the vectors of every other file: a partial generation does
-// not count as present (semanticManifestPresent), and the build embeds the
-// files that it lacks.
+// files that one filtered search selects. The probe pass of the next estimate
+// of a search with no filter counts the vectors of every other file. A partial
+// generation does not count as present (semanticManifestPresent), and the
+// build embeds the files that it lacks.
 func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -1263,7 +1263,7 @@ func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, true)
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
@@ -1278,8 +1278,9 @@ func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
 
 // TestCacheBudgetCountsNoFileThatAPartialFolderHolds runs one filtered search,
 // then estimates and runs the same search again. Its partial generation holds
-// every file that the query selects. So the estimate adds nothing, and the
-// search passes a budget below the vectors of every file.
+// every file that the query selects. The first pass counts the vectors of
+// every file, and the probe pass adds nothing. So the search passes a budget
+// below the vectors of every file, and also a budget below its published size.
 func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -1297,17 +1298,27 @@ func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, false)
 	published := publishedCorpusBytes(plans[0].cacheDir)
-	if err != nil || rebuild || bytes != published {
-		t.Fatalf("estimate: bytes=%d rebuild=%t err=%v, want the published %d and no rebuild", bytes, rebuild, err, published)
-	}
 	// budgetFolder holds 109,749 bytes of content. At 10.5 vector bytes per
-	// content byte, their vectors are 1,152,364 bytes. The budget adds half of
-	// that, so an estimate that counted every file would stop this search.
+	// content byte, their vectors are 1,152,364 bytes.
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, false)
+	if err != nil || !rebuild || bytes != published+1_152_364 {
+		t.Fatalf("first pass: bytes=%d rebuild=%t err=%v, want the published %d and the vectors of every file", bytes, rebuild, err, published)
+	}
+	bytes, rebuild, err = plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, true)
+	if err != nil || rebuild || bytes != published {
+		t.Fatalf("probe pass: bytes=%d rebuild=%t err=%v, want the published %d and no rebuild", bytes, rebuild, err, published)
+	}
+	// The budget adds half of the vectors of every file, so the first pass
+	// alone would stop this search.
 	t.Setenv(envCacheBudget, strconv.FormatInt(published+576_182, 10))
 	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
 		t.Fatalf("second search under the budget: %v", err)
+	}
+	// The search builds nothing, so the cache cannot grow.
+	t.Setenv(envCacheBudget, strconv.FormatInt(published/2, 10))
+	if _, _, err := stubSearch(t, payloadFar, search, root); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatalf("third search under a budget below the published size: %v", err)
 	}
 }
 

@@ -413,6 +413,10 @@ func TestParseNativeGitTreeRecordRejectsMalformedInput(t *testing.T) {
 			t.Fatalf("parse %q succeeded", record)
 		}
 	}
+	// With sizes, a header that ends in a space has an empty size field.
+	if _, err := parseNativeGitTreeRecord([]byte("100644 blob "+nativeTestOID+" \tfile.go\x00"), true); err == nil {
+		t.Fatal("parse of an empty size field succeeded")
+	}
 }
 
 func TestSanitizedGitEnvSetsStableNonInteractiveValues(t *testing.T) {

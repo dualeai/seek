@@ -87,17 +87,13 @@ func writeUncommittedManifest(cacheDir, state string, entries []uncommittedManif
 	for i := range entries {
 		entries[i].Marker = max(entries[i].Marker, 0)
 	}
-	data, err := json.Marshal(uncommittedManifest{
+	return writeCacheJSON(cacheDir, uncommittedManifestFileName, uncommittedManifest{
 		Version:    uncommittedManifestVersion,
 		State:      state,
 		DeadBytes:  deadBytes,
 		BaseShards: baseShards,
 		Files:      entries,
 	})
-	if err != nil {
-		return err
-	}
-	return writeCacheFile(cacheDir, uncommittedManifestFileName, string(data))
 }
 
 func deleteUncommittedManifest(cacheDir string) {

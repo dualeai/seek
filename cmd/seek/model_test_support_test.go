@@ -190,7 +190,7 @@ func (o *observedModel) PrepareSemanticQuery(ctx context.Context, query string) 
 // input. The text of a unit is a view of the file bytes, which the build holds
 // only while a model call reads them. The build clears both fields in the
 // rows that it keeps.
-func (o *observedModel) EmbedSemanticUnits(ctx context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
+func (o *observedModel) EmbedSemanticUnits(ctx context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
 	o.embeds.Add(1)
 	o.mu.Lock()
 	for _, unit := range units {

@@ -373,12 +373,15 @@ func TestSemanticNumKongDotsF32MatchesFloat64Oracle(t *testing.T) {
 	for index := range vectors {
 		vectors[index] = float32(random.NormFloat64())
 	}
-	query := make([]float32, tokens*semanticEmbeddingDimensions)
-	for index := range query {
-		query[index] = float32(random.NormFloat64())
+	query := make([]semanticVector, tokens)
+	for token := range query {
+		for dimension := range query[token] {
+			query[token][dimension] = float32(random.NormFloat64())
+		}
 	}
 	for _, backend := range testSemanticNumKongBackends(t) {
-		packed := packSemanticF32Query(backend, query)
+		var packed semanticNumKongPack
+		packed.packF32Tokens(backend, query)
 		products := make([]float64, vectorCount*tokens)
 		semanticNumKongDotsF32(vectors, &packed, products)
 		for vector := range vectorCount {
@@ -386,7 +389,7 @@ func TestSemanticNumKongDotsF32MatchesFloat64Oracle(t *testing.T) {
 				var oracle, magnitude float64
 				for dimension := range semanticEmbeddingDimensions {
 					product := float64(vectors[vector*semanticEmbeddingDimensions+dimension]) *
-						float64(query[token*semanticEmbeddingDimensions+dimension])
+						float64(query[token][dimension])
 					oracle += product
 					magnitude += math.Abs(product)
 				}

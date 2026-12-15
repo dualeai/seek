@@ -77,8 +77,8 @@ func newE2ERouteModel(t *testing.T) *e2eRouteModel {
 	return &e2eRouteModel{tokenizer: tokenizer}
 }
 
-func (*e2eRouteModel) EmbedSemanticUnits(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-	embeddings := make([]semanticUnitEmbedding, len(units))
+func (*e2eRouteModel) EmbedSemanticUnits(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
+	embeddings := make([]semanticFineVectors, len(units))
 	for index, unit := range units {
 		embedding, err := e2eRouteEmbedding(unit)
 		if err != nil {
@@ -146,7 +146,7 @@ func e2eRouteNumber(text, prefix string) (float64, bool) {
 }
 
 // e2eRouteEmbedding gives one row its fine vectors (see e2eRouteModel).
-func e2eRouteEmbedding(unit semanticUnit) (semanticUnitEmbedding, error) {
+func e2eRouteEmbedding(unit semanticUnit) (semanticFineVectors, error) {
 	hash := fnv.New64a()
 	_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%s", unit.path, unit.start, unit.text)
 	seed := hash.Sum64()
@@ -162,25 +162,25 @@ func e2eRouteEmbedding(unit semanticUnit) (semanticUnitEmbedding, error) {
 			axis = 1
 		}
 	}
-	var embedding semanticUnitEmbedding
-	for centroid := range embedding.fine {
+	var embedding semanticFineVectors
+	for centroid := range embedding {
 		fineAxis := axis
 		if axis == 1 && centroid == 0 {
 			fineAxis = 0
 		}
 		vector, err := e2eRouteVector(seed, 100+centroid, fineAxis, fineCosine)
 		if err != nil {
-			return semanticUnitEmbedding{}, err
+			return semanticFineVectors{}, err
 		}
-		embedding.fine[centroid] = vector
+		embedding[centroid] = vector
 	}
 	return embedding, nil
 }
 
-// e2eRouteVector returns a unit vector whose cosine with query axis axis is
-// cosine, and whose other part is seeded noise on the axes after 1. With axis
-// -1 the vector is noise only: orthogonal to both query axes. The noise keeps
-// every vector distinct.
+// e2eRouteVector returns a unit vector whose cosine with the query axis that
+// axis names is cosine. Its other part is seeded noise on the axes after 1.
+// With axis -1 the vector is noise only: orthogonal to both query axes. The
+// noise keeps every vector distinct.
 func e2eRouteVector(seed uint64, stream, axis int, cosine float64) (semanticVector, error) {
 	random := rand.New(rand.NewPCG(seed, uint64(stream)))
 	var noise [semanticEmbeddingDimensions]float64
@@ -276,10 +276,10 @@ func e2eRouteJoin(root string, rels ...string) []string {
 }
 
 // e2eRouteFiles returns the slash path that format gives for each number
-// from first to last, by step.
-func e2eRouteFiles(format string, first, last, step int) []string {
+// from first to last.
+func e2eRouteFiles(format string, first, last int) []string {
 	var files []string
-	for number := first; number <= last; number += step {
+	for number := first; number <= last; number++ {
 		files = append(files, fmt.Sprintf(format, number))
 	}
 	return files
@@ -415,10 +415,10 @@ type e2eRouteRepoFiles struct {
 // newE2ERouteRepoFiles returns the files that e2eRouteRepo commits.
 func newE2ERouteRepoFiles() e2eRouteRepoFiles {
 	return e2eRouteRepoFiles{
-		dense:  e2eRouteFiles("dense/d%03d.py", 0, 299, 1),
-		few:    slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 0, 19, 1)),
-		filler: e2eRouteFiles("filler/g%d.go", 0, 3, 1),
-		tools:  e2eRouteFiles("tools/t%d.rb", 0, 7, 1),
+		dense:  e2eRouteFiles("dense/d%03d.py", 0, 299),
+		few:    slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 0, 19)),
+		filler: e2eRouteFiles("filler/g%d.go", 0, 3),
+		tools:  e2eRouteFiles("tools/t%d.rb", 0, 7),
 	}
 }
 
@@ -453,8 +453,8 @@ func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
 	notFew := slices.Concat([]string{"README.md"}, files.dense, files.filler, files.tools)
 	// -file:f0 drops few/f00.go to few/f09.go, and no filler file.
-	fewNoF0 := slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 10, 19, 1))
-	looseFiles := e2eRouteJoin(loose, slices.Concat([]string{"extra.go"}, e2eRouteFiles("l%d.go", 0, 5, 1))...)
+	fewNoF0 := slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 10, 19))
+	looseFiles := e2eRouteJoin(loose, slices.Concat([]string{"extra.go"}, e2eRouteFiles("l%d.go", 0, 5))...)
 	cases := []e2eRouteCase{
 		{"file/filtered-exact", "file:few/", []string{repo}, []string{"filtered-exact"}, at(files.few)},
 		{"negated-file/filtered-exact", "-file:few/", []string{repo}, []string{"filtered-exact"}, at(notFew)},
@@ -535,8 +535,8 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 	// tools/t8.rb.
 	files := newE2ERouteRepoFiles()
 	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
-	few := slices.Concat([]string{"few/extra.go", "few/f00.go"}, e2eRouteFiles("few/f%02d.go", 2, 19, 1), []string{"few/u00.go"})
-	tools := e2eRouteFiles("tools/t%d.rb", 0, 8, 1)
+	few := slices.Concat([]string{"few/extra.go", "few/f00.go"}, e2eRouteFiles("few/f%02d.go", 2, 19), []string{"few/u00.go"})
+	tools := e2eRouteFiles("tools/t%d.rb", 0, 8)
 	tree := slices.Concat([]string{"README.md"}, files.dense, few, files.filler, tools)
 	check := func(t *testing.T, test e2eRouteCase) e2eRouteRun {
 		t.Helper()

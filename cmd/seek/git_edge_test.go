@@ -280,9 +280,8 @@ func TestExtractV2Path_TooFewFields(t *testing.T) {
 }
 
 // TestRepoStateFingerprint_EmptyFiles checks that with no dirty file the state
-// depends on the git status output and reads no file of the work tree. A new
-// file that the state does not list keeps the hash. Another output, here a
-// new HEAD, changes it.
+// depends on the git status output. A new file that the state does not list
+// keeps the hash. Another output, here a new HEAD, changes it.
 func TestRepoStateFingerprint_EmptyFiles(t *testing.T) {
 	dir := t.TempDir()
 	state := repoState{HeadSHA: "abc123", RawOutput: "# branch.oid abc123\x00"}

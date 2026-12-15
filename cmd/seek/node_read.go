@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -232,9 +233,7 @@ func currentCopies(ctx context.Context, searchers []zoekt.Searcher, paths []stri
 		return nil, err
 	}
 	stale := make(map[string]struct{}, len(dirty))
-	for name := range dirty {
-		stale[name] = struct{}{}
-	}
+	maps.Copy(stale, dirty)
 	for _, files := range listed {
 		for _, file := range files {
 			stale[file.FileName] = struct{}{}
