@@ -21,11 +21,11 @@ func captureTestLogs(t *testing.T, minLevel slog.Level) *testLogRecorder {
 }
 
 // captureTestLogsWithSignal is captureTestLogs with a signal for one lock
-// wait. pollLock writes one debug line for each lock wait. The channel gets a
-// value for each such line whose message is reason (such as lockWaitBuild)
-// and whose "lock" attribute is lock. A wait on another lock sends nothing. The
-// channel holds one value: a record that comes before the test receives the
-// last value adds none.
+// wait. beginWait writes one debug line when each lock wait starts. The
+// channel gets a value for each such line whose message is reason and whose
+// "lock" attribute is lock. reason is the wait line of a lock row. A wait on
+// another lock sends nothing. The channel holds one value: a record that comes
+// before the test receives the last value adds none.
 func captureTestLogsWithSignal(t *testing.T, minLevel slog.Level, reason, lock string) (*testLogRecorder, <-chan struct{}) {
 	t.Helper()
 	signaled := make(chan struct{}, 1)
@@ -42,21 +42,24 @@ func captureTestLogsWithAction(t *testing.T, minLevel slog.Level, message string
 	return installTestLogHandler(t, handler)
 }
 
-// installTestLogHandler makes handler the default logger until the test ends.
-// At cleanup it also restores the output and flags of the log package, which
-// slog.SetDefault changes.
+// installTestLogHandler makes handler the default logger until the test ends
+// (saveTestLogger).
 func installTestLogHandler(t *testing.T, handler *testLogHandler) *testLogRecorder {
 	t.Helper()
-	oldLogger := slog.Default()
-	oldLogWriter := log.Writer()
-	oldLogFlags := log.Flags()
+	t.Cleanup(saveTestLogger())
 	slog.SetDefault(slog.New(handler))
-	t.Cleanup(func() {
-		slog.SetDefault(oldLogger)
-		log.SetOutput(oldLogWriter)
-		log.SetFlags(oldLogFlags)
-	})
 	return handler.recorder
+}
+
+// saveTestLogger saves the default slog logger and the output and flags of
+// the log package, which slog.SetDefault changes. restore puts all back.
+func saveTestLogger() (restore func()) {
+	logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	return func() {
+		slog.SetDefault(logger)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	}
 }
 
 func (r *testLogRecorder) Records() []slog.Record {
@@ -67,6 +70,19 @@ func (r *testLogRecorder) Records() []slog.Record {
 		records[i] = record.Clone()
 	}
 	return records
+}
+
+// count returns the number of records whose message is message.
+func (r *testLogRecorder) count(message string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, record := range r.records {
+		if record.Message == message {
+			n++
+		}
+	}
+	return n
 }
 
 // testLogHandler records each record at minLevel or above. With a signaled

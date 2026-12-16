@@ -30,8 +30,8 @@ func TestFolderBusyWriterColdSearchSucceeds(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error {
 		return os.WriteFile(f.path("folder/a.txt"), []byte(marker+" folder/a.txt edited\n"), 0o644)
 	}, release)
@@ -107,16 +107,16 @@ func TestFolderWalkVisitedSet(t *testing.T) {
 	}
 	var first string
 	for range 20 {
-		capture, _, err := captureFolderNode(t.Context(), plan)
+		capture, err := captureFolderNode(t.Context(), plan, func(gitPaths) {})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(capture.selected) != 1 || capture.selected[0].name != "a/x.txt" {
-			t.Fatalf("selected=%v, want only a/x.txt", capture.selected)
+		if len(capture.value.selected) != 1 || capture.value.selected[0].name != "a/x.txt" {
+			t.Fatalf("selected=%v, want only a/x.txt", capture.value.selected)
 		}
 		if first == "" {
-			first = capture.stateHash
-		} else if capture.stateHash != first {
+			first = capture.value.stateHash
+		} else if capture.value.stateHash != first {
 			t.Fatal("the state hash depends on worker timing")
 		}
 	}
@@ -290,20 +290,20 @@ func TestFolderWalkVisitedSetPrefixOrder(t *testing.T) {
 			// One worker waiting for "a/s" in "a-b" would wait forever.
 			smallerFirst = procs > 1 && run%2 == 1
 			childOfSmallerRead = make(chan struct{})
-			capture, _, err := captureFolderNode(t.Context(), plan)
+			capture, err := captureFolderNode(t.Context(), plan, func(gitPaths) {})
 			if err != nil {
 				runtime.GOMAXPROCS(old)
 				t.Fatal(err)
 			}
 			var names []string
-			for _, candidate := range capture.selected {
+			for _, candidate := range capture.value.selected {
 				names = append(names, candidate.name)
 			}
 			if want := []string{"a/s/f.txt", "a/top.txt"}; !slices.Equal(names, want) {
 				runtime.GOMAXPROCS(old)
 				t.Fatalf("selected %q, want %q", names, want)
 			}
-			states[capture.stateHash] = true
+			states[capture.value.stateHash] = true
 		}
 		runtime.GOMAXPROCS(old)
 	}
@@ -366,7 +366,7 @@ func TestFolderUnreadableFileInWarmFolderByName(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v, want one folder node", len(plans), err)
 	}
-	baseBefore := firstShardInfo(t, plans[0].indexDir)
+	baseBefore := firstShardInfo(t, plans[0].indexDir, false)
 	locked := f.path("folder/zqlockedname.txt")
 	writeFixtureFile(t, locked, "secret\n")
 	chmodUnreadableOrFatal(t, locked, 0)
@@ -376,7 +376,7 @@ func TestFolderUnreadableFileInWarmFolderByName(t *testing.T) {
 	}
 	// The delta indexes the file by name: no full rebuild. A delta keeps the
 	// base shard file; a full rebuild writes a new one.
-	if !os.SameFile(baseBefore, firstShardInfo(t, plans[0].indexDir)) {
+	if !os.SameFile(baseBefore, firstShardInfo(t, plans[0].indexDir, false)) {
 		t.Fatal("the delta failed and the search rebuilt the folder")
 	}
 }
@@ -435,12 +435,12 @@ func TestFolderWalkCutsALoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	capture, _, err := captureFolderNode(t.Context(), plan)
+	capture, err := captureFolderNode(t.Context(), plan, func(gitPaths) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(capture.selected) != 1 || capture.selected[0].name != "top.txt" {
-		t.Fatalf("selected=%v, want only top.txt (the loop is cut)", capture.selected)
+	if len(capture.value.selected) != 1 || capture.value.selected[0].name != "top.txt" {
+		t.Fatalf("selected=%v, want only top.txt (the loop is cut)", capture.value.selected)
 	}
 }
 
@@ -453,8 +453,8 @@ func onColdBuildWait(t *testing.T, folder string, act func() error) <-chan error
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdBuildLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitBuild, filepath.Join(plans[0].cacheDir, buildLockFile))
+	release := holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, plans[0].cacheDir, lockExclusive)
 	return onLockWait(t, waiting, act, release)
 }
 

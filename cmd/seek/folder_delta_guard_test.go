@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,10 +14,10 @@ import (
 // errDeltaPayloadExceedsWindow when the changed size reaches the window.
 //
 // Sequence:
-//  1. Index 8 files of 64 KiB. This writes the shards and the manifest; the
+//  1. Index 8 files of 8 KiB. This writes the shards and the manifest; the
 //     second case then removes the manifest.
-//  2. Grow every file to 384 KiB, so the delta payload (3 MiB) passes the
-//     2 MiB test window (swapReadSemaphoreForTest sets half the budget).
+//  2. Grow every file to 48 KiB, so the delta payload (384 KiB) passes the
+//     256 KiB test window (swapReadSemaphoreForTest sets half the budget).
 //  3. Index again. indexFolderDocumentsDelta returns
 //     errDeltaPayloadExceedsWindow, and indexFolderDocuments then does a full
 //     rebuild through streamFolderFilesWithMarkers and indexDocuments.
@@ -41,14 +40,14 @@ func checkOversizePayloadFallsBack(t *testing.T, dropManifest bool) {
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 4 * 1024 * 1024 // 4 MiB: a 2 MiB window
+	const testBudget int64 = 512 * 1024 // a 256 KiB window
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
 	defer goroutineLeakGuard(t)()
 
 	root := t.TempDir()
 	const fileCount = 8
-	const initialSize = 64 * 1024
+	const initialSize = 8 * 1024
 	files := make([]string, fileCount)
 	for i := 0; i < fileCount; i++ {
 		name := testFileName("doc", i) + ".txt"
@@ -71,15 +70,15 @@ func checkOversizePayloadFallsBack(t *testing.T, dropManifest bool) {
 	if got := availableWeight(readSemaphore); got != testBudget {
 		t.Fatalf("semaphore leak after initial index: got=%d want=%d", got, testBudget)
 	}
-	baseBefore := firstShardInfo(t, plan.indexDir)
+	baseBefore := firstShardInfo(t, plan.indexDir, false)
 	if dropManifest {
 		if err := os.Remove(filepath.Join(plan.cacheDir, folderManifestFileName)); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// 8 files of 384 KiB: a 3 MiB change, above the 2 MiB window.
-	const grownSize = 384 * 1024
+	// 8 files of 48 KiB: a 384 KiB change, above the 256 KiB window.
+	const grownSize = 48 * 1024
 	marker := []byte("MUTATED_BEACON_BAFFA\n")
 	for i, p := range files {
 		grown := make([]byte, grownSize)
@@ -100,7 +99,7 @@ func checkOversizePayloadFallsBack(t *testing.T, dropManifest bool) {
 	}
 	// A delta keeps the base shard file and adds shards; only a full
 	// rebuild replaces it.
-	if os.SameFile(baseBefore, firstShardInfo(t, plan.indexDir)) {
+	if os.SameFile(baseBefore, firstShardInfo(t, plan.indexDir, false)) {
 		t.Fatal("the base shard was kept after an oversize change: a delta ran, not the full rebuild")
 	}
 
@@ -161,15 +160,14 @@ func TestSeedFolderDeltaLinksOrFallsBack(t *testing.T) {
 // keeps the base count in the manifest.
 func TestFolderDeltaAboveLargeFullBase(t *testing.T) {
 	requireTools(t)
-	// Zoekt ends a shard when its content passes shardMax. Each file holds
-	// more than half of it, so each shard holds two files.
-	const fileBytes = 3000
-	swapForTest(t, &shardMax, 4096)
+	// Zoekt ends a shard when its names and content pass shardMax. Each name
+	// takes 12 to 14 bytes, so each shard holds two files. The files are empty,
+	// because Zoekt starts a ctags process for each shard that has content.
+	swapForTest(t, &shardMax, 16)
 	root := t.TempDir()
 	const fileCount = 2 * (maxFolderDeltaShards + 4)
 	for i := range fileCount {
-		content := bytes.Repeat([]byte{byte('a' + i%26)}, fileBytes)
-		if err := os.WriteFile(filepath.Join(root, testFileName("doc", i)+".txt"), content, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(root, testFileName("doc", i)+".txt"), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -182,29 +180,22 @@ func TestFolderDeltaAboveLargeFullBase(t *testing.T) {
 	if base <= maxFolderDeltaShards {
 		t.Fatalf("the full build wrote %d shards, want more than %d", base, maxFolderDeltaShards)
 	}
-	baseBefore := firstShardInfo(t, plan.indexDir)
+	baseBefore := firstShardInfo(t, plan.indexDir, false)
 
 	for change := 1; change <= 2; change++ {
 		marker := fmt.Sprintf("LARGE_BASE_DELTA_BEACON_%d", change)
-		if err := os.WriteFile(filepath.Join(root, testFileName("doc", change)+".txt"), []byte(marker+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		name := testFileName("doc", change) + ".txt"
+		writeFileAt(t, root, name, marker+"\n")
 		if _, err := ensureFolderCorpusFresh(t.Context(), plan); err != nil {
 			t.Fatal(err)
 		}
-		if !os.SameFile(baseBefore, firstShardInfo(t, plan.indexDir)) {
+		if !os.SameFile(baseBefore, firstShardInfo(t, plan.indexDir, false)) {
 			t.Fatalf("change %d: the build replaced the base shard: a full rebuild ran, not a delta", change)
 		}
 		if got := repositoryShardCount(plan.indexDir, repoName); got != base+change {
 			t.Fatalf("change %d: shards=%d, want the %d base shards and %d delta shards", change, got, base, change)
 		}
-		results, err := searchPlannedCorpusForTest(t.Context(), plan, marker)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(results) != 1 {
-			t.Fatalf("change %d: got %d files for the changed content, want 1", change, len(results))
-		}
+		requireMatchedFiles(t, plan, marker, name)
 	}
 }
 

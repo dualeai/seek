@@ -8,7 +8,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // TestCLIProcess_FirstInterruptEndsOnlyLockWaits searches a warm folder and a
@@ -35,16 +34,9 @@ func TestCLIProcess_FirstInterruptEndsOnlyLockWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(plan.cacheDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	holder, ok, err := tryBuildLock(plan.cacheDir)
-	if err != nil || !ok {
-		t.Fatalf("hold the build lock: ok=%v err=%v", ok, err)
-	}
-	defer releaseLock(holder)
+	holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 
-	code, stdout, stderr := interruptAtLockWait(t, cache, holder.Name(), "--lexical-only", "--verbose", "zqtwo", warm, cold)
+	code, stdout, stderr := interruptAtLockWait(t, cache, buildLock.path(plan.cacheDir), "--lexical-only", "--verbose", "zqtwo", warm, cold)
 	if code != 0 || !strings.Contains(stdout, "warm.go") || strings.Contains(stdout, "cold.go") ||
 		strings.Count(stderr, "Skipped a search node") != 1 {
 		t.Fatalf("exit %d, want 0 with the warm hit and one skip:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
@@ -57,10 +49,10 @@ func TestCLIProcess_FirstInterruptEndsOnlyLockWaits(t *testing.T) {
 func TestWatchInterruptsEndsWaitsThenTheCommand(t *testing.T) {
 	run := func(t *testing.T, waiting bool, signals ...os.Signal) (waitEnded, cancelled bool) {
 		t.Helper()
-		waits := newLockWaits()
+		waits := newLockWaits(t.Context())
 		var end <-chan struct{}
 		if waiting {
-			end = waits.start()
+			end = waits.start().Done()
 		}
 		feed := make(chan os.Signal, len(signals))
 		for _, sig := range signals {
@@ -112,15 +104,8 @@ func TestCLIProcess_InterruptWithOnlyAWaitingNodeIsACancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(plan.cacheDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	holder, ok, err := tryBuildLock(plan.cacheDir)
-	if err != nil || !ok {
-		t.Fatalf("hold the build lock: ok=%v err=%v", ok, err)
-	}
-	defer releaseLock(holder)
-	code, stdout, stderr := interruptAtLockWait(t, cache, holder.Name(), "--lexical-only", "--verbose", "zqone", cold)
+	holdLock(t, buildLock, plan.cacheDir, lockExclusive)
+	code, stdout, stderr := interruptAtLockWait(t, cache, buildLock.path(plan.cacheDir), "--lexical-only", "--verbose", "zqone", cold)
 	if code != 2 || stdout != "" || !strings.Contains(stderr, "context canceled") {
 		t.Fatalf("exit %d, want 2 and a cancel:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -131,7 +116,7 @@ func TestCLIProcess_InterruptWithOnlyAWaitingNodeIsACancel(t *testing.T) {
 // A CLI that ends with no such wait fails the test.
 func interruptAtLockWait(t *testing.T, cache, lock string, args ...string) (int, string, string) {
 	t.Helper()
-	result, waited := runCLIProcessOnLine(t, cache, t.TempDir(), args, lockWaitLine(lockWaitBuild, lock), func(process *os.Process) {
+	result, waited := runCLIProcessOnLine(t, cache, t.TempDir(), args, lockWaitLine(buildLock.waitLine(lockExclusive), lock), func(process *os.Process) {
 		if err := process.Signal(os.Interrupt); err != nil {
 			t.Fatal(err)
 		}
@@ -142,54 +127,59 @@ func interruptAtLockWait(t *testing.T, cache, lock string, args ...string) (int,
 	return result.code, result.stdout, result.stderr
 }
 
-// TestLockWaitsEndOnlyTheRunningWaits ends the waits of a command while one
-// wait runs. That wait ends. A wait that starts later, such as the publish of
-// a build that was running, waits until its lock is free.
+// TestLockWaitsEndOnlyTheRunningWaits holds a corpus lock while a read waits
+// for it, and ends the command's waits at the debug line of that wait. That
+// wait ends with errLockWaitEnded. A wait that starts later, such as the
+// publish of a build that was running, waits until its lock is free.
 func TestLockWaitsEndOnlyTheRunningWaits(t *testing.T) {
-	waits := newLockWaits()
-	running := waits.start()
-	if !waits.endRunning() {
-		t.Fatal("endRunning found no running wait")
-	}
-	select {
-	case <-running:
-	default:
-		t.Fatal("the running wait did not end")
-	}
-	waits.stop()
+	dir := t.TempDir()
+	waits := newLockWaits(t.Context())
 	ctx := withLockWaits(t.Context(), waits)
-	tries := 0
-	err := pollLock(ctx, "/cache/.lock", "", func() error {
-		if tries++; tries < 3 {
-			return syscall.EWOULDBLOCK
+	release := holdLock(t, corpusLock, dir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, dir, lockShared)
+	acted := onLockWait(t, waiting, func() error {
+		if !waits.endRunning() {
+			return errors.New("endRunning found no running wait")
 		}
 		return nil
-	}, time.Millisecond)
-	if err != nil || tries != 3 {
-		t.Fatalf("a later wait gave %v after %d tries, want the lock after 3", err, tries)
+	}, func() {})
+	if hold, _, err := corpusLock.wait(ctx, dir, lockShared); !errors.Is(err, errLockWaitEnded) {
+		hold.release()
+		t.Fatalf("the running wait at an interrupt: %v, want errLockWaitEnded", err)
 	}
+	lockWaitActed(t, acted)
+	_, waiting = signalLockWait(t, slog.LevelWarn, corpusLock, dir, lockShared)
+	acted = onLockWait(t, waiting, func() error { return nil }, release)
+	hold, _, err := corpusLock.wait(ctx, dir, lockShared)
+	if err != nil {
+		t.Fatalf("a later wait: %v, want the lock at its release", err)
+	}
+	hold.release()
+	lockWaitActed(t, acted)
 }
 
-// TestLockWaitIsCountedBeforeItsLogLine checks that pollLock counts a wait
-// before it writes the debug line of the wait. So an interrupt that a reader
-// of the line sends ends the wait.
+// TestLockWaitIsCountedBeforeItsLogLine checks that a wait is counted before
+// it writes its debug line. So an interrupt that a reader of the line sends
+// ends the wait.
 func TestLockWaitIsCountedBeforeItsLogLine(t *testing.T) {
-	waits := newLockWaits()
+	dir := t.TempDir()
+	holdLock(t, corpusLock, dir, lockExclusive)
+	waits := newLockWaits(t.Context())
 	canceled, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ctx := withLockWaits(canceled, waits)
 	counted := make(chan bool, 1)
-	captureTestLogsWithAction(t, slog.LevelError, "Waiting for a test lock", func() {
+	captureTestLogsWithAction(t, slog.LevelError, corpusLock.waitLine(lockShared), func() {
 		ended := waits.endRunning()
 		if !ended {
-			// The interrupt cannot end a wait that pollLock did not count:
-			// the context ends it, so the test fails instead of hanging.
+			// The interrupt cannot end a wait that is not counted: the
+			// context ends it, so the test fails instead of hanging.
 			cancel()
 		}
 		counted <- ended
 	})
-	err := pollLock(ctx, "/cache/.lock", "Waiting for a test lock", func() error { return syscall.EWOULDBLOCK },
-		time.Millisecond)
+	hold, _, err := corpusLock.wait(ctx, dir, lockShared)
+	hold.release()
 	if !<-counted || !errors.Is(err, errLockWaitEnded) {
 		t.Fatalf("the wait was not counted at its log line (err=%v)", err)
 	}

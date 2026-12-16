@@ -604,9 +604,9 @@ func TestE2EFlagColorOfAVectorHit(t *testing.T) {
 // every unit a candidate, scores every live file, and rejects each one. So
 // the model's verdict, not an empty candidate set, empties the output.
 // The search prints nothing, ends with exit status 1, and reports no error.
-// This is also true with -n, -m and -C, on a cold and on a warm cache. The
-// test model cannot put a unit just outside the retrieval radius, so this
-// test does not cover that case.
+// The search with -n, -m and -C runs on a cold and on a warm cache. The search
+// with no flag runs on that warm cache. The test model cannot put a unit just
+// outside the retrieval radius, so this test does not cover that case.
 func TestE2EFlagNoVectorResultExitsOneWithNoOutput(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -619,23 +619,18 @@ func TestE2EFlagNoVectorResultExitsOneWithNoOutput(t *testing.T) {
 	writeFixtureFile(t, f.path("tree/loose/folder.go"), "package p\n// folder\n")
 	t.Chdir(f.path("tree"))
 	live := []string{"committed.go", "folder.go", "modified.go", "untracked.go"}
-	for _, flags := range [][]string{nil, {"-n", "1", "-m", "1", "-C", "5"}} {
-		var scorers []*observedModel
-		args := append(slices.Clone(flags), e2eFlagQuery, ".")
-		output, err := e2eFlagColdWarm(t, func() (string, error) {
-			scorer := observeModel(&hybridTestScorer{mode: payloadReject})
-			scorers = append(scorers, scorer)
-			return seekWith(t, scorer.factory(), args...)
-		})
+	setTestUserCache(t)
+	cold := []string{"-n", "1", "-m", "1", "-C", "5", e2eFlagQuery, "."}
+	for index, args := range [][]string{cold, cold, {e2eFlagQuery, "."}} {
+		output, scorer, err := stubSearch(t, payloadReject, args...)
 		var stderr bytes.Buffer
 		reportCLIError(&stderr, err, false)
 		if output != "" || exitCodeForError(err) != 1 || stderr.Len() != 0 {
-			t.Fatalf("%v: exit status %d (err=%v) stderr=%q output:\n%s", args, exitCodeForError(err), err, stderr.String(), output)
+			t.Fatalf("search %d %v: exit status %d (err=%v) stderr=%q output:\n%s",
+				index, args, exitCodeForError(err), err, stderr.String(), output)
 		}
-		for _, scorer := range scorers {
-			if got := e2eFlagScoredNames(scorer); !slices.Equal(got, live) {
-				t.Fatalf("%v: the model scored %v, want every live file %v", args, got, live)
-			}
+		if got := e2eFlagScoredNames(scorer); !slices.Equal(got, live) {
+			t.Fatalf("search %d %v: the model scored %v, want every live file %v", index, args, got, live)
 		}
 	}
 }
@@ -650,8 +645,17 @@ func TestE2EFlagNoVectorResultExitsOneWithNoOutput(t *testing.T) {
 // vector results must have its header lines, with their [uncommitted] tags,
 // and the hand-made set of files. The model scores only those files, so it
 // never scores a file that the scope drops. The Git node has committed,
-// modified, untracked, deleted, and changed-away files. The warm search embeds
-// no unit.
+// modified, untracked, deleted, and changed-away files.
+//
+// The cases share one cache, as the searches of one user do. A case that reads
+// a node for the first time (cold) builds its index and its vectors. Its second
+// search must print the same. Each search of built nodes embeds no unit. A Git
+// node has one index for the whole repository, whatever the operand. So the
+// first case builds it from the scope of a subdirectory, and the other scopes
+// must find their rows there. An exact file outside Git comes before its folder,
+// because a file node copies the rows of a built folder. The case "git file and
+// folder file" has a cache of its own. So exact files also build the two kinds
+// of node, in one command.
 //
 // An exact file outside Git is a folder node of one file. The README says
 // that every searched folder adds files by meaning. An exact file in Git
@@ -703,6 +707,7 @@ func TestE2EFlagPathOperandsScopeVectorHits(t *testing.T) {
 	if err := os.Symlink(filepath.Join(ext, "ext_notes.go"), fileLink); err != nil {
 		t.Fatal(err)
 	}
+	setTestUserCache(t)
 	t.Chdir(repo)
 
 	inScope := []string{"in_changed_away.go", "in_committed.go", "in_deep.go", "in_modified.go", "in_untracked.go"}
@@ -714,33 +719,46 @@ func TestE2EFlagPathOperandsScopeVectorHits(t *testing.T) {
 		want []string
 		// prefix is the start of every header, when the test sets it.
 		prefix string
+		// cold marks a case with a node that no earlier case read.
+		cold bool
+		// ownCache gives the case an empty cache, which no other case uses.
+		ownCache bool
 	}{
-		{"git subdirectory", []string{"in"}, inScope, "in/"},
-		{"git subdirectory with a slash", []string{"./in/"}, inScope, "in/"},
-		{"git root", []string{"."}, append(slices.Clone(inScope), "in2_sibling.go", "out_committed.go", "out_untracked.go", "top.go"), ""},
-		{"git exact committed file", []string{"in/in_committed.go"}, []string{"in_committed.go"}, "in/in_committed.go"},
-		{"git exact modified file", []string{"in/in_modified.go"}, []string{"in_modified.go"}, "in/in_modified.go"},
-		{"git exact untracked file", []string{"in/in_untracked.go"}, []string{"in_untracked.go"}, "in/in_untracked.go"},
-		{"external folder", []string{ext}, extFiles, ext + "/"},
-		{"external exact file", []string{filepath.Join(ext, "ext_notes.go")}, []string{"ext_notes.go"}, filepath.Join(ext, "ext_notes.go")},
-		{"git and folder", []string{"in", ext}, append(slices.Clone(inScope), extFiles...), ""},
-		{"git file and folder file", []string{"in/in_untracked.go", filepath.Join(ext, "sub/ext_deep.go")}, []string{"ext_deep.go", "in_untracked.go"}, ""},
-		{"symlinked folder", []string{extLink}, extFiles, extLink + "/"},
-		{"symlinked file", []string{fileLink}, []string{"notelink.go"}, fileLink},
-		{"folder twice", []string{ext, ext}, extFiles, ext + "/"},
-		{"git subdirectory twice", []string{"in", filepath.Join(repo, "in")}, inScope, ""},
-		{"folder and its symlink", []string{ext, extLink}, extFiles, ""},
+		{"git subdirectory", []string{"in"}, inScope, "in/", true, false},
+		{"git exact untracked file", []string{"in/in_untracked.go"}, []string{"in_untracked.go"}, "in/in_untracked.go", false, false},
+		{"git exact committed file", []string{"in/in_committed.go"}, []string{"in_committed.go"}, "in/in_committed.go", false, false},
+		{"git exact modified file", []string{"in/in_modified.go"}, []string{"in_modified.go"}, "in/in_modified.go", false, false},
+		{"git subdirectory with a slash", []string{"./in/"}, inScope, "in/", false, false},
+		{"git subdirectory twice", []string{"in", filepath.Join(repo, "in")}, inScope, "", false, false},
+		{"git root", []string{"."}, append(slices.Clone(inScope), "in2_sibling.go", "out_committed.go", "out_untracked.go", "top.go"), "", false, false},
+		{"external exact file", []string{filepath.Join(ext, "ext_notes.go")}, []string{"ext_notes.go"}, filepath.Join(ext, "ext_notes.go"), true, false},
+		{"symlinked file", []string{fileLink}, []string{"notelink.go"}, fileLink, false, false},
+		{"git file and folder file", []string{"in/in_untracked.go", filepath.Join(ext, "sub/ext_deep.go")}, []string{"ext_deep.go", "in_untracked.go"}, "", true, true},
+		{"external folder", []string{ext}, extFiles, ext + "/", true, false},
+		{"symlinked folder", []string{extLink}, extFiles, extLink + "/", false, false},
+		{"folder twice", []string{ext, ext}, extFiles, ext + "/", false, false},
+		{"folder and its symlink", []string{ext, extLink}, extFiles, "", false, false},
+		{"git and folder", []string{"in", ext}, append(slices.Clone(inScope), extFiles...), "", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var scorers []*observedModel
+			if test.ownCache {
+				setTestUserCache(t)
+			}
 			args := append([]string{e2eFlagQuery}, test.operands...)
-			output, err := e2eFlagColdWarm(t, func() (string, error) {
-				scorer := observeModel(&hybridTestScorer{mode: payloadAccept})
-				scorers = append(scorers, scorer)
-				return seekWith(t, scorer.factory(), args...)
-			})
+			output, scorer, err := stubSearch(t, payloadAccept, args...)
 			if err != nil {
 				t.Fatalf("%v: %v\n%s", args, err, output)
+			}
+			scorers := []*observedModel{scorer}
+			if test.cold {
+				if scorer.embeds.Load() == 0 {
+					t.Fatalf("%v: the first search of a node embedded no unit: it was not cold", test.operands)
+				}
+				warm, scorer, err := stubSearch(t, payloadAccept, args...)
+				if err != nil || warm != output {
+					t.Fatalf("%v: cold and warm searches differ (err=%v):\ncold:\n%s\nwarm:\n%s", test.operands, err, output, warm)
+				}
+				scorers = append(scorers, scorer)
 			}
 			oracle, err := seek(t, append([]string{"--lexical-only", "zqopmark"}, test.operands...)...)
 			if err != nil {
@@ -771,8 +789,8 @@ func TestE2EFlagPathOperandsScopeVectorHits(t *testing.T) {
 					t.Fatalf("%v: the model scored %v, want only %v", test.operands, got, want)
 				}
 			}
-			if embeds := scorers[1].embeds.Load(); embeds != 0 {
-				t.Fatalf("%v: the warm search embedded units in %d calls, want 0", test.operands, embeds)
+			if embeds := scorers[len(scorers)-1].embeds.Load(); embeds != 0 {
+				t.Fatalf("%v: the search of built nodes embedded units in %d calls, want 0", test.operands, embeds)
 			}
 		})
 	}

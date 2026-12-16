@@ -13,13 +13,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 	"golang.org/x/sys/unix"
@@ -38,28 +35,18 @@ const (
 	// no indexable shards. It tells an empty node apart from a missing or
 	// damaged shard directory.
 	emptyFile = ".empty"
-	// lockFile is the publish/read lock. Readers hold a shared lock while they
-	// list, open, and search shards. Publishers hold an exclusive lock while
-	// they replace a shard family.
-	lockFile = ".lock"
-	// buildLockFile lets only one process build a corpus at a time. Readers do
-	// not take this lock.
-	buildLockFile = ".build.lock"
 	// swappingMarkerFile names the shard family that publishShardFamilyLocked
 	// swaps. The publish removes it when the swap ends or moves the live
 	// family back. A crash during the swap, or a failed move back, leaves it.
 	// Then the family can be partial, so the next build removes the family
 	// and builds it in full (recoverIncompleteSwap).
 	swappingMarkerFile = ".swapping"
-	// buildDirPrefix names per-build temp index dirs (cacheDir/index/.build-*).
-	// Maintenance scans ignore these dot-prefixed directories.
-	// sweepOrphanBuildDirs removes old entries.
+	// buildDirPrefix names the per-build folders (cacheDir/index/.build-*).
+	// Maintenance scans ignore these dot-prefixed folders. The GC removes a
+	// leftover after an hour (indexNameAllowed).
 	buildDirPrefix = ".build-"
 	// repoUncommitted is the zoekt repository name for uncommitted file shards.
 	repoUncommitted = "uncommitted"
-	// stateVersion is the prefix used in state hashing to invalidate previous
-	// state formats when the hash algorithm or input format changes.
-	stateVersion = "v6\x00"
 )
 
 // shardMax is the maximum corpus size (in bytes) per zoekt shard.
@@ -77,167 +64,35 @@ var shardMax = 10 * 1024 * 1024 // 10 MiB
 // still indexes full content and runs symbol analysis.
 var largeDocumentParallelism = max(3, runtime.GOMAXPROCS(0))
 
-// computeStateHash returns the xxHash64 of stateVersion and rawOutput as 16
-// hex digits. In production, the input is gitCorpusFingerprint: the format
-// versions, the index options, the path identities, and repoStateFingerprint.
-func computeStateHash(rawOutput string) string {
-	h := xxhash.New()
-	_, _ = h.WriteString(stateVersion)
-	_, _ = h.WriteString(rawOutput)
-	return formatHex16(h.Sum64())
-}
-
-// formatHex16 formats a uint64 as a zero-padded 16-character hex string
-// without the fmt.Sprintf allocation.
-func formatHex16(v uint64) string {
-	const digits = "0123456789abcdef"
-	var buf [16]byte
-	for i := 15; i >= 0; i-- {
-		buf[i] = digits[v&0xf]
-		v >>= 4
-	}
-	return string(buf[:])
-}
-
-// repoStateFingerprint returns raw Git status output and the stat fields of
-// each dirty file: path, mtime, size, inode, mode, and ctime. The folder walk
+// addRepoState adds the raw Git status output and the stat fields of each
+// dirty file to h: path, mtime, size, inode, mode, and ctime. The folder walk
 // keeps these fields too (folderCandidate). Git status porcelain does not
 // include working-tree content hashes, so these fields detect common changes
 // to files that are already dirty. This is a metadata fingerprint, not a
 // content hash; an edit that keeps every observed field can keep the same
-// fingerprint.
+// fingerprint. A chmod changes the mode and the ctime only: a file read by
+// name only for its permissions is read again once they allow it.
 //
 // The refresh of a node hashes its capture, and the build publishes that
 // state. A dirty file that changes after the capture changes the fingerprint
 // of the next capture, so the next search builds again. The read hashes the
 // capture again to see such an edit (gitNode.prepare).
-func repoStateFingerprint(repoDir string, state repoState) string {
-	if len(state.Files) == 0 {
-		return state.RawOutput
-	}
-	var b strings.Builder
-	b.Grow(len(state.RawOutput) + len(state.Files)*80)
-	b.WriteString(state.RawOutput)
-
-	// Pre-build path prefix to avoid per-file filepath.Join allocation.
-	// Git status paths are clean relative paths (no double slashes or dots),
-	// so simple concatenation is safe.
+func addRepoState(h *keyHash, repoDir string, state repoState) {
+	h.add(state.RawOutput)
+	// Git status paths are clean relative paths, so a join by concatenation
+	// is safe and allocates less than filepath.Join.
 	pathPrefix := repoDir + "/"
-
-	// Scratch buffer for numeric formatting (avoids strconv.Format* allocs).
-	var numBuf [20]byte
-
 	for _, f := range state.Files {
 		var stat syscall.Stat_t
 		if err := syscall.Lstat(pathPrefix+f, &stat); err != nil {
-			// File may have been deleted between git status and stat;
-			// include a sentinel so deletions also change the hash.
-			b.WriteByte(0)
-			b.WriteString(f)
-			b.WriteString("\x00deleted\x00")
+			// The file can go between git status and the stat. The marker
+			// makes a deletion change the hash too.
+			h.add(f, "deleted")
 			continue
 		}
-		mtime := statMtimeNano(stat)
-		b.WriteByte(0)
-		b.WriteString(f)
-		b.WriteByte(0)
-		b.Write(strconv.AppendInt(numBuf[:0], mtime, 10))
-		b.WriteByte(0)
-		b.Write(strconv.AppendInt(numBuf[:0], stat.Size, 10))
-		b.WriteByte(0)
-		b.Write(strconv.AppendUint(numBuf[:0], stat.Ino, 10))
-		b.WriteByte(0)
-		// A chmod changes the mode and the ctime only: a file read by name
-		// only for its permissions is read again once they allow it.
-		b.Write(strconv.AppendUint(numBuf[:0], uint64(stat.Mode), 10))
-		b.WriteByte(0)
-		b.Write(strconv.AppendInt(numBuf[:0], statCtimeNano(stat), 10))
-		b.WriteByte(0)
+		h.add(f, "file").addUint(uint64(statMtimeNano(stat)), uint64(stat.Size), stat.Ino,
+			uint64(stat.Mode), uint64(statCtimeNano(stat)))
 	}
-	return b.String()
-}
-
-// readCacheFile reads small cached text and removes outer white space.
-func readCacheFile(cacheDir, name string) string {
-	data, err := os.ReadFile(filepath.Join(cacheDir, name))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// cacheTmpSuffix ends the name of the temporary file of writeCacheFileFrom.
-// removeCacheFile removes that file with its record. The gc orphan sweep
-// removes an old one of a manifest (isOrphanManifestTmpName).
-const cacheTmpSuffix = ".tmp"
-
-// writeCacheFile atomically writes value to cacheDir/name
-// (writeCacheFileFrom).
-func writeCacheFile(cacheDir, name, value string) error {
-	return writeCacheFileFrom(cacheDir, name, func(w io.Writer) error {
-		_, err := io.WriteString(w, value)
-		return err
-	})
-}
-
-// writeCacheFileFrom writes cacheDir/name through the temporary file
-// name+cacheTmpSuffix and a rename, so a reader sees the old file or the
-// complete new one. write fills the temporary file, and a failed step removes
-// it. Two writers of one name share the temporary file, so a record with
-// content is written only under the corpus's build or publish lock. The empty
-// markers .used and .last-gc also use it with no corpus lock. A lost race
-// fails one rename, and the marker records only its time.
-func writeCacheFileFrom(cacheDir, name string, write func(io.Writer) error) error {
-	tmpPath := filepath.Join(cacheDir, name+cacheTmpSuffix)
-	file, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	err = write(file)
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(tmpPath, filepath.Join(cacheDir, name))
-	}
-	if err != nil {
-		_ = os.Remove(tmpPath)
-	}
-	return err
-}
-
-// removeCacheFile removes cacheDir/name and the temporary file of its
-// writeCacheFileFrom (best effort).
-func removeCacheFile(cacheDir, name string) {
-	_ = os.Remove(filepath.Join(cacheDir, name))
-	_ = os.Remove(filepath.Join(cacheDir, name+cacheTmpSuffix))
-}
-
-// sharedTmpInfix marks the temp files of writeSharedCacheFile; the gc
-// orphan sweep removes old ones of .bm25-v2 and .size.
-const sharedTmpInfix = ".tmp-"
-
-// writeSharedCacheFile writes value to cacheDir/name through a temp file of
-// its own and a rename. Writers with no exclusive lock use it (.bm25-v2,
-// .size, the provider verdict): each concurrent writer renames a complete
-// file. The file has mode 0600 under any umask: only the cache owner reads it,
-// and the owner can replace it. os.CreateTemp alone applies the umask.
-func writeSharedCacheFile(cacheDir, name, value string) error {
-	tmp, err := os.CreateTemp(cacheDir, name+sharedTmpInfix+"*")
-	if err != nil {
-		return err
-	}
-	_, writeErr := tmp.WriteString(value)
-	chmodErr := tmp.Chmod(0o600)
-	closeErr := tmp.Close()
-	err = errors.Join(writeErr, chmodErr, closeErr)
-	if err == nil {
-		err = os.Rename(tmp.Name(), filepath.Join(cacheDir, name))
-	}
-	if err != nil {
-		_ = os.Remove(tmp.Name())
-	}
-	return err
 }
 
 // readStateFile reads the cached state hash.
@@ -262,10 +117,10 @@ func deleteEmptyStateFiles(cacheDir string) {
 	removeCacheFile(cacheDir, emptyFile)
 }
 
-// deleteStateFiles removes .state, .head, and .empty with their temporary
-// files, so a failed indexing cycle checks the corpus again on the next search.
+// deleteStateFiles removes .state, .head, and .empty, so a failed indexing
+// cycle checks the corpus again on the next search.
 //
-// It keeps .git-committed-v1. That file describes the committed family still on
+// It keeps .git-committed. That file describes the committed family still on
 // disk: a failed build did not change that family, or recorded it right after
 // its publish. Without the file, the next commit rebuilds in full. It clears
 // .head, which is only a fallback.
@@ -273,17 +128,22 @@ func deleteStateFiles(cacheDir string) {
 	removeCacheFile(cacheDir, stateFile)
 	removeCacheFile(cacheDir, headFile)
 	deleteEmptyStateFiles(cacheDir)
-	// A stale .git-committed-v1 cannot give a wrong answer.
+	// A stale .git-committed cannot give a wrong answer.
 	// prepareNativeGitDelta compares it with the commit that the shard
 	// records and rejects a delta when the two differ.
 }
 
-// indexParallelism returns the number of parallel indexing workers.
-func indexParallelism() int {
-	return runtime.GOMAXPROCS(0)
-}
-
 // indexBuildOptions gives the Zoekt build options of every shard build.
+//
+// TODO(https://github.com/sourcegraph/zoekt/issues/1322): index.NewBuilder
+// makes a ShardBuilder to check these options, then drops it. Its two postings
+// builders (16 MiB each) do not go back to the pool of the Builder. So each
+// Builder allocates and clears 32 MiB that it never uses, and its first flush
+// allocates 32 MiB more. The issue gives a one-line fix. With it, a build of
+// one small file allocated 44.1 MiB in place of 83.6 MiB. It took 4.18 ms in
+// place of 6.34 ms (n=6, p=0.002). Seek makes a Builder for each build and
+// each delta. Update Zoekt when its main branch has the fix; Seek does not
+// fork it.
 func indexBuildOptions(indexDir string, parallelism int) index.Options {
 	// Keep the same content and ctags contract for every accepted document.
 	// Large-file controls can change only Builder scheduling and parallelism.
@@ -314,11 +174,6 @@ func indexBuildOptions(indexDir string, parallelism int) index.Options {
 		ShardMax:         shardMax,
 	}
 }
-
-// envCtagsCommand names the Universal Ctags command. Zoekt's builder reads
-// it too (index.Builder), so checkCtags sets it to the "ctags" fallback that it
-// finds.
-const envCtagsCommand = "CTAGS_COMMAND"
 
 // ctagsUnavailableError identifies a failure to locate an executable Ctags
 // command. An explicit command records its CTAGS_COMMAND value. The wrapped
@@ -427,7 +282,7 @@ func (g *gitNode) build(
 	preState string,
 	execution searchExecution,
 ) (peer bool, err error) {
-	unlock, acquired, err := store.lockBuild(ctx)
+	unlock, ctx, acquired, err := store.lockBuild(ctx, nil)
 	if err != nil {
 		return false, err
 	}
@@ -497,7 +352,7 @@ func (g *gitNode) buildLocked(
 	storeFingerprint := buildObjectStoreFingerprint(ctx, repoDir, cacheDir)
 	arrival, err := recheckMissingBlobs(ctx, repoDir, cacheDir, state.HeadSHA, in.vectors, storeFingerprint)
 	if err != nil {
-		return gitCorpusError(repoDir, indexDir, err)
+		return newCorpusError(corpusKindGit, repoDir, indexDir, err)
 	}
 	in.arrival = arrival
 	if gitBuildCurrent(in) {
@@ -536,14 +391,14 @@ func (g *gitNode) buildLocked(
 		snapshot, err = captureGitSnapshot(state.HeadSHA)
 		if err != nil {
 			deleteStateFiles(cacheDir)
-			return gitCorpusError(repoDir, indexDir, err)
+			return newCorpusError(corpusKindGit, repoDir, indexDir, err)
 		}
 	}
 	var lexicalErr error
 	var semanticErr error
 	semanticBuilt := false
-	semanticStaging := filepath.Join(buildDir, "semantic")
-	overlayStaging := filepath.Join(buildDir, "overlay")
+	semanticStaging := semanticStagingDirOf(buildDir)
+	overlayStaging := overlayStagingDirOf(buildDir)
 	overlayBuilt := false
 	var lexicalBuild func()
 	if build.committed {
@@ -616,7 +471,7 @@ func (g *gitNode) buildLocked(
 		// The commit disappeared after git status captured it: no build can
 		// read it, so the next search must build again.
 		deleteStateFiles(cacheDir)
-		return gitCorpusError(repoDir, indexDir, fmt.Errorf("captured Git commit %s is missing: %w", snapshot, buildErr))
+		return newCorpusError(corpusKindGit, repoDir, indexDir, fmt.Errorf("captured Git commit %s is missing: %w", snapshot, buildErr))
 	}
 	if lexicalErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -626,13 +481,11 @@ func (g *gitNode) buildLocked(
 			deleteStateFiles(cacheDir)
 		}
 		// The caller decides whether existing shards make a stale search safe.
-		return gitCorpusError(repoDir, indexDir, lexicalErr)
+		return newCorpusError(corpusKindGit, repoDir, indexDir, lexicalErr)
 	}
-	if semanticErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		semanticBuildFailed(execution.model, "Semantic index build failed; keeping lexical search", semanticErr)
+	if semanticErr != nil &&
+		!execution.semanticDegraded(ctx, repoDir, "Semantic index build failed; keeping lexical search", semanticErr) {
+		return ctx.Err()
 	}
 	// HEAD must still equal the captured value before publication. This check
 	// also covers an unborn snapshot that had no committed Builder work.
@@ -657,7 +510,7 @@ func (g *gitNode) buildLocked(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return gitCorpusError(repoDir, indexDir, err)
+			return newCorpusError(corpusKindGit, repoDir, indexDir, err)
 		}
 		if prebuilt != nil {
 			defer prebuilt.discard()
@@ -679,17 +532,14 @@ func (g *gitNode) buildLocked(
 		}
 	}()
 
-	pub, err := acquirePublishLock(ctx, cacheDir)
+	pub, _, err := corpusLock.waitExisting(ctx, cacheDir, lockExclusive)
 	if err != nil {
 		if errors.Is(err, errCorpusEvicted) {
 			return nil // corpus gc-evicted during build; next search rebuilds
 		}
 		return err
 	}
-	defer releaseLock(pub)
-	if _, sErr := os.Stat(indexDir); sErr != nil {
-		return nil // evicted; discard
-	}
+	defer pub.release()
 	if build.dropJoined {
 		// The old descriptor must not name a family while that family changes.
 		removeJoinedGeneration(cacheDir)
@@ -766,7 +616,8 @@ func (g *gitNode) buildLocked(
 	if hasDirty && prebuildErr != nil {
 		partial = prebuildErr
 	} else if hasDirty {
-		uncommittedErr := gitCorpusError(
+		uncommittedErr := newCorpusError(
+			corpusKindGit,
 			repoDir,
 			indexDir,
 			indexUncommitted(ctx, repoDir, store, state, preState, parallelism, prebuilt, delta),
@@ -814,7 +665,7 @@ func (g *gitNode) buildLocked(
 	}
 	if partial != nil {
 		// No state: the next search builds again and reads the kept files.
-		_ = os.Remove(filepath.Join(cacheDir, stateFile))
+		removeCacheFile(cacheDir, stateFile)
 		deleteEmptyStateFiles(cacheDir)
 	} else if err := writeStateFile(cacheDir, preState); err != nil {
 		deleteStateFiles(cacheDir)
@@ -870,7 +721,7 @@ func (g *gitNode) buildLocked(
 		}
 	}
 	if partial != nil {
-		return gitCorpusError(repoDir, indexDir, partial)
+		return newCorpusError(corpusKindGit, repoDir, indexDir, partial)
 	}
 	return nil
 }
@@ -1020,7 +871,7 @@ const maxCommittedDeltaShards = 64
 // repository and the prefix of its shards. It is not based on basename:
 // "uncommitted" is reserved for dirty-file shards.
 func fallbackGitRepositoryName(repoDir string) string {
-	return "git-" + hashParts("git_repository_name", canonicalCorpusPath(repoDir))
+	return "git-" + newCacheKey("seek-git-repository-name-v1").add(canonicalCorpusPath(repoDir)).hex(corpusHashBytes)
 }
 
 // fileContent carries one file's content from reader to consumer.
@@ -1150,7 +1001,7 @@ func readOneDirtyFile(ctx context.Context, repoDir, f string, out chan<- fileCon
 	// Fstat that os.ReadFile performs internally. readContent
 	// stops after its binary probe for a binary file, and keeps
 	// partial content only when the file shrank during the read.
-	fh, err := dirtyOpenFile(srcPath)
+	fh, err := dirtyOpenFile(ctx, srcPath)
 	if err != nil {
 		failed(err)
 		return
@@ -1336,11 +1187,7 @@ var (
 // the file type, the size and the cloud-only flag. As os.Lstat does, it tries
 // again after EINTR and puts the path in the error.
 func lstatWorkTreeFile(path string, st *unix.Stat_t) error {
-	err := unix.Lstat(path, st)
-	for errors.Is(err, unix.EINTR) {
-		err = unix.Lstat(path, st)
-	}
-	if err != nil {
+	if err := retryEINTR(func() error { return unix.Lstat(path, st) }); err != nil {
 		return &fs.PathError{Op: "lstat", Path: path, Err: err}
 	}
 	return nil
@@ -1355,18 +1202,18 @@ var errNotRegularFile = fmt.Errorf("not a regular file: %w", fs.ErrNotExist)
 // openWorkTreeFile opens a work-tree file that a stat found regular. The path
 // can change between the stat and the open, and the open of a FIFO with no
 // writer blocks, with the build lock held. So the open does not block and does
-// not follow a symlink, and the open file must still be regular.
-func openWorkTreeFile(path string) (*os.File, error) {
+// not follow a symlink, and the open file must still be regular. On Linux
+// another program can hold a write lease on the file (a Samba oplock, an NFS
+// delegation). The failed open starts the break of the lease, and the same open
+// works after it (leaseBreak). That wait has no time limit of its own, and the
+// first interrupt ends it.
+func openWorkTreeFile(ctx context.Context, path string) (*os.File, error) {
 	const flags = os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW
-	file, err := os.OpenFile(path, flags, 0)
-	// Linux: another process holds a write lease (a Samba oplock, an NFS
-	// delegation). The failed open starts the lease break, so the same open
-	// works after it, within the kernel's lease-break time (45 s by default).
-	deadline := time.Now().Add(time.Minute)
-	for wait := time.Millisecond; errors.Is(err, syscall.EWOULDBLOCK) && time.Now().Before(deadline); wait = min(2*wait, time.Second) {
-		time.Sleep(wait)
+	var file *os.File
+	err := leaseBreak.retry(ctx, path, func() (err error) {
 		file, err = os.OpenFile(path, flags, 0)
-	}
+		return err
+	})
 	switch {
 	case errors.Is(err, syscall.ELOOP):
 		// O_NOFOLLOW: the last component is now a symlink.
@@ -1472,7 +1319,7 @@ type uncommittedDelta struct {
 // uncommittedDeltaPossible returns the delta that the live uncommitted family
 // can take, or nil for a full rebuild. A delta needs:
 //   - a manifest of the cached state;
-//   - a family that matches .family-v1 (familyIntact);
+//   - a family that matches .family (familyIntact);
 //   - a contiguous family with at most maxUncommittedDeltaShards shards above
 //     the shard count of its last full build (any count when only kept files
 //     changed). With no such count in the manifest, the cap counts every
@@ -1484,7 +1331,7 @@ type uncommittedDelta struct {
 // A delta of removals only reads no file. The function writes nothing, so a
 // build can ask before the publish lock. The build lock keeps other builds
 // out, so the delta stays valid under the publish lock. A read repair can
-// still remove .family-v1 under the publish lock alone. Then familyIntact is
+// still remove .family under the publish lock alone. Then familyIntact is
 // stale, the build writes the manifest again, and the next damaged read
 // repairs once more.
 func uncommittedDeltaPossible(ctx context.Context, repoDir string, store corpusStore, cachedState string, familyIntact bool, files []string) *uncommittedDelta {
@@ -1497,7 +1344,7 @@ func uncommittedDeltaPossible(ctx context.Context, repoDir string, store corpusS
 		// The family lost a shard, has a damaged shard, or a move stopped part
 		// way. A manifest refresh with no change, or a delta, would record the
 		// rest as complete.
-		slog.Debug("Uncommitted family does not match its manifest; full rebuild", "index_dir", indexDir)
+		slog.Debug("Uncommitted family does not match its manifest; full rebuild", "path", indexDir)
 		return nil
 	}
 	existing := repositoryShardFiles(indexDir, repoUncommitted)
@@ -1509,7 +1356,7 @@ func uncommittedDeltaPossible(ctx context.Context, repoDir string, store corpusS
 	// dirty content can then never be found.
 	if !pathsAreContiguous(existing) {
 		slog.Warn("Uncommitted shard family has a numbering gap; rebuilding it in full",
-			"index_dir", indexDir)
+			"path", indexDir)
 		return nil
 	}
 	candidates := statUncommittedCandidates(repoDir, files)
@@ -1607,16 +1454,16 @@ func buildUncommittedStage(ctx context.Context, repoDir, indexDir string, state 
 	if err != nil {
 		return nil, err
 	}
-	readCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	stage := &uncommittedStage{dir: dir, failure: &dirtyFailure{keep: true, stop: cancel}, entries: entries}
+	read := newReadStop(ctx)
+	defer read.stop(nil)
+	stage := &uncommittedStage{dir: dir, failure: &dirtyFailure{keep: true, stop: read.stop}, entries: entries}
 	markers := make(map[string]int64)
-	fileCh := recordNameOnlyMarkers(streamDirtyFiles(readCtx, repoDir, state.Files, parallelism, stage.failure), markers)
-	_, err = indexDocuments(readCtx, dir, repoUncommitted, repoDir, fileCh, parallelism)
+	fileCh := recordNameOnlyMarkers(streamDirtyFiles(read.ctx, repoDir, state.Files, parallelism, stage.failure), markers)
+	_, err = indexDocuments(read.ctx, dir, repoUncommitted, repoDir, fileCh, parallelism)
 	for i := range entries {
 		entries[i].Marker = markers[entries[i].Name]
 	}
-	if readErr, ok := errors.AsType[*folderReadError](context.Cause(readCtx)); ok {
+	if readErr := read.err(); readErr != nil {
 		// EMFILE or ENFILE: the live family stays whole.
 		err = readErr
 	}
@@ -1749,10 +1596,10 @@ func readUncommittedCandidates(ctx context.Context, repoDir string, candidates [
 	for i, c := range candidates {
 		files[i] = c.Name
 	}
-	innerCtx, cancelInner := context.WithCancelCause(ctx)
-	defer cancelInner(nil)
-	failure := &dirtyFailure{keep: true, stop: cancelInner}
-	ch := streamDirtyFiles(innerCtx, repoDir, files, indexParallelism(), failure)
+	read := newReadStop(ctx)
+	defer read.stop(nil)
+	failure := &dirtyFailure{keep: true, stop: read.stop}
+	ch := streamDirtyFiles(read.ctx, repoDir, files, runtime.GOMAXPROCS(0), failure)
 	docs := make([]fileContent, 0, len(files))
 	var cumulative int64
 	exceeded := false
@@ -1770,10 +1617,10 @@ func readUncommittedCandidates(ctx context.Context, repoDir string, candidates [
 		cumulative += doc.weight
 		if cumulative >= indexWindow(ctx) {
 			exceeded = true
-			cancelInner(nil)
+			read.stop(nil)
 		}
 	}
-	if readErr, ok := errors.AsType[*folderReadError](context.Cause(innerCtx)); ok {
+	if readErr := read.err(); readErr != nil {
 		// EMFILE or ENFILE: no shard is written, the live family stays.
 		releaseFileContentWeights(docs)
 		return nil, nil, readErr

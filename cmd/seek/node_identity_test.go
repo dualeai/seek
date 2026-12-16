@@ -32,17 +32,15 @@ func TestNodeIdentityIgnoresTypedPath(t *testing.T) {
 
 	t.Run("letter case", func(t *testing.T) {
 		f := newGraphFixture(t)
+		writeFixtureFile(t, f.path("repoC/sub/s.txt"), "sub\n")
 		repo := f.GitRepo("repoC", "c.txt", marker+"\n")
 		upper := filepath.Join(filepath.Dir(repo), "REPOC")
-		writeFixtureFile(t, filepath.Join(repo, "sub", "s.txt"), "sub\n")
-		gitRunIn(t, repo, "add", "sub")
-		gitRunIn(t, repo, "commit", "-q", "-m", "sub")
 		setTestUserCache(t)
 		if _, err := os.Stat(upper); err != nil {
 			requireMissingOperand(t, upper)
 			return
 		}
-		assertNodeIdentityOnce(t, marker, repo, upper)
+		id := assertNodeIdentityOnce(t, marker, repo, upper)
 		// Operands of one node in two letter cases merge into one scope,
 		// in either order and with "." in the work tree.
 		for _, operands := range [][]string{
@@ -58,16 +56,16 @@ func TestNodeIdentityIgnoresTypedPath(t *testing.T) {
 		// The current directory typed in another case adds no corpus.
 		for _, dir := range []string{repo, upper} {
 			t.Chdir(dir)
-			if got := planIDOf(t, "."); got != planIDOf(t, repo) {
-				t.Fatalf("cwd %q: corpus ID %q, want %q", dir, got, planIDOf(t, repo))
+			if got := planIDOf(t, "."); got != id {
+				t.Fatalf("cwd %q: corpus ID %q, want %q", dir, got, id)
 			}
 		}
 	})
 }
 
 // assertNodeIdentityOnce checks that operands plan one corpus ID and that a
-// search of them prints marker once.
-func assertNodeIdentityOnce(t *testing.T, marker string, operands ...string) {
+// search of them prints marker once. It returns the corpus ID.
+func assertNodeIdentityOnce(t *testing.T, marker string, operands ...string) corpusID {
 	t.Helper()
 	id := planIDOf(t, operands[0])
 	for _, operand := range operands[1:] {
@@ -82,6 +80,7 @@ func assertNodeIdentityOnce(t *testing.T, marker string, operands ...string) {
 	if n := strings.Count(out, marker); n != 1 {
 		t.Fatalf("marker printed %d times, want 1:\n%s", n, out)
 	}
+	return id
 }
 
 // planIDOf returns the corpus ID of the one node that operand names.

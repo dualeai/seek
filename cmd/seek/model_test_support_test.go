@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -36,7 +34,7 @@ var processLateOn struct {
 // processProviderPin is the provider pin of the test process, read before any
 // test sets SEEK_PROVIDER. A test that pins another provider uses its own
 // model.
-var processProviderPin = os.Getenv(lateOnProviderEnv)
+var processProviderPin = os.Getenv(envProvider)
 
 // sharedLateOnModel starts the process model on first use, so a test run that
 // does not use the model does not pay its start.
@@ -46,24 +44,24 @@ var processProviderPin = os.Getenv(lateOnProviderEnv)
 // Without the error, the test would run that provider with no sign of it.
 //
 // The start builds the query encoder and then the index-build encoder, under a
-// context that no test cancels. The model keeps the error of its first encoder
-// build for its life (semanticRowEncoder). So a lazy build in a test whose
-// context ends would break the model for every later test. The query encoder
-// comes first, as in a search command, so the CPU sessions get the thread
-// counts of a search.
+// context that no test cancels. Each build reads the unpacked model in the
+// cache root of the test that starts the model, and a later test has another
+// cache root. The model keeps the error of its first encoder build for its
+// life (semanticRowEncoder). The query encoder comes first, as in a search
+// command, so the CPU sessions get the thread counts of a search.
 //
 // Only a started model stays. A start that fails returns its error, for
 // example in a test whose cache root is not usable. The next call starts
 // again, so one bad start does not fail every later test.
 //
-// The runtime and the compiled model files go to the cache root of the test
-// that starts the model. The model reads them only while it starts. A test
-// that lists or counts the files of its cache root uses its own model or no
-// model.
+// The runtime, the unpacked model, and the compiled model files go to the cache
+// root of the test that starts the model. The model reads them only while it
+// starts. A test that lists or counts the files of its cache root uses its own
+// model or no model.
 func sharedLateOnModel() (*lateOnModel, error) {
-	if pin := os.Getenv(lateOnProviderEnv); pin != processProviderPin {
+	if pin := os.Getenv(envProvider); pin != processProviderPin {
 		return nil, fmt.Errorf("%s is %q in this test and %q in the process: a test that pins a provider uses its own model",
-			lateOnProviderEnv, pin, processProviderPin)
+			envProvider, pin, processProviderPin)
 	}
 	processLateOn.mu.Lock()
 	defer processLateOn.mu.Unlock()
@@ -140,12 +138,12 @@ type observedScore struct {
 
 // observedModel passes every call to its model and records the call. Each
 // stage method counts the call and records its input before it does more, so
-// a test sees the input of a call that fails. Then the embed and score stages
-// run the hook of the stage if the test set one. A hook error that is not nil
-// is the result of the stage, and the model does not run. A hook can also act
-// during the call, for example edit a file, and return nil. The wrapper
-// changes no input and no result, so the inner model can be the real model
-// (sharedModel(t)) or a test model. Set the hooks before the search starts.
+// a test sees the input of a call that fails. Then the embed stage runs the
+// embed hook if the test set one. A hook error that is not nil is the result
+// of the stage, and the model does not run. The hook can also act during the
+// call, for example edit a file, and return nil. The wrapper changes no input
+// and no result, so the inner model can be the real model (sharedModel(t)) or
+// a test model. Set the hook before the search starts.
 //
 // Close counts the call and does nothing more, so the test controls the life
 // of the inner model. Each command closes its model at its end, and a test
@@ -156,7 +154,6 @@ type observedModel struct {
 	starts, prepares, embeds, scores, closes atomic.Int32
 
 	embed func(ctx context.Context, units []semanticUnit) error
-	score func(ctx context.Context, documents []rerankDocument) error
 
 	mu sync.Mutex
 	// queries holds the text of each prepared query. units holds a copy of
@@ -192,7 +189,7 @@ func (o *observedModel) PrepareSemanticQuery(ctx context.Context, query string) 
 // input. The text of a unit is a view of the file bytes, which the build holds
 // only while a model call reads them. The build clears both fields in the
 // rows that it keeps.
-func (o *observedModel) EmbedSemanticUnits(ctx context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
+func (o *observedModel) EmbedSemanticUnits(ctx context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
 	o.embeds.Add(1)
 	o.mu.Lock()
 	for _, unit := range units {
@@ -223,11 +220,6 @@ func (o *observedModel) ScoresWithSemanticQuery(
 		o.scored = append(o.scored, observedScore{document: document, score: float32(math.NaN())})
 	}
 	o.mu.Unlock()
-	if o.score != nil {
-		if err := o.score(ctx, documents); err != nil {
-			return nil, err
-		}
-	}
 	scores, err := o.semanticModel.ScoresWithSemanticQuery(ctx, prepared, documents)
 	if err == nil && len(scores) == len(documents) {
 		o.mu.Lock()
@@ -506,12 +498,11 @@ func printedFiles(output string) []string {
 func TestPrintedResultsReadsSearchOutput(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
-	repo := f.GitRepo("tree/repo", "README.md", "readme\n")
+	repo := f.path("tree/repo")
 	writeFixtureFile(t, filepath.Join(repo, "net", "retry file.go"), "package net\n// zqparse zqmark retry\n")
 	writeFixtureFile(t, filepath.Join(repo, "copy a.txt"), "zqparse zqmark copy\n")
 	writeFixtureFile(t, filepath.Join(repo, "copy b.txt"), "zqparse zqmark copy\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "parse")
+	f.GitRepo("tree/repo", "README.md", "readme\n") // commits the files above too
 	writeFixtureFile(t, filepath.Join(repo, "new file.go"), "package repo\n// zqparse zqmark new\n")
 	loose := f.path("tree/loose")
 	writeFixtureFile(t, filepath.Join(loose, "graph (v1).gv"), "digraph g {\n  // zqparse zqmark graph\n  a -> b\n}\n")
@@ -597,12 +588,9 @@ func seekRoot(ctx context.Context, tb testing.TB, newModel semanticModelFactory,
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		testLoggerMu.Lock()
 		defer testLoggerMu.Unlock()
-		logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
-		err := preRun(cmd, args)
-		slog.SetDefault(logger)
-		log.SetOutput(writer)
-		log.SetFlags(flags)
-		return err
+		restore := saveTestLogger()
+		defer restore()
+		return preRun(cmd, args)
 	}
 	root.SetArgs(splicePassthroughSeparator(args, root.Flags()))
 	return root.ExecuteContext(ctx)

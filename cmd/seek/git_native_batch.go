@@ -7,61 +7,34 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os/exec"
-	"sync"
 
 	"github.com/sourcegraph/zoekt/index"
 )
-
-// missingBlobWarned holds the repositories whose missing-blob warning this
-// command already wrote. The lexical and semantic builds read the same tree,
-// so one command warns once per repository.
-var missingBlobWarned sync.Map
 
 // nativeGitBatch is one ordered, buffered Git object session. Each request
 // group ends with an explicit flush. A full scan reuses one instance for its
 // tree stream. Delta preparation and content reads can use separate instances.
 // Methods are synchronous and are not safe for concurrent use.
 type nativeGitBatch struct {
-	ctx      context.Context
-	execCmd  *exec.Cmd
-	stdin    io.WriteCloser
-	writer   *bufio.Writer
-	reader   *bufio.Reader
-	stderr   boundedGitStderr
-	ids      []gitObjectID
-	finished bool
-	repoDir  string
-	missing  int
+	stream  *gitStream
+	writer  *bufio.Writer
+	ids     []gitObjectID
+	repoDir string
+	missing int
 }
 
 // startNativeGitBatch starts `git cat-file --batch-command --buffer` in
 // repoDir.
 func startNativeGitBatch(ctx context.Context, repoDir string) (*nativeGitBatch, error) {
-	cmd := newGitCommand(ctx, repoDir, "cat-file", "--batch-command", "--buffer")
-	stdin, err := cmd.StdinPipe()
+	stream, err := startGitStream(ctx, repoDir, "git cat-file --batch-command", true, "cat-file", "--batch-command", "--buffer")
 	if err != nil {
-		return nil, fmt.Errorf("open git cat-file --batch-command stdin: %w", err)
+		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("open git cat-file --batch-command stdout: %w", err)
-	}
-	batch := &nativeGitBatch{
-		ctx:     ctx,
-		execCmd: cmd,
-		stdin:   stdin,
-		writer:  bufio.NewWriterSize(stdin, 64*1024),
-		reader:  bufio.NewReaderSize(stdout, 64*1024),
+	return &nativeGitBatch{
+		stream:  stream,
+		writer:  bufio.NewWriterSize(stream.stdin, 64*1024),
 		repoDir: repoDir,
-	}
-	cmd.Stderr = &batch.stderr
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return nil, gitCommandError(ctx, "start git cat-file --batch-command", err, &batch.stderr)
-	}
-	return batch, nil
+	}, nil
 }
 
 // writeCommands writes while the caller reads replies. Git can fill its output
@@ -96,14 +69,11 @@ func (b *nativeGitBatch) writeCommands(verb string, ids []gitObjectID) <-chan er
 	return done
 }
 
-// abort stops the Git child and waits for it to end (abortNativeGitChild),
+// abort stops the Git child and waits for it to end (gitStream.abort),
 // unless the session already ended. Then it waits for the request writer. The
 // batch is already failing, so a writer error only goes to the debug log.
 func (b *nativeGitBatch) abort(writeDone <-chan error) {
-	if !b.finished {
-		abortNativeGitChild(b.execCmd, b.stdin)
-		b.finished = true
-	}
+	b.stream.abort()
 	if writeDone == nil {
 		return
 	}
@@ -126,16 +96,16 @@ func (b *nativeGitBatch) check(entries []gitTreeEntry) ([]gitBlobInfo, error) {
 	writeDone := b.writeCommands("info", b.ids)
 	infos := make([]gitBlobInfo, len(entries))
 	for i, entry := range entries {
-		header, err := readNativeGitBatchHeader(b.reader)
+		header, err := readNativeGitBatchHeader(b.stream.out)
 		if err != nil {
 			b.abort(writeDone)
-			if ctxErr := b.ctx.Err(); ctxErr != nil {
+			if ctxErr := b.stream.ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
 			return nil, fmt.Errorf("read git cat-file info reply %d: %w", i, err)
 		}
 		size, err := parseNativeGitBatchHeader(header, entry.oid, nil)
-		if errors.Is(err, errGitBlobMissing) && repoIsPartialClone(b.ctx, b.repoDir) {
+		if errors.Is(err, errGitBlobMissing) && repoIsPartialClone(b.stream.ctx, b.repoDir) {
 			b.missing++
 			infos[i] = gitBlobInfo{entry: entry, missing: true}
 			continue
@@ -148,7 +118,7 @@ func (b *nativeGitBatch) check(entries []gitTreeEntry) ([]gitBlobInfo, error) {
 	}
 	if err := <-writeDone; err != nil {
 		b.abort(nil)
-		if ctxErr := b.ctx.Err(); ctxErr != nil {
+		if ctxErr := b.stream.ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, fmt.Errorf("write git cat-file info requests: %w", err)
@@ -184,10 +154,10 @@ func (b *nativeGitBatch) read(infos []gitBlobInfo, consume func(fileContent) err
 			}
 			continue
 		}
-		header, err := readNativeGitBatchHeader(b.reader)
+		header, err := readNativeGitBatchHeader(b.stream.out)
 		if err != nil {
 			b.abort(writeDone)
-			if ctxErr := b.ctx.Err(); ctxErr != nil {
+			if ctxErr := b.stream.ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			return fmt.Errorf("read git cat-file contents reply %d: %w", replyIndex, err)
@@ -198,28 +168,28 @@ func (b *nativeGitBatch) read(infos []gitBlobInfo, consume func(fileContent) err
 			return err
 		}
 		weight := readWeight(info.size)
-		if err := readSemaphore.Acquire(b.ctx, weight); err != nil {
+		if err := readSemaphore.Acquire(b.stream.ctx, weight); err != nil {
 			b.abort(writeDone)
 			return err
 		}
-		content, binary, consumed, err := readContent(b.reader, info.size)
+		content, binary, consumed, err := readContent(b.stream.out, info.size)
 		if binary {
 			// The stream still carries the rest of the blob: drop it unread.
-			_, err = io.CopyN(io.Discard, b.reader, info.size-consumed)
+			_, err = io.CopyN(io.Discard, b.stream.out, info.size-consumed)
 		}
 		if err != nil {
 			readSemaphore.Release(weight)
 			b.abort(writeDone)
-			return nativeGitReadError(b.ctx, fmt.Sprintf("read Git blob %s body", info.entry.oid), err)
+			return nativeGitReadError(b.stream.ctx, fmt.Sprintf("read Git blob %s body", info.entry.oid), err)
 		}
-		delimiter, err := b.reader.ReadByte()
+		delimiter, err := b.stream.out.ReadByte()
 		if err != nil || delimiter != '\n' {
 			readSemaphore.Release(weight)
 			b.abort(writeDone)
 			if err == nil {
 				err = fmt.Errorf("got byte 0x%02x", delimiter)
 			}
-			return nativeGitReadError(b.ctx, fmt.Sprintf("read Git blob %s delimiter", info.entry.oid), err)
+			return nativeGitReadError(b.stream.ctx, fmt.Sprintf("read Git blob %s delimiter", info.entry.oid), err)
 		}
 		document := fileContent{name: info.entry.path, content: content, weight: weight}
 		if binary {
@@ -235,7 +205,7 @@ func (b *nativeGitBatch) read(infos []gitBlobInfo, consume func(fileContent) err
 	}
 	if err := <-writeDone; err != nil {
 		b.abort(nil)
-		if ctxErr := b.ctx.Err(); ctxErr != nil {
+		if ctxErr := b.stream.ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		return fmt.Errorf("write git cat-file contents requests: %w", err)
@@ -243,30 +213,22 @@ func (b *nativeGitBatch) read(infos []gitBlobInfo, consume func(fileContent) err
 	return nil
 }
 
-// close ends the session. It writes the missing-blob warning once per
-// repository and command.
+// closeQuietly ends the session (gitStream.finish) and writes no missing-blob
+// warning. A size estimate and a recheck of recorded blobs use it: the build
+// writes the warning, with the count of the blobs that it reads.
+func (b *nativeGitBatch) closeQuietly() error { return b.stream.finish() }
+
+// close ends the session (gitStream.finish). It writes the missing-blob
+// warning once per repository and command.
 func (b *nativeGitBatch) close() error {
-	if b.finished {
+	if b.stream.done {
 		return nil
 	}
-	b.finished = true
-	if b.missing > 0 {
-		if _, warned := missingBlobWarned.LoadOrStore(b.repoDir, struct{}{}); !warned {
-			slog.Warn("Git objects are missing locally; their files are searchable by name only",
-				"repo", b.repoDir, "files", b.missing)
-		}
+	// The lexical and semantic builds read the same tree, so one command
+	// warns once per repository.
+	if b.missing > 0 && warnOnce(b.stream.ctx, "missing blobs", b.repoDir) {
+		slog.Warn("Git objects are missing locally; their files are searchable by name only",
+			"root", b.repoDir, "files", b.missing)
 	}
-	closeErr := b.stdin.Close()
-	eofErr := readExactEOF(b.reader)
-	waitErr := gitCommandError(b.ctx, "git cat-file --batch-command", b.execCmd.Wait(), &b.stderr)
-	if waitErr != nil {
-		return waitErr
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close git cat-file --batch-command input: %w", closeErr)
-	}
-	if eofErr != nil {
-		return nativeGitReadError(b.ctx, "finish git cat-file --batch-command output", eofErr)
-	}
-	return nil
+	return b.stream.finish()
 }

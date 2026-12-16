@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -358,17 +357,10 @@ func TestBM25ShardCountsIgnoreTombstones(t *testing.T) {
 		t.Fatal(err)
 	}
 	recordPath := filepath.Join(plans[0].cacheDir, bm25StatsFile)
+	// The search reads the record with this reader, so a record that it
+	// refuses reads as empty here too.
 	read := func() map[string]shardLengthStats {
-		t.Helper()
-		data, err := os.ReadFile(recordPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var shards map[string]shardLengthStats
-		if err := json.Unmarshal(data, &shards); err != nil {
-			t.Fatal(err)
-		}
-		return shards
+		return readShardStatsRecord(plans[0].indexDir).shards
 	}
 	search()
 	before := read()
@@ -394,17 +386,20 @@ func TestBM25ShardCountsIgnoreTombstones(t *testing.T) {
 		t.Fatalf("shard %s: counts %+v after the tombstone, want %+v", tombstoned, got, want)
 	}
 	// Another shard file with the same name and size: the search lists the
-	// shard again when the record gives a bogus count with another inode.
-	bogus := after
-	entry := bogus[tombstoned]
+	// shard again when the record gives a bogus count with another inode. The
+	// record writer of the search writes the bogus entry.
+	record := readShardStatsRecord(plans[0].indexDir)
+	entry := record.shards[tombstoned]
 	entry.Content, entry.Ino = 1, entry.Ino+1
-	bogus[tombstoned] = entry
-	data, err := json.Marshal(bogus)
+	record.shards[tombstoned] = entry
+	record.changed = true
+	live, err := familyShardNames(plans[0].indexDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(recordPath, data, 0o644); err != nil {
-		t.Fatal(err)
+	record.save(live)
+	if got := read()[tombstoned]; got.Content != 1 {
+		t.Fatalf("the bogus entry did not reach the record: %+v", got)
 	}
 	search()
 	if again := read()[tombstoned]; again.Content != want.Content {

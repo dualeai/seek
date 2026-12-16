@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,6 +25,16 @@ func searchHeaders(t *testing.T, query string, operands ...string) (string, []st
 		headers = append(headers, result.path)
 	}
 	return out, headers
+}
+
+// newDisplayOperands gives the display operands that the operand resolver
+// gives for operands, as a search does. Each operand must resolve.
+func newDisplayOperands(operands []string) displayOperands {
+	seeds, err := resolveOperands(context.Background(), operands)
+	if err != nil {
+		panic(err)
+	}
+	return seeds.display
 }
 
 // TestRunFileFilterIsSearchRootRelative searches a folder with a Git child
@@ -77,10 +88,8 @@ func TestSemanticFileFilterIsSearchRootRelative(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
 	for _, name := range []string{"gitA", "gitB"} {
-		repo := f.GitRepo("multi/"+name, "README.md", "readme\n")
-		writeFixtureFile(t, filepath.Join(repo, "net/retry.go"), "package net\n// backs off between tries\n")
-		gitRunIn(t, repo, "add", ".")
-		gitRunIn(t, repo, "commit", "-q", "-m", "retry")
+		writeFixtureFile(t, f.path("multi/"+name+"/net/retry.go"), "package net\n// backs off between tries\n")
+		f.GitRepo("multi/"+name, "README.md", "readme\n")
 	}
 	setTestUserCache(t)
 	t.Chdir(f.path("multi"))

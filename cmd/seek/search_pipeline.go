@@ -18,7 +18,6 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 )
 
 // The one search pipeline moves three stage types between its stages. A
@@ -37,8 +36,7 @@ import (
 // per token. delta is the p99.9 of (model MeanMaxSim - fine MeanMaxSim) over
 // 18,856 window rows of a Kubernetes checkout. Each row had a model MeanMaxSim
 // of at least 0.55. The gap had a p50 of 0.008, a p99 of 0.069 and a maximum
-// of 0.149. A per-token coarse radius kept every Kubernetes file (delta p99
-// 0.445), so it is not the rule.
+// of 0.149.
 //
 // The measurement of pipelineTauFile gives a larger p99.9, 0.1413. It used
 // the 3,906 rows of both corpora with a model lift of at least 0.15. But at
@@ -112,24 +110,6 @@ const semanticRetrievalRadius = pipelineTauFile - semanticRetrievalDelta
 func semanticRetrievalFloor(emptyScore float32, tokens int) float32 {
 	return emptyScore + semanticRetrievalRadius*float32(tokens)
 }
-
-// semanticUSearchDeepenSimilarity is the coarse similarity down to which
-// USearch keeps returning keys for a token: an approximation parameter, not a
-// count. In a shard that does not saturate, only keys at or above it are
-// candidates. A measurement on a Kubernetes checkout used 20 queries and the
-// radius of an earlier rule (a fine MeanMaxSim of 0.4842 per token). At 0.6,
-// USearch kept a median 0.998 (min 0.985) of the files that an exact fine scan
-// finds within the radius. It also kept the exact top 20 in every query. 0.7
-// reached the recall target (top-20 overlap of at least 0.95) only at its
-// limit, and 0.8 kept half. That measurement read a 127^2 scale, 4.5 % below
-// the cosine (an effective cosine of about 0.627). The bound applies to
-// USearch's cosine of the int8 codes. For keys at a cosine of 0.5 or more, it
-// differs from the f32 cosine by a mean under 0.001 and by at most 0.012. So
-// the bound keeps a few more rows than measured. On the same checkout in
-// October 2026, descriptions of 1 to 51 words with no filter gave all 1,347,164
-// rows to the fine scan. 373 of the 379 shards saturated, and the 6 smallest (4
-// to 598 rows) gave all their rows. So the bound changed no result for them.
-var semanticUSearchDeepenSimilarity float32 = 0.6
 
 // nodeHit is one file of one node: the unit of merge, duplicate collapse,
 // model scoring, and acceptance. Its identity includes the node: the dedup
@@ -266,8 +246,21 @@ func mergeNodeHits(hits []nodeHit) []nodeHit {
 // returns 2,819 to 31,238 files of a Kubernetes checkout for a description. A
 // name-only file (a binary file, a macOS dataless file, a missing blob) has no
 // model text. It enters only as a strict all-word match, and the model never
-// scores it.
+// scores it. A hit is about 600 bytes. With no name-only file, scored is hits
+// itself, and the function copies no hit. So the caller must change neither
+// slice.
 func candidateFiles(hits []nodeHit) (scored []nodeHit, nameOnly []nodeHit) {
+	names := 0
+	for index := range hits {
+		if hits[index].nameOnly {
+			names++
+		}
+	}
+	if names == 0 {
+		return hits, nil
+	}
+	scored = make([]nodeHit, 0, len(hits)-names)
+	nameOnly = make([]nodeHit, 0, names)
 	for _, hit := range hits {
 		if hit.nameOnly {
 			nameOnly = append(nameOnly, hit)
@@ -389,15 +382,19 @@ type openedNode struct {
 	// repair collects the repairs that the read asks for; openNode runs them
 	// after the read releases its lock.
 	repair *nodeRepair
+	// warm is the read that a folder preparation opened and found covered
+	// (semanticDemand.ready): the node read takes it over. nil: the read
+	// opens its own.
+	warm *warmNodeRead
 }
 
 // nodeRepair is a repair that a node read asks for. A read holds the node's
 // read lock, and a repair takes the publish lock, which waits for every
 // reader: so the read only records it.
 type nodeRepair struct {
-	// vectors records that a read found vector data that no shard repair
-	// fixes. That data is rows that still do not match their shard copy
-	// after the shard repair, or a graph shard that fails its hash.
+	// vectors records that a read found rows that still do not match their
+	// shard copy after the shard repair. No shard repair fixes that vector
+	// data.
 	vectors atomic.Bool
 }
 
@@ -410,8 +407,9 @@ type nodeRepair struct {
 // more. A second failure returns. A read that sees the tree
 // change opens the node once more from a new capture. When a read records
 // vector damage (nodeRepair), openNode removes the node's vector generations
-// after the read (removeDamagedVectors). Every prepare path of a search goes
-// through openNode.
+// after the read (removeDamagedVectors). A folder preparation can leave the
+// read of its vectors check in openedNode.warm; openNode closes what the read
+// did not take over. Every prepare path of a search goes through openNode.
 func openNode(
 	ctx context.Context,
 	plan node,
@@ -421,9 +419,8 @@ func openNode(
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			// The first read saw damage or a tree change: read the tree
-			// again.
-			plan.gitState.invalidate()
-			plan.folder.invalidate()
+			// again. The change is known here, so its error is not needed.
+			_ = treeChanged(plan)
 		}
 		opened, err := prepareNode(ctx, plan, execution)
 		if err != nil {
@@ -431,6 +428,10 @@ func openNode(
 		}
 		opened.attempt, opened.repair = attempt, &nodeRepair{}
 		err = read(opened)
+		// The read closed a warm read that it took over. This closes the rest
+		// (a generation that the read did not adopt) before a repair takes the
+		// publish lock.
+		opened.warm.close()
 		if opened.repair.vectors.Load() {
 			removeDamagedVectors(ctx, plan)
 		}
@@ -442,7 +443,7 @@ func openNode(
 				// family or a complete folder family. Keep current shards until
 				// publication.
 				removeDamagedFamilyManifest(ctx, plan, err)
-				slog.Warn("Index damage detected; rebuilding the corpus", "root", plan.root, "error", err)
+				slog.Warn("Index damage detected; rebuilding the corpus", "root", plan.displayRoot, "error", err)
 			}
 			continue
 		case retry:
@@ -462,36 +463,31 @@ func openNode(
 // removeDamagedVectors removes the node's vector generations, so the next
 // preparation builds them again. The shard repair rebuilds only the Zoekt
 // family. The open check of a generation trusts rows that its build recorded.
-// So without this removal, damaged rows give the same mismatch on every
-// search. The open check does not read the graph shards either. So the next
-// bind would serve a damaged graph shard again, and each search would hash it
-// and fall back to the exact vectors. The windows of the removed generations
-// go to the unit store first. The rebuild copies every window whose file and
-// content still match. It embeds only the damaged rows again, because their
-// content does not match. The rebuild also builds the graphs again from the
-// rows. The removal takes the publish lock, as removeDamagedFamilyManifest
-// does. It also takes the node's build lock with no wait. A peer build can
-// still link graph files of these generations, so the removal skips while one
-// runs. That build's rows are good, because it does not copy the damaged rows:
-// their content does not match. It also hashes a graph shard whose recorded
-// check fails, and links it only when the hash matches.
+// So without this removal, damaged rows give the same mismatch on every search.
+// The windows of the removed generations go to the unit store first. The
+// rebuild copies every window whose file and content still match. It embeds
+// only the damaged rows again, because their content does not match. The
+// removal takes the publish lock, as removeDamagedFamilyManifest does. It also
+// takes the node's build lock with no wait, and skips while a build runs. That
+// build reads these generations for reuse. Its rows are good, because it does
+// not copy the damaged rows: their content does not match.
 func removeDamagedVectors(ctx context.Context, plan node) {
-	build, ok, err := tryBuildLock(plan.cacheDir)
+	build, ok, err := buildLock.try(plan.cacheDir, lockExclusive)
 	if err != nil || !ok {
-		slog.Debug("Kept the damaged vector index", "root", plan.root, "cause", "a build runs", "error", err)
+		slog.Debug("Kept the damaged vector index", "root", plan.displayRoot, "reason", "a build runs", "error", err)
 		return
 	}
-	defer releaseLock(build)
-	lock, err := acquirePublishLock(ctx, plan.cacheDir)
+	defer build.release()
+	pub, _, err := corpusLock.waitExisting(build.held(ctx), plan.cacheDir, lockExclusive)
 	if err != nil {
-		slog.Debug("Kept the damaged vector index", "root", plan.root, "error", err)
+		slog.Debug("Kept the damaged vector index", "root", plan.displayRoot, "error", err)
 		return
 	}
-	defer releaseLock(lock)
+	defer pub.release()
 	removeJoinedGeneration(plan.cacheDir)
 	archiveSupersededUnits(plan.indexDir)
 	removeSemanticGenerationsExcept(plan.indexDir)
-	slog.Warn("Vector index damage detected; rebuilding the vectors", "root", plan.root)
+	slog.Warn("Vector index damage detected; rebuilding the vectors", "root", plan.displayRoot)
 }
 
 // removeDamagedFamilyManifest removes the family manifest that a damaged read
@@ -505,35 +501,37 @@ func removeDamagedFamilyManifest(ctx context.Context, plan node, err error) {
 	if !ok || damage.manifest == nil {
 		return
 	}
-	lock, err := acquirePublishLock(ctx, plan.cacheDir)
+	pub, _, err := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 	if err != nil {
-		slog.Debug("Kept the family manifest of the damaged index", "root", plan.root, "error", err)
+		slog.Debug("Kept the family manifest of the damaged index", "root", plan.displayRoot, "error", err)
 		return
 	}
-	defer releaseLock(lock)
-	// A publish writes a new file and renames it; the time also covers a
-	// reused inode.
+	defer pub.release()
+	// A publish writes a new file and renames it; the stamp (fileStamp) also
+	// covers a reused inode.
 	current, err := os.Stat(filepath.Join(plan.indexDir, familyManifestFile))
-	if err == nil && os.SameFile(current, damage.manifest) && current.ModTime().Equal(damage.manifest.ModTime()) {
+	if err == nil && current.Size() == damage.manifest.Size() && fileStampOf(current) == fileStampOf(damage.manifest) {
 		removeFamilyManifest(plan.indexDir)
 	}
 }
 
-// nodePreparations counts prepareNode calls; tests read it to see one
-// preparation per node per command.
-var nodePreparations atomic.Int64
+// preparingNodeLine is the debug line that prepareNode writes before each
+// prepare of a node kind. A command prepares a node once, and once more after a
+// repair or a tree change. So the count of these lines shows a duplicate
+// preparation.
+const preparingNodeLine = "Preparing the node"
 
 // prepareNode makes the index of one node current through its kind
-// (nodeKind.prepare) and counts the preparation.
+// (nodeKind.prepare). It writes preparingNodeLine first.
 func prepareNode(
 	ctx context.Context,
 	plan node,
 	execution searchExecution,
 ) (openedNode, error) {
-	nodePreparations.Add(1)
 	if plan.behavior == nil {
 		return openedNode{}, fmt.Errorf("%w: the %s node %s has no kind behavior", errInvariant, plan.kind, plan.root)
 	}
+	slog.Debug(preparingNodeLine, "root", plan.displayRoot)
 	return plan.behavior.prepare(ctx, plan, execution)
 }
 
@@ -580,18 +578,11 @@ type nodeOpenError struct {
 
 func (e *nodeOpenError) Error() string { return e.err.Error() }
 
-// asNodeFailure marks err as a failure of one node. A cancellation and
-// an environment failure (environmentFailure) stay as they are and end the
-// command.
+// asNodeFailure marks err as a failure of one node. An error that ends the
+// command (commandStop) returns as the error that ends it.
 func asNodeFailure(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return err
-	}
-	if interruptedChild(err) {
-		return context.Canceled
-	}
-	if environmentFailure(err) {
-		return err
+	if stop := commandStop(ctx, err); stop != nil {
+		return stop
 	}
 	return &nodeOpenError{err: err}
 }
@@ -610,6 +601,39 @@ func environmentFailure(err error) bool {
 		return true
 	}
 	return outOfFileDescriptors(err) || errors.Is(err, errInvariant)
+}
+
+// canceled reports a command that a cancel ends: its context ended, or a
+// terminal signal stopped a Git child (interruptedChild). Such a node writes
+// no warning.
+func canceled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || interruptedChild(err)
+}
+
+// commandStop returns the error that ends the command, or nil when err fails
+// one node. A cancel gives the context error (context.Canceled for a stopped
+// child); an environment failure (environmentFailure) gives err.
+func commandStop(ctx context.Context, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case interruptedChild(err):
+		return context.Canceled
+	case environmentFailure(err):
+		return err
+	}
+	return nil
+}
+
+// servesStale reports whether a node whose update failed with err serves its
+// published shards. When shards exist, it writes the stale-index warning of
+// err (reportStaleIndexWarning). With no shard, the error fails the node.
+func (store corpusStore) servesStale(err error) bool {
+	if !shardsExist(store.indexDir) {
+		return false
+	}
+	reportStaleIndexWarning(err)
+	return true
 }
 
 // outOfFileDescriptors reports EMFILE or ENFILE: the process or the system
@@ -638,31 +662,6 @@ func interruptedChild(err error) bool {
 		return true
 	}
 	return false
-}
-
-// buildWindowBytes is the read budget that running node builds take: two
-// maximum-weight documents stay free. Each build takes the two windows of its
-// command (the lexical and the semantic consumer). So the builds of every
-// command in the process keep the deadlock proof. The preparation of a ready
-// node and every search take none.
-var (
-	buildWindowBytes = max(readBudgetBytes-2*maxReadWeightBytes, 1)
-	buildWindows     = semaphore.NewWeighted(buildWindowBytes)
-)
-
-// acquireBuildSlot waits for one build slot and returns its release. A build
-// takes the slot before its build lock.
-func acquireBuildSlot(ctx context.Context) (func(), error) {
-	// A slot wait under a read lock could wait forever, as a build lock wait
-	// could.
-	if err := checkLockOrder(ctx); err != nil {
-		return nil, err
-	}
-	weight := min(max(2*indexWindow(ctx), 1), buildWindowBytes)
-	if err := buildWindows.Acquire(ctx, weight); err != nil {
-		return nil, err
-	}
-	return func() { buildWindows.Release(weight) }, nil
 }
 
 // searchNodes runs every node of the graph at the same time: search opens one
@@ -715,7 +714,7 @@ func searchNodes[T any](
 		}
 		// Wait or the ctx.Err() check returned every other error.
 		if failure, ok := errors.AsType[*nodeOpenError](outcome.err); ok {
-			warnSkippedNode(ctx, outcome.plan.displayRoot, failure.err)
+			warnSkippedNode(ctx, outcome.plan.root, outcome.plan.displayRoot, failure.err)
 			continue
 		}
 		if len(outcome.dirty) > 0 {
@@ -726,48 +725,63 @@ func searchNodes[T any](
 	return all, dirtyByCorpus, nil
 }
 
-// warnSkippedNode writes the one warning of a node that the search skips. A
-// cancellation is silent.
-func warnSkippedNode(ctx context.Context, root string, err error) {
-	if ctx.Err() != nil || interruptedChild(err) {
-		slog.Debug("search node failed after cancellation", "root", root, "error", err)
+// warnSkippedNode writes the one warning of a node that the search skips. node
+// is the root of the node, the key of the one warning. Two file nodes of one
+// folder share their display root, but each gets its warning. root is the
+// display root. A cancellation is silent.
+func warnSkippedNode(ctx context.Context, node, root string, err error) {
+	if canceled(ctx, err) {
+		slog.Debug("Search node failed after a cancel", "root", root, "error", err)
 		return
 	}
-	if warned, ok := ctx.Value(skippedNodesKey{}).(*skippedNodes); ok && !warned.first(root) {
+	if !warnOnce(ctx, "skipped node", node) {
 		return
 	}
 	cause := strings.ReplaceAll(strings.TrimPrefix(formatCLIError(err), "seek: "), "\n", "; ")
 	slog.Warn("Skipped a search node; its results are missing", "root", root, "cause", cause)
 }
 
-// skippedNodes holds the roots that one command already warned about. The
-// operand resolver, the walks, and the node search can meet one failed node,
-// and it gets one warning. The registry keys each root by its file identity,
-// so two spellings of one directory are one root.
-type skippedNodes struct {
-	mu    sync.Mutex
-	roots map[string]struct{}
+// commandWarnings holds the warnings that one command already wrote, by kind
+// and by the file identity of a root. So two spellings of one folder are one
+// key. The operand resolver, the walks, the node search, and the lexical and
+// semantic builds can meet one failure, and it gets one warning.
+//
+// Per-command facts live in context values that the command sets before any
+// node goroutine starts. Per-process pure facts are sync.OnceValue(s) or
+// commandMemo. A model fact belongs to the model value.
+type commandWarnings struct {
+	mu   sync.Mutex
+	seen map[[2]string]struct{}
 }
 
-type skippedNodesKey struct{}
+type commandWarningsKey struct{}
 
-// withSkippedNodes gives the command's context its warning registry.
-func withSkippedNodes(ctx context.Context) context.Context {
-	return context.WithValue(ctx, skippedNodesKey{}, &skippedNodes{roots: make(map[string]struct{})})
+// withCommandWarnings gives the command's context its warning registry.
+func withCommandWarnings(ctx context.Context) context.Context {
+	return context.WithValue(ctx, commandWarningsKey{}, &commandWarnings{seen: make(map[[2]string]struct{})})
 }
 
-// first records root and reports whether it is new.
-func (nodes *skippedNodes) first(root string) bool {
+// warnOnce reports whether this command has not yet warned for kind and
+// root, and records it. Every search sets the registry (searchGraph). A
+// context with no registry is a Seek defect, and its warnings can repeat. So
+// warnOnce then writes a warning with errInvariant and reports true: the
+// warning of the caller still shows.
+func warnOnce(ctx context.Context, kind, root string) bool {
+	warnings, ok := ctx.Value(commandWarningsKey{}).(*commandWarnings)
+	if !ok {
+		slog.Warn("A warning has no command registry, so it can repeat", "kind", kind, "root", root, "error", errInvariant)
+		return true
+	}
 	key := canonicalCorpusPath(root)
 	if identity, err := filesystemIdentity(key); err == nil {
 		key = identity
 	}
-	nodes.mu.Lock()
-	defer nodes.mu.Unlock()
-	if _, seen := nodes.roots[key]; seen {
+	warnings.mu.Lock()
+	defer warnings.mu.Unlock()
+	if _, seen := warnings.seen[[2]string{kind, key}]; seen {
 		return false
 	}
-	nodes.roots[key] = struct{}{}
+	warnings.seen[[2]string{kind, key}] = struct{}{}
 	return true
 }
 
@@ -877,13 +891,21 @@ func retrieveNode(ctx context.Context, plan node, qp queryPlan, config searchCon
 
 // readNodeEvidence reads one opened node for a model query. Under the node's
 // read lock it runs the strict search, the name-only count, and semantic
-// retrieval on the bound generation and the overlay. It then reads the
-// relaxed lexical rank of each semantic file, and the text of each semantic
-// file from the shards (readSemanticEvidence).
+// retrieval on the bound generation and the overlay. It then reads the relaxed
+// lexical rank of each semantic file, and the text of each semantic file from
+// the shards (readSemanticEvidence). A folder preparation can hand over the
+// read of its warm check (warmNodeRead). Then the read uses that lock, those
+// shards, that selection, and that generation.
 func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config searchConfig, execution searchExecution, nameOnlyFiles *int64) ([]nodeHit, error) {
 	plan := node.plan
-	read, ctx, err := openNodeRead(ctx, plan, node.dirty)
-	if err != nil {
+	warm := node.warm
+	var read *nodeRead
+	var err error
+	if warm != nil {
+		// The preparation holds the read lock and the loaded shards: this read
+		// takes them over.
+		read, ctx = warm.read, warm.read.hold.held(ctx)
+	} else if read, ctx, err = openNodeRead(ctx, plan, node.dirty); err != nil {
 		return nil, err
 	}
 	defer read.close()
@@ -899,7 +921,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	case node.indexState == corpusStale:
 		// The build failed or a peer builds: the prior index holds no
 		// captured state, so no bound vectors either.
-		slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", "the index is not current")
+		slog.Debug("Vectors unavailable", "root", plan.displayRoot, "reason", "the index is not current")
 	case node.version != nil:
 		state, source, ok = node.version()
 	}
@@ -910,7 +932,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 		// The tree changed again after the retry's capture, as a file
 		// written on each save does. The node serves its text with no
 		// vectors, as a stale index does.
-		slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", "the tree changed again")
+		slog.Debug("Vectors unavailable", "root", plan.displayRoot, "reason", "the tree changed again")
 		ok = false
 	}
 	if ok {
@@ -920,20 +942,14 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 			overlaySource = semanticOverlaySource(state)
 		}
 		if plan.joinedGenerationsMatch(state, source, overlaySource) {
-			if source != "" {
+			switch {
+			case warm != nil:
+				generation = warm.generation
+			case source != "":
 				generation, err = plan.openJoinedSemanticGeneration(source)
 			}
-			if generation != nil {
-				// The descriptor removal alone gives no new graph: the next
-				// bind would serve the same file.
-				clearDescriptor := generation.onUSearchDamage
-				generation.onUSearchDamage = func() {
-					clearDescriptor()
-					node.repair.vectors.Store(true)
-				}
-			}
 			if err == nil && overlaySource != "" {
-				overlay, err = openSemanticGenerationForSearch(semanticGenerationDir(plan.indexDir, overlaySource), overlaySource)
+				overlay, err = openSemanticGeneration(semanticGenerationDir(plan.indexDir, overlaySource), overlaySource)
 				if err != nil {
 					// Damage clears the descriptor, as for the base, so the
 					// next build repairs the overlay.
@@ -944,7 +960,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 			err = errors.New("no bound generation")
 		}
 		if err != nil {
-			slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", err)
+			slog.Debug("Vectors unavailable", "root", plan.displayRoot, "error", err)
 			if generation != nil {
 				_ = generation.Close()
 			}
@@ -958,9 +974,36 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 		defer func() { _ = overlay.Close() }()
 	}
 	// Under the lock: the file sets read the shards that the search reads.
-	qp, err = nodeHeaderQuery(ctx, read, qp, execution.operands)
-	if err != nil {
-		return nil, err
+	// selected is the read's selection when it is known now.
+	var selected map[string]struct{}
+	if warm != nil {
+		// The check computed both under this lock hold, so no publish changed
+		// the family since.
+		qp, selected = warm.qp, warm.selected
+	} else {
+		if qp, err = nodeHeaderQuery(ctx, read, qp, execution.operands); err != nil {
+			return nil, err
+		}
+		if generation != nil && generation.manifest.Partial {
+			// A partial generation gives the hits of a full one only when it
+			// holds every file that the read selects (covers). The scan score
+			// reads only the query and the row. A file has the same rows in the
+			// same relative order in both. The strict files are selected files
+			// too, so their content IDs and name-only marks come from the same
+			// rows. A peer can replace the generation between the preparation
+			// and this read. On a miss the read closes the generation, not only
+			// its scan: a kept generation would mark an uncovered strict file
+			// as name-only (nodeEvidenceHits). The node then gives its text, as
+			// a stale index does. No read scans a part of the selected rows.
+			if selected, err = nodeRowSelection(ctx, read, qp); err != nil {
+				return nil, err
+			}
+			if !covers(generation.coveredFiles(), selected) {
+				slog.Debug("Vectors unavailable", "root", plan.displayRoot, "reason", "the vectors do not hold every selected file")
+				_ = generation.Close()
+				generation = nil
+			}
+		}
 	}
 
 	modelConfig := rerankModelSearchConfig(config)
@@ -977,18 +1020,20 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 		*nameOnlyFiles = countNameOnlyFiles(groupCtx, read, qp.strict)
 		return nil
 	})
-	// Both scans select their rows with one file-name query.
+	// Both scans select their rows with one file-name query, unless the
+	// selection is known already.
 	selection := sync.OnceValues(func() (map[string]struct{}, error) {
+		if selected != nil {
+			return selected, nil
+		}
 		return nodeRowSelection(groupCtx, read, qp)
 	})
 	if generation != nil {
 		group.Go(func() error {
 			hits, scanErr := scanNode(groupCtx, node, qp, generation, execution, selection)
-			if scanErr != nil && groupCtx.Err() == nil {
-				// The model failed: the node gives its lexical hits, and the
-				// model stages fall back to strict order.
-				slog.Debug("vectors unavailable", "root", plan.displayRoot, "cause", scanErr)
-				execution.model.recordFault(scanErr)
+			// The model failed: the node gives its lexical hits, and the
+			// model stages fall back to strict order.
+			if scanErr != nil && execution.semanticDegraded(groupCtx, plan.displayRoot, "Vectors unavailable", scanErr) {
 				return nil
 			}
 			semanticHits = hits
@@ -999,9 +1044,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	if overlay != nil && len(overlay.rows) > 0 {
 		group.Go(func() error {
 			hits, scanErr := scanOverlay(groupCtx, qp, overlay, execution, selection)
-			if scanErr != nil && groupCtx.Err() == nil {
-				slog.Debug("overlay vectors unavailable", "root", plan.displayRoot, "cause", scanErr)
-				execution.model.recordFault(scanErr)
+			if scanErr != nil && execution.semanticDegraded(groupCtx, plan.displayRoot, "Overlay vectors unavailable", scanErr) {
 				return nil
 			}
 			overlayHits = hits
@@ -1027,8 +1070,9 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	for _, result := range strict {
 		strictPaths[result.file.FileName] = struct{}{}
 	}
-	pending := make(map[string]struct{}, len(semanticFiles)+len(overlayFiles))
-	for _, candidate := range slices.Concat(semanticFiles, overlayFiles) {
+	candidates := slices.Concat(semanticFiles, overlayFiles)
+	pending := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
 		if _, ok := strictPaths[candidate.unit.path]; !ok {
 			pending[candidate.unit.path] = struct{}{}
 		}
@@ -1062,8 +1106,7 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	// read gives an overlay file its work-tree copy.
 	tail.Go(func() error {
 		var err error
-		evidence, err = readSemanticEvidence(tailCtx, read, node, slices.Concat(semanticFiles, overlayFiles),
-			max(config.opts.NumContextLines, searchContextLines))
+		evidence, err = readSemanticEvidence(tailCtx, read, node, candidates, max(config.opts.NumContextLines, searchContextLines))
 		return err
 	})
 	if err := tail.Wait(); err != nil {
@@ -1074,39 +1117,26 @@ func readNodeEvidence(ctx context.Context, node openedNode, qp queryPlan, config
 	return nodeEvidenceHits(plan, node.dirty, generation, overlay, strict, evidence, relaxedScores), nil
 }
 
-// scanNode runs semantic retrieval on one node (semanticUSearchMasked).
-// USearch, or a direct exact scan, finds the candidates among the rows that
-// the mask allows. The exact fine scores rank them with no final count.
+// scanNode runs semantic retrieval on one node: the exact scan of the rows
+// that the node's row filter keeps (searchSemanticRows). It records the route
+// and the scanned row count.
 func scanNode(ctx context.Context, node openedNode, qp queryPlan, generation *semanticGeneration, execution searchExecution, selection func() (map[string]struct{}, error)) ([]semanticHit, error) {
 	return scanWithinRadius(ctx, qp, execution, selection, func(prepared *semanticQueryEmbedding, selected map[string]struct{}, floor float32) ([]semanticHit, error) {
-		var mask *semanticFilterMask
-		if keep := nodeRowFilter(selected, node.dirty); keep != nil {
-			built, err := buildSemanticFilterMask(ctx, generation, keep)
-			if err != nil {
-				return nil, err
-			}
-			mask = &built
+		hits, backend, rows, err := searchSemanticRows(ctx, generation, prepared, nodeRowFilter(selected, node.dirty), floor)
+		if backend != "" {
+			slog.Debug("Searched semantic index", "backend", backend, "rows", rows)
 		}
-		return semanticUSearchMasked(ctx, generation, prepared, mask, floor)
+		return hits, err
 	})
 }
 
-// scanOverlay scores with the exact fine vectors every overlay row that the
-// query's filters and the node's scope allow. Its hits get the same score as
-// the base hits: the fine MeanMaxSim of the exact fine vectors
-// (scanWithinRadius).
+// scanOverlay scores the overlay rows that the query's filters and the node's
+// scope allow, with the scan of the base rows (searchSemanticRows). Its hits
+// get the same score as the base hits (scanWithinRadius).
 func scanOverlay(ctx context.Context, qp queryPlan, overlay *semanticGeneration, execution searchExecution, selection func() (map[string]struct{}, error)) ([]semanticHit, error) {
 	return scanWithinRadius(ctx, qp, execution, selection, func(prepared *semanticQueryEmbedding, selected map[string]struct{}, floor float32) ([]semanticHit, error) {
-		if selected == nil {
-			return exactSemanticSearch(ctx, overlay.vectors, prepared, floor)
-		}
-		var rows []uint64
-		for index := range overlay.rows {
-			if _, ok := selected[overlay.rows[index].path]; ok {
-				rows = append(rows, overlay.rows[index].row)
-			}
-		}
-		return exactSemanticSortedCandidates(ctx, overlay.vectors, prepared, rows, floor)
+		hits, _, _, err := searchSemanticRows(ctx, overlay, prepared, nodeRowFilter(selected, nil), floor)
+		return hits, err
 	})
 }
 
@@ -1159,8 +1189,7 @@ func nodeRowSelection(ctx context.Context, read *nodeRead, qp queryPlan) (map[st
 	}
 	opts := searchOpts
 	opts.NumContextLines = 0
-	filter := &query.Type{Type: query.TypeFileName, Child: query.NewAnd(append([]query.Q{&query.Const{Value: true}}, qp.model.filters...)...)}
-	files, err := read.search(ctx, filter, searchConfig{opts: &opts})
+	files, err := read.search(ctx, rowSelectionQuery(qp.model.filters), searchConfig{opts: &opts})
 	if err != nil {
 		return nil, err
 	}
@@ -1169,6 +1198,13 @@ func nodeRowSelection(ctx context.Context, read *nodeRead, qp queryPlan) (map[st
 		selected[file.FileName] = struct{}{}
 	}
 	return selected, nil
+}
+
+// rowSelectionQuery is the file-name query of the filters that bound the rows:
+// Zoekt selects each file that every filter matches. The read and the name
+// superset of a folder build use it (supersetSelection).
+func rowSelectionQuery(filters []query.Q) query.Q {
+	return &query.Type{Type: query.TypeFileName, Child: query.NewAnd(append([]query.Q{&query.Const{Value: true}}, filters...)...)}
 }
 
 // nodeRowFilter gives the files whose rows semantic retrieval reads. These are
@@ -1367,11 +1403,9 @@ func rankModelQuery(ctx context.Context, hits []nodeHit, qp queryPlan, execution
 			"empty_score", prepared.emptyScore)
 		return accepted, nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
+	if !execution.semanticDegraded(ctx, "", "Model stages failed; using strict order", err) {
+		return nil, ctx.Err()
 	}
-	slog.Debug("Model stages failed; using strict order", "provider", semanticProviderName(), "error", err)
-	execution.model.recordFault(err)
 	var strict []nodeHit
 	for _, hit := range merged {
 		if hit.strict {

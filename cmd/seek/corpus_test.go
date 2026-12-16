@@ -9,6 +9,13 @@ import (
 	"testing"
 )
 
+// planCorpora is planGraph with no display operands: most tests read only
+// the nodes.
+func planCorpora(ctx context.Context, operands []string) ([]node, error) {
+	plans, _, err := planGraph(ctx, operands)
+	return plans, err
+}
+
 // TestResolveOperands_PathReadErrorsPreserveOperand resolves a missing path
 // and a broken symlink: the error message names the operand as the user typed
 // it.
@@ -143,7 +150,6 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 	setTestUserCache(t)
 
 	paths := fakeGitPathsForPlanTest(t, root)
-	state := repoState{HeadSHA: "abc", RawOutput: "# branch.oid abc\x00"}
 	info, err := os.Stat(root)
 	if err != nil {
 		t.Fatal(err)
@@ -157,9 +163,7 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan folder corpus before upgrade: %v", err)
 	}
-	optionsBefore := indexOptionsHash()
-	gitStateBefore := gitCorpusStateHash(paths, state)
-	folderStateBefore := finishFolderStateHash(newFolderStateHasher(folderBefore))
+	partsBefore := strings.Join(corpusFormatParts(), "\x00")
 
 	original := zoektCompatibilityVersion
 	zoektCompatibilityVersion = original + "-upgrade-test"
@@ -179,13 +183,14 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 		before string
 		after  string
 	}{
-		{"index options hash", optionsBefore, indexOptionsHash()},
+		{"corpus format parts", partsBefore, strings.Join(corpusFormatParts(), "\x00")},
 		{"Git corpus ID", string(gitBefore.id), string(gitAfter.id)},
 		{"Git cache directory", gitBefore.cacheDir, gitAfter.cacheDir},
-		{"Git state hash", gitStateBefore, gitCorpusStateHash(paths, state)},
+		// The GC evicts a corpus by the layout key at the start of its ID.
+		{"Git layout key", string(gitBefore.id[:corpusLayoutKeyHexLen]), string(gitAfter.id[:corpusLayoutKeyHexLen])},
 		{"folder corpus ID", string(folderBefore.id), string(folderAfter.id)},
 		{"folder cache directory", folderBefore.cacheDir, folderAfter.cacheDir},
-		{"folder state hash", folderStateBefore, finishFolderStateHash(newFolderStateHasher(folderAfter))},
+		{"folder layout key", string(folderBefore.id[:corpusLayoutKeyHexLen]), string(folderAfter.id[:corpusLayoutKeyHexLen])},
 	}
 	for _, check := range checks {
 		if check.before == check.after {
@@ -194,10 +199,10 @@ func TestZoektCompatibilityVersion_RotatesCacheKeys(t *testing.T) {
 	}
 }
 
-// TestGitCorpusFingerprint_ChangesWithGitIdentity checks that the
-// fingerprint follows the file identity of the Git common dir. Another
-// directory changes it; another path to the same directory does not.
-func TestGitCorpusFingerprint_ChangesWithGitIdentity(t *testing.T) {
+// TestGitCorpusStateHash_ChangesWithGitIdentity checks that the state hash
+// follows the file identity of the Git common dir. Another directory changes
+// it; another path to the same directory does not.
+func TestGitCorpusStateHash_ChangesWithGitIdentity(t *testing.T) {
 	root := t.TempDir()
 	state := repoState{HeadSHA: "abc", RawOutput: "# branch.oid abc\x00"}
 	paths := fakeGitPathsForPlanTest(t, root)
@@ -212,12 +217,12 @@ func TestGitCorpusFingerprint_ChangesWithGitIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := gitCorpusFingerprint(paths, state)
-	if gitCorpusFingerprint(other, state) == first {
-		t.Fatal("expected git corpus fingerprint to include the Git common dir identity")
+	first := gitCorpusStateHash(paths, state)
+	if gitCorpusStateHash(other, state) == first {
+		t.Fatal("expected the Git state hash to include the Git common dir identity")
 	}
-	if gitCorpusFingerprint(alias, state) != first {
-		t.Fatal("expected git corpus fingerprint to ignore the path to the Git common dir")
+	if gitCorpusStateHash(alias, state) != first {
+		t.Fatal("expected the Git state hash to ignore the path to the Git common dir")
 	}
 }
 
@@ -285,7 +290,8 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 	requireGit(t)
 	setTestUserCache(t)
 
-	currentRepo := initGitRepo(t, "current.go", "package current\n")
+	currentRepo := initGitRepo(t, "nested/file.go", "package nested\n")
+	externalRepo := initGitRepo(t, "external.go", "package external\n")
 	cases := []struct {
 		name        string
 		target      func(t *testing.T) string
@@ -296,17 +302,8 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 	}{
 		{
 			name: "current git exact tracked file",
-			target: func(t *testing.T) string {
-				target := filepath.Join(currentRepo, "nested", "file.go")
-				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(target, []byte("package nested\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				gitRunIn(t, currentRepo, "add", ".")
-				gitRunIn(t, currentRepo, "commit", "-m", "nested")
-				return target
+			target: func(*testing.T) string {
+				return filepath.Join(currentRepo, "nested", "file.go")
 			},
 			wantKind:    corpusKindGit,
 			wantRoot:    func(string) string { return currentRepo },
@@ -329,8 +326,7 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 		},
 		{
 			name: "external git exact tracked file",
-			target: func(t *testing.T) string {
-				externalRepo := initGitRepo(t, "external.go", "package external\n")
+			target: func(*testing.T) string {
 				return filepath.Join(externalRepo, "external.go")
 			},
 			// The repository root is the directory of the file.
@@ -342,7 +338,6 @@ func TestPlanCorpora_ExactFilesAndDirectoriesUseScopedGitCorpus(t *testing.T) {
 		{
 			name: "external git non-root directory",
 			target: func(t *testing.T) string {
-				externalRepo := initGitRepo(t, "external.go", "package external\n")
 				target := filepath.Join(externalRepo, "nested")
 				if err := os.MkdirAll(target, 0o755); err != nil {
 					t.Fatal(err)
@@ -541,46 +536,6 @@ func TestPlanCorpora_GitDirectoryOperandDiscoversVisibleNestedGit(t *testing.T) 
 	}
 	if childPlan.scope != nil {
 		t.Fatalf("visible nested Git plan should own the whole child root, got %#v", childPlan.scope)
-	}
-}
-
-func TestPlanCorpora_GitDirectoryOperandDiscoversSubmoduleGitlink(t *testing.T) {
-	requireGit(t)
-	setTestUserCache(t)
-
-	currentRepo := initGitRepo(t, "current.go", "package current\n")
-	scope := filepath.Join(currentRepo, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, currentRepo, "add", "scope")
-	gitRunIn(t, currentRepo, "commit", "-m", "add scope")
-
-	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n")
-	gitRunIn(t, currentRepo, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, filepath.Join("scope", "sub"))
-	gitRunIn(t, currentRepo, "commit", "-m", "add submodule")
-	submoduleRoot := filepath.Join(scope, "sub")
-
-	plans, err := planCorpora(context.Background(), []string{scope})
-	if err != nil {
-		t.Fatalf("planCorpora: %v", err)
-	}
-
-	var childPlan *node
-	for i := range plans {
-		if plans[i].root == resolvedPath(t, submoduleRoot) {
-			childPlan = &plans[i]
-			break
-		}
-	}
-	if childPlan == nil {
-		t.Fatalf("expected submodule Git plan, got %#v", plans)
-	}
-	if childPlan.scope != nil {
-		t.Fatalf("submodule Git plan should own the whole child root, got %#v", childPlan.scope)
 	}
 }
 

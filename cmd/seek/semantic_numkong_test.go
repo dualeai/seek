@@ -27,15 +27,19 @@ func testSemanticRandomUnit(random *rand.Rand) semanticVector {
 // testSemanticF64Centroids holds the centroids of one row as float64 values.
 type testSemanticF64Centroids [semanticFineCentroidsPerUnit][semanticEmbeddingDimensions]float64
 
-// testSemanticMaxSim gives the summed MaxSim of row for query in float64.
+// testSemanticMaxSim gives the summed MaxSim of row for query in float64. The
+// inner loop reads local copies of its two vectors, because -race checks each
+// read of a shared array.
 func testSemanticMaxSim(row *testSemanticF64Centroids, query [][semanticEmbeddingDimensions]float64) float64 {
 	var score float64
 	for token := range query {
+		tokenVector := query[token]
 		maximum := math.Inf(-1)
 		for centroid := range row {
+			centroidVector := row[centroid]
 			var dot float64
 			for dimension := range semanticEmbeddingDimensions {
-				dot += query[token][dimension] * row[centroid][dimension]
+				dot += tokenVector[dimension] * centroidVector[dimension]
 			}
 			maximum = max(maximum, dot)
 		}
@@ -170,7 +174,9 @@ func TestSemanticNumKongAllowedCapabilitiesNeedEveryTarget(t *testing.T) {
 // kernel family that the host can run, in whole ranges and in rows with gaps.
 // It compares each score with a float64 oracle of the stored codes. The oracle
 // and the float32 source score do not change with the family or the row set.
-// So the test computes them once for each row and query.
+// So the test computes them once for each row and query. The rows take their
+// centroids from 2,003 random vectors, 20 in sequence for each row. 2,003 is
+// prime and above the row count, so no two rows hold the same 20 vectors.
 func TestSemanticFineKernelMatchesFloat64Oracle(t *testing.T) {
 	random := rand.New(rand.NewPCG(21, 22))
 	const rowCount = 700
@@ -179,18 +185,23 @@ func TestSemanticFineKernelMatchesFloat64Oracle(t *testing.T) {
 	// source of each code.
 	decoded := make([]testSemanticF64Centroids, rowCount)
 	source := make([]testSemanticF64Centroids, rowCount)
-	for row := range vectors {
-		for centroid := range vectors[row] {
-			vector := testSemanticRandomUnit(random)
-			stored, err := encodeSemanticF16Vector(&vector)
-			if err != nil {
-				t.Fatal(err)
-			}
+	const distinct = 2_003
+	for index := range distinct {
+		vector := testSemanticRandomUnit(random)
+		stored, err := encodeSemanticF16Vector(&vector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var storedValues, sourceValues [semanticEmbeddingDimensions]float64
+		for dimension := range semanticEmbeddingDimensions {
+			storedValues[dimension] = semanticF16OracleValue(stored[dimension])
+			sourceValues[dimension] = float64(vector[dimension])
+		}
+		for at := index; at < rowCount*semanticFineCentroidsPerUnit; at += distinct {
+			row, centroid := at/semanticFineCentroidsPerUnit, at%semanticFineCentroidsPerUnit
 			vectors[row][centroid] = stored
-			for dimension := range semanticEmbeddingDimensions {
-				decoded[row][centroid][dimension] = semanticF16OracleValue(stored[dimension])
-				source[row][centroid][dimension] = float64(vector[dimension])
-			}
+			decoded[row][centroid] = storedValues
+			source[row][centroid] = sourceValues
 		}
 	}
 	var gapped []uint64
@@ -373,12 +384,15 @@ func TestSemanticNumKongDotsF32MatchesFloat64Oracle(t *testing.T) {
 	for index := range vectors {
 		vectors[index] = float32(random.NormFloat64())
 	}
-	query := make([]float32, tokens*semanticEmbeddingDimensions)
-	for index := range query {
-		query[index] = float32(random.NormFloat64())
+	query := make([]semanticVector, tokens)
+	for token := range query {
+		for dimension := range query[token] {
+			query[token][dimension] = float32(random.NormFloat64())
+		}
 	}
 	for _, backend := range testSemanticNumKongBackends(t) {
-		packed := packSemanticF32Query(backend, query)
+		var packed semanticNumKongPack
+		packed.packF32Tokens(backend, query)
 		products := make([]float64, vectorCount*tokens)
 		semanticNumKongDotsF32(vectors, &packed, products)
 		for vector := range vectorCount {
@@ -386,7 +400,7 @@ func TestSemanticNumKongDotsF32MatchesFloat64Oracle(t *testing.T) {
 				var oracle, magnitude float64
 				for dimension := range semanticEmbeddingDimensions {
 					product := float64(vectors[vector*semanticEmbeddingDimensions+dimension]) *
-						float64(query[token*semanticEmbeddingDimensions+dimension])
+						float64(query[token][dimension])
 					oracle += product
 					magnitude += math.Abs(product)
 				}

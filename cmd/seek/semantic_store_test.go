@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -9,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -36,7 +34,7 @@ func TestSemanticModelCompatibilityCoversModelAndTokenizer(t *testing.T) {
 
 // testSemanticRowsAndVectors gives the one unit of a 3-line Go file whose path
 // is not valid UTF-8, and its embedding: every centroid is (0.6, 0.8).
-func testSemanticRowsAndVectors(t *testing.T) ([]semanticUnit, []semanticUnitEmbedding) {
+func testSemanticRowsAndVectors(t *testing.T) ([]semanticUnit, []semanticFineVectors) {
 	t.Helper()
 	content := []byte("one\ntwo\nthree\n")
 	units := extractSemanticUnits("raw/\xff.go", content, nil, nil)
@@ -48,29 +46,44 @@ func testSemanticRowsAndVectors(t *testing.T) ([]semanticUnit, []semanticUnitEmb
 	vector := semanticVector{}
 	vector[0] = 0.6
 	vector[1] = 0.8
-	return units, []semanticUnitEmbedding{testSemanticUnitEmbedding(vector)}
+	return units, []semanticFineVectors{testSemanticUnitEmbedding(vector)}
 }
 
-// testSemanticUnitEmbedding gives an embedding whose every coarse and fine
-// centroid is vector.
-func testSemanticUnitEmbedding(vector semanticVector) semanticUnitEmbedding {
-	var embedding semanticUnitEmbedding
-	for centroid := range embedding.coarse {
-		embedding.coarse[centroid] = vector
-	}
-	for centroid := range embedding.fine {
-		embedding.fine[centroid] = vector
+// testSemanticUnitEmbedding gives an embedding whose every fine centroid is
+// vector.
+func testSemanticUnitEmbedding(vector semanticVector) semanticFineVectors {
+	var embedding semanticFineVectors
+	for centroid := range embedding {
+		embedding[centroid] = vector
 	}
 	return embedding
 }
 
+// testSemanticRowVector returns a fixed unit vector for row, so each row
+// of a test generation has its own direction.
+func testSemanticRowVector(row int) semanticVector {
+	var vector semanticVector
+	var norm float64
+	for column := range vector {
+		value := float32(math.Sin(float64((row+1)*(column+3))) +
+			0.5*math.Cos(float64((row+7)*(column+1))))
+		vector[column] = value
+		norm += float64(value * value)
+	}
+	scale := float32(1 / math.Sqrt(norm))
+	for column := range vector {
+		vector[column] *= scale
+	}
+	return vector
+}
+
 // testSemanticFineVectors encodes the fine centroids of each embedding as the
 // vectors file stores them.
-func testSemanticFineVectors(embeddings []semanticUnitEmbedding) []semanticFineF16Vectors {
+func testSemanticFineVectors(embeddings []semanticFineVectors) []semanticFineF16Vectors {
 	vectors := make([]semanticFineF16Vectors, len(embeddings))
 	for row := range embeddings {
-		for centroid := range embeddings[row].fine {
-			stored, err := encodeSemanticF16Vector(&embeddings[row].fine[centroid])
+		for centroid := range embeddings[row] {
+			stored, err := encodeSemanticF16Vector(&embeddings[row][centroid])
 			if err != nil {
 				panic(err)
 			}
@@ -81,7 +94,7 @@ func testSemanticFineVectors(embeddings []semanticUnitEmbedding) []semanticFineF
 }
 
 func testSemanticStoredFineVectors(vector semanticVector) semanticFineF16Vectors {
-	return testSemanticFineVectors([]semanticUnitEmbedding{testSemanticUnitEmbedding(vector)})[0]
+	return testSemanticFineVectors([]semanticFineVectors{testSemanticUnitEmbedding(vector)})[0]
 }
 
 // testSemanticQuery gives a query with one scoring token, vector.
@@ -98,30 +111,16 @@ func testSemanticQuery(vector semanticVector) *semanticQueryEmbedding {
 // noSemanticFloor keeps every scored row.
 var noSemanticFloor = float32(math.Inf(-1))
 
-// firstSemanticHits gives at most count of the best hits.
-func firstSemanticHits(hits []semanticHit, count int) []semanticHit {
-	return hits[:min(count, len(hits))]
-}
-
-func testSemanticUSearchCompatibility(t *testing.T) string {
-	t.Helper()
-	compatibility, err := semanticUSearchCompatibility()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return compatibility
-}
-
 // writeTestSemanticGeneration writes a generation of units to dir with no
 // model. It sends embeddings to the row collector of the build
-// (collectSemanticBatches), writes placeholder USearch shards, and writes the
-// manifest. It returns the manifest that it reads back from dir.
+// (collectSemanticBatches) and writes the manifest. It returns the manifest
+// that it reads back from dir.
 func writeTestSemanticGeneration(
 	ctx context.Context,
 	dir string,
 	source string,
 	units []semanticUnit,
-	embeddings []semanticUnitEmbedding,
+	embeddings []semanticFineVectors,
 ) (semanticManifest, error) {
 	if err := ctx.Err(); err != nil {
 		return semanticManifest{}, err
@@ -133,7 +132,7 @@ func writeTestSemanticGeneration(
 			len(embeddings),
 		)
 	}
-	if err := prepareSemanticGenerationDirectory(dir); err != nil {
+	if err := mkdirCache(dir); err != nil {
 		return semanticManifest{}, err
 	}
 	batchCount := (len(units) + semanticModelBatchRows - 1) / semanticModelBatchRows
@@ -152,71 +151,15 @@ func writeTestSemanticGeneration(
 	done := make(chan semanticBuildOutput, 1)
 	buildCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	collectSemanticBatches(encoded, copied, dir, nil, cancel, done)
+	collectSemanticBatches(encoded, copied, dir, cancel, done)
 	output := <-done
 	if output.err != nil {
 		return semanticManifest{}, output.err
 	}
-
-	// The build makes no USearch graph for an overlay (semanticSourceHasGraph).
-	var shards []semanticUSearchShard
-	var shardRows uint64
-	if semanticSourceHasGraph(source) && len(units) > 0 {
-		var err error
-		if shards, err = writeTestUSearchShard(dir, len(units)); err != nil {
-			return semanticManifest{}, err
-		}
-		shardRows = semanticUSearchMaxShardRows
-	}
-	if err := writeSemanticGenerationFromParts(
-		buildCtx,
-		dir,
-		source,
-		"",
-		units,
-		output.vectorsArtifact,
-		output.coarseArtifact,
-		shardRows,
-		shards,
-	); err != nil {
+	if err := writeSemanticGenerationFromParts(buildCtx, dir, source, "", units, output.vectorsArtifact, nil); err != nil {
 		return semanticManifest{}, err
 	}
 	return readSemanticManifestUnchecked(dir)
-}
-
-// writeTestUSearchShard writes placeholder graph files of at most
-// semanticUSearchMaxShardRows rows each. Each ID is the SHA-256 of the file
-// name, start row, and row count.
-func writeTestUSearchShard(dir string, rows int) ([]semanticUSearchShard, error) {
-	var shards []semanticUSearchShard
-	for start := 0; start < rows; start += semanticUSearchMaxShardRows {
-		count := min(semanticUSearchMaxShardRows, rows-start)
-		name := semanticUSearchShardName(len(shards))
-		path := filepath.Join(dir, name)
-		content := []byte("test-usearch-v1")
-		content = append(content, byte(count))
-		if err := os.WriteFile(path, content, 0o600); err != nil {
-			return nil, err
-		}
-		artifact, err := inspectSemanticArtifact(path)
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			return nil, err
-		}
-		id := sha256.Sum256(fmt.Appendf(nil, "%s %d %d", name, start, count))
-		shards = append(shards, semanticUSearchShard{
-			Check:            semanticRowsCheckOf(info),
-			Name:             name,
-			Start:            uint64(start),
-			Rows:             uint64(count),
-			ID:               hex.EncodeToString(id[:]),
-			semanticArtifact: artifact,
-		})
-	}
-	return shards, nil
 }
 
 func TestSemanticGenerationRoundTrip(t *testing.T) {
@@ -227,12 +170,12 @@ func TestSemanticGenerationRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.Format != 6 || manifest.Rows != 1 || manifest.Dimensions != 48 ||
+	if manifest.Format != 7 || manifest.Rows != 1 || manifest.Dimensions != 48 ||
 		manifest.VectorCodec != "f16-le-rne-v1" ||
 		manifest.VectorStride != 1_920 {
 		t.Fatalf("manifest=%+v", manifest)
 	}
-	got, err := openSemanticGenerationForSearch(dir, "head-1")
+	got, err := openSemanticGeneration(dir, "head-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,11 +198,7 @@ func TestSemanticGenerationRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(got.vectors, wantVectors) {
 		t.Fatalf("vectors changed: want=%v got=%v", wantVectors, got.vectors)
 	}
-	wantUSearch := []string{filepath.Join(dir, semanticUSearchShardName(0))}
-	if !reflect.DeepEqual(got.usearch, wantUSearch) {
-		t.Fatalf("USearch paths=%q", got.usearch)
-	}
-	for _, name := range []string{semanticManifestFile, semanticRowsFile, semanticVectorsFile, semanticUSearchShardName(0)} {
+	for _, name := range []string{semanticManifestFile, semanticRowsFile, semanticVectorsFile} {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
@@ -279,7 +218,7 @@ func TestSemanticGenerationZeroRowsRoundTrip(t *testing.T) {
 	if manifest.Rows != 0 || manifest.VectorsFile.Bytes != 0 {
 		t.Fatalf("manifest=%+v", manifest)
 	}
-	generation, err := openSemanticGenerationForSearch(dir, "head-empty")
+	generation, err := openSemanticGeneration(dir, "head-empty")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +235,7 @@ func BenchmarkReadSemanticRows(b *testing.B) {
 	b.SetBytes(int64(len(encoded)))
 	b.ReportAllocs()
 	for b.Loop() {
-		decoded, err := readSemanticRowsFrom(bytes.NewReader(encoded), 4_096, true)
+		decoded, err := parseSemanticRows(encoded, 4_096, true)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -309,7 +248,7 @@ func BenchmarkReadVerifiedSemanticRows(b *testing.B) {
 	b.SetBytes(int64(len(encoded)))
 	b.ReportAllocs()
 	for b.Loop() {
-		decoded, err := readVerifiedSemanticRows(bytes.NewReader(encoded), artifact.SHA256, 4_096)
+		decoded, err := verifySemanticRows(encoded, artifact.SHA256, 4_096)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -320,12 +259,11 @@ func BenchmarkReadVerifiedSemanticRows(b *testing.B) {
 func BenchmarkOpenSemanticGeneration(b *testing.B) {
 	for _, rowCount := range []int{4_096, 204_694} {
 		b.Run(fmt.Sprintf("rows-%d", rowCount), func(b *testing.B) {
-			dir, source, shardCount := writeSemanticOpenBenchmarkGeneration(b, rowCount)
-			b.ReportMetric(float64(shardCount), "shards")
-			b.Run("search-lazy-graphs", func(b *testing.B) {
+			dir, source := writeSemanticOpenBenchmarkGeneration(b, rowCount)
+			b.Run("open", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					generation, err := openSemanticGenerationForSearch(dir, source)
+					generation, err := openSemanticGeneration(dir, source)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -341,7 +279,7 @@ func BenchmarkOpenSemanticGeneration(b *testing.B) {
 func writeSemanticOpenBenchmarkGeneration(
 	b *testing.B,
 	rowCount int,
-) (string, string, int) {
+) (string, string) {
 	b.Helper()
 	dir := b.TempDir()
 	source := fmt.Sprintf("open-benchmark-%d", rowCount)
@@ -371,37 +309,12 @@ func writeSemanticOpenBenchmarkGeneration(
 	if err := vectorsFile.Close(); err != nil {
 		b.Fatal(err)
 	}
-	coarseBytes, _ := checkedSemanticCoarseBytes(uint64(rowCount))
-	if err := os.WriteFile(filepath.Join(dir, semanticCoarseFile), make([]byte, coarseBytes), 0o600); err != nil {
-		b.Fatal(err)
-	}
-	const shardRows = 4_096
-	shardCount := (rowCount + shardRows - 1) / shardRows
-	shards := make([]semanticUSearchShard, shardCount)
-	graphBytes := bytes.Repeat([]byte{0x5a}, 256<<10)
-	for shardIndex := range shards {
-		start := shardIndex * shardRows
-		rows := min(shardRows, rowCount-start)
-		name := semanticUSearchShardName(shardIndex)
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, graphBytes, 0o600); err != nil {
-			b.Fatal(err)
-		}
-		artifact, err := inspectSemanticArtifact(path)
-		if err != nil {
-			b.Fatal(err)
-		}
-		shards[shardIndex] = semanticUSearchShard{
-			Name: name, Start: uint64(start), Rows: uint64(rows), ID: artifact.SHA256, semanticArtifact: artifact,
-		}
-	}
 	if err := writeSemanticGenerationFromParts(
-		b.Context(), dir, source, "", units, semanticSizedArtifact{Bytes: vectorBytes},
-		semanticSizedArtifact{Bytes: coarseBytes}, shardRows, shards,
+		b.Context(), dir, source, "", units, semanticSizedArtifact{Bytes: vectorBytes}, nil,
 	); err != nil {
 		b.Fatal(err)
 	}
-	return dir, source, shardCount
+	return dir, source
 }
 
 func semanticRowsBenchmarkFixture(b *testing.B) ([]byte, semanticArtifact) {
@@ -433,21 +346,10 @@ func semanticRowsBenchmarkFixture(b *testing.B) ([]byte, semanticArtifact) {
 	return encoded, artifact
 }
 
-// countingReader counts the bytes that its reader gave.
-type countingReader struct {
-	reader io.Reader
-	bytes  int64
-}
-
-func (r *countingReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	r.bytes += int64(n)
-	return n, err
-}
-
-// TestReadVerifiedSemanticRowsReadsInputOnce checks that the full check of
-// rows.bin reads its input once, to the end.
-func TestReadVerifiedSemanticRowsReadsInputOnce(t *testing.T) {
+// TestVerifySemanticRowsChecksTheDigest tests the full check of rows.bin. The
+// check parses valid bytes. It rejects the bytes after a change of one path
+// byte, which keeps each row valid.
+func TestVerifySemanticRowsChecksTheDigest(t *testing.T) {
 	rows := []semanticUnit{{
 		row: 0, path: "main.go", start: 1, end: 2, kind: semanticUnitSymbol,
 		parserResult: semanticParserCTags, language: "Go",
@@ -462,24 +364,28 @@ func TestReadVerifiedSemanticRowsReadsInputOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := &countingReader{reader: bytes.NewReader(encoded)}
-	decoded, err := readVerifiedSemanticRows(reader, artifact.SHA256, 1)
-	if err != nil {
-		t.Fatal(err)
+	decoded, err := verifySemanticRows(encoded, artifact.SHA256, 1)
+	if err != nil || len(decoded) != 1 || decoded[0].path != "main.go" {
+		t.Fatalf("decoded rows=%v err=%v, want the row of main.go", decoded, err)
 	}
-	if len(decoded) != 1 || reader.bytes != int64(len(encoded)) {
-		t.Fatalf("decoded rows=%d bytes=%d, want 1 and %d", len(decoded), reader.bytes, len(encoded))
+	// The decoded strings share the memory of encoded, so the change goes
+	// to a copy (parseSemanticRows).
+	changed := slices.Clone(encoded)
+	changed[semanticRowsHeaderBytes+semanticRowFixedBytes] = 'n'
+	if _, err := verifySemanticRows(changed, artifact.SHA256, 1); err == nil ||
+		!strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("changed rows.bin: err=%v, want a checksum mismatch", err)
 	}
 }
 
 // TestReadSemanticRowsRejectsWrongRowIndex gives the second row of a valid
 // rows.bin the index 7. The read that trusts the file (no full check) must
-// still fail: the filter mask uses the position of a row as its index
-// (buildSemanticFilterMask).
+// still fail: the row selection uses the position of a row as its index
+// (semanticSelectedRows).
 func TestReadSemanticRowsRejectsWrongRowIndex(t *testing.T) {
 	rows := []semanticUnit{
 		{row: 0, path: "main.go", start: 0, end: 1, kind: semanticUnitSymbol, parserResult: semanticParserCTags},
-		{row: 1, path: "main.go", start: 1, end: 2, kind: semanticUnitSymbol, parserResult: semanticParserCTags},
+		{row: 1, path: "main.go", start: 10, end: 20, kind: semanticUnitSymbol, parserResult: semanticParserCTags},
 	}
 	path := filepath.Join(t.TempDir(), semanticRowsFile)
 	if _, err := writeSemanticRows(path, rows); err != nil {
@@ -489,12 +395,17 @@ func TestReadSemanticRowsRejectsWrongRowIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSemanticRowsFrom(bytes.NewReader(encoded), 2, false); err != nil {
+	if _, err := parseSemanticRows(encoded, 2, false); err != nil {
 		t.Fatalf("valid rows: %v", err)
 	}
+	// Row 1 starts at byte 10, so the check below tells its index field
+	// from its start field.
 	second := semanticRowsHeaderBytes + semanticRowFixedBytes + len(rows[0].path)
+	if index := binary.LittleEndian.Uint64(encoded[second:]); index != 1 {
+		t.Fatalf("the offset of row 1 holds %d, not its index 1", index)
+	}
 	binary.LittleEndian.PutUint64(encoded[second:], 7)
-	if _, err := readSemanticRowsFrom(bytes.NewReader(encoded), 2, false); err == nil {
+	if _, err := parseSemanticRows(encoded, 2, false); err == nil {
 		t.Fatal("rows.bin with index 7 at position 1 was accepted")
 	}
 }
@@ -667,40 +578,11 @@ func TestOpenSemanticGenerationRejectsDamage(t *testing.T) {
 			if test.damage != nil {
 				test.damage(t, dir)
 			}
-			if generation, err := openSemanticGenerationForSearch(dir, test.source); err == nil {
+			if generation, err := openSemanticGeneration(dir, test.source); err == nil {
 				_ = generation.Close()
 				t.Fatal("damaged generation must fail")
 			}
 		})
-	}
-}
-
-// TestOpenSemanticGenerationKeepsExactDataAfterUSearchDamage damages the
-// USearch shard: the search open succeeds, the shard check that a native
-// search runs fails, and the exact vectors still answer.
-func TestOpenSemanticGenerationKeepsExactDataAfterUSearchDamage(t *testing.T) {
-	units, embeddings := testSemanticRowsAndVectors(t)
-	dir := filepath.Join(t.TempDir(), "semantic")
-	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head-1", units, embeddings); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, semanticUSearchShardName(0)), []byte("wrong"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	generation, err := openSemanticGenerationForSearch(dir, "head-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = generation.Close() })
-	if err := generation.validateUSearchShard(0); err == nil {
-		t.Fatal("the USearch shard check accepted damage")
-	}
-	hits, err := exactSemanticSearch(t.Context(), generation.vectors, testSemanticQuery(embeddings[0].fine[0]), noSemanticFloor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hits = firstSemanticHits(hits, 1); len(hits) != 1 || hits[0].row != 0 {
-		t.Fatalf("exact hits=%+v, want row 0", hits)
 	}
 }
 
@@ -729,13 +611,13 @@ func TestMappedSemanticF16RejectsAccessedDamage(t *testing.T) {
 			if err := errors.Join(writeErr, file.Close()); err != nil {
 				t.Fatal(err)
 			}
-			generation, err := openSemanticGenerationForSearch(dir, "head-damage")
+			generation, err := openSemanticGeneration(dir, "head-damage")
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = generation.Close() })
 			if _, err := exactSemanticSearch(
-				t.Context(), generation.vectors, testSemanticQuery(embeddings[0].fine[0]), noSemanticFloor,
+				t.Context(), generation.vectors, testSemanticQuery(embeddings[0][0]), nil, noSemanticFloor,
 			); err == nil {
 				t.Fatal("damaged accessed vector was accepted")
 			}
@@ -749,25 +631,24 @@ func TestDecodeSemanticManifestRejectsUnknownAndDuplicateFields(t *testing.T) {
 		`{"unknown":1}`,
 		`{} {}`,
 	} {
-		if _, err := decodeSemanticManifest([]byte(content)); err == nil {
+		var manifest semanticManifest
+		if err := decodeStrictJSON([]byte(content), &manifest); err == nil {
 			t.Fatalf("manifest %q must fail", content)
 		}
 	}
 }
 
-// testLargeSemanticManifest returns a valid manifest of rows rows, with one
-// USearch shard entry per 4,096 rows.
+// testLargeSemanticManifest returns a valid manifest with the row count rows.
 func testLargeSemanticManifest(t *testing.T, rows uint64) semanticManifest {
 	t.Helper()
 	manifest := semanticManifest{
 		Format:         semanticFormatVersion,
 		Source:         "head",
-		Model:          semanticModelCompatibility(),
+		Model:          semanticModelCompatibility,
 		Extractor:      semanticExtractorID,
 		Representation: semanticRepresentationCompatibility(),
 		VectorCodec:    semanticVectorCodec,
 		VectorStride:   semanticFineVectorBytesPerUnit,
-		USearch:        testSemanticUSearchCompatibility(t),
 		Runtime:        semanticInferenceRuntime(),
 		Dimensions:     semanticEmbeddingDimensions,
 		Rows:           rows,
@@ -775,50 +656,20 @@ func testLargeSemanticManifest(t *testing.T, rows uint64) semanticManifest {
 	manifest.RowsFile.Bytes, _ = checkedSemanticRowsMinimumBytes(rows)
 	manifest.RowsFile.SHA256 = strings.Repeat("0", sha256.Size*2)
 	manifest.VectorsFile.Bytes, _ = checkedSemanticVectorBytes(rows)
-	manifest.CoarseFile.Bytes, _ = checkedSemanticCoarseBytes(rows)
-	manifest.USearchShardRows = semanticUSearchMaxShardRows
-	for start := uint64(0); start < rows; start += semanticUSearchMaxShardRows {
-		manifest.USearchFiles = append(manifest.USearchFiles, semanticUSearchShard{
-			Name: semanticUSearchShardName(len(manifest.USearchFiles)), Start: start,
-			Rows:   min(semanticUSearchMaxShardRows, rows-start),
-			ID:     strings.Repeat("0", sha256.Size*2),
-			Bytes:  1,
-			SHA256: strings.Repeat("0", sha256.Size*2),
-		})
-	}
 	return manifest
 }
 
-// TestSemanticGenerationOfTenMillionRowsBinds writes the manifest of a
-// generation of 10,000,001 rows: 2,442 shard entries and more than 64 KiB of
-// JSON. No row count or manifest size limits a generation, so the manifest
-// reads back with every shard and validates.
-func TestSemanticGenerationOfTenMillionRowsBinds(t *testing.T) {
-	manifest := testLargeSemanticManifest(t, 10_000_001)
-	dir := t.TempDir()
-	if err := writeSemanticManifest(filepath.Join(dir, semanticManifestFile), manifest); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Stat(filepath.Join(dir, semanticManifestFile)); err != nil || info.Size() <= 64<<10 {
-		t.Fatalf("manifest size: %v", err)
-	}
-	got, err := readSemanticManifest(dir, "head")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.USearchFiles) != 2_442 {
-		t.Fatalf("shards=%d, want 2442", len(got.USearchFiles))
-	}
-	if err := validateSemanticUSearchShardMetadata(got.Rows, got.USearchShardRows, got.USearchFiles, true); err != nil {
-		t.Fatal(err)
-	}
-}
-
+// TestValidateSemanticManifestChecksMinimumRowsLength makes a valid manifest
+// of 1,765,377 rows invalid with a 16-byte row file. The check of the lengths
+// must reject it, so a read does not allocate the rows of a short file.
 func TestValidateSemanticManifestChecksMinimumRowsLength(t *testing.T) {
 	manifest := testLargeSemanticManifest(t, 1_765_377)
+	if err := validateSemanticManifest(manifest, "head"); err != nil {
+		t.Fatalf("the manifest before the change: %v", err)
+	}
 	manifest.RowsFile.Bytes = 16
-	if err := validateSemanticManifest(manifest, "head"); err == nil {
-		t.Fatal("short row file must fail before row allocation")
+	if err := validateSemanticManifest(manifest, "head"); err == nil || !strings.Contains(err.Error(), "invalid lengths") {
+		t.Fatalf("short row file: %v, want the length error before row allocation", err)
 	}
 }
 
@@ -861,9 +712,7 @@ func TestWriteSemanticGenerationHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dir := t.TempDir()
-	err := writeSemanticGenerationFromParts(
-		ctx, dir, "head", "", nil, semanticSizedArtifact{}, semanticSizedArtifact{}, 0, nil,
-	)
+	err := writeSemanticGenerationFromParts(ctx, dir, "head", "", nil, semanticSizedArtifact{}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error=%v, want cancellation", err)
 	}
@@ -884,7 +733,7 @@ func TestExactSemanticSearchStableOrder(t *testing.T) {
 	query[0] = 1
 	// binary16 stores 0.5 exactly, so row 1 scores 0.5.
 	half := float32(0.5)
-	hits, err := exactSemanticSearch(t.Context(), vectors, testSemanticQuery(query), half)
+	hits, err := exactSemanticSearch(t.Context(), vectors, testSemanticQuery(query), nil, half)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -897,12 +746,14 @@ func TestExactSemanticSearchStableOrder(t *testing.T) {
 // TestExactSemanticSearchParallelMatchesSerialExpected scores 2,048 rows with
 // one query token. A worker takes 512 row-token pairs, so GOMAXPROCS 4 gives
 // four workers of 512 rows. Row 600 of the second worker scores below row
-// 1,024 of the third: the merge must sort the hits of all workers.
+// 1,024 of the third: the merge must sort the hits of all workers. Row 1,024 is
+// also the first row of its worker, so a split that loses a row fails. Each scan
+// runs with no row list, and with a list of every row as a filtered scan has.
 func TestExactSemanticSearchParallelMatchesSerialExpected(t *testing.T) {
 	vectors := make([]semanticFineF16Vectors, 2_048)
-	defaultVector := semanticVector{2: 1}
+	other := testSemanticStoredFineVectors(semanticVector{2: 1})
 	for row := range vectors {
-		vectors[row] = testSemanticStoredFineVectors(defaultVector)
+		vectors[row] = other
 	}
 	best := semanticVector{0: 1}
 	vectors[17] = testSemanticStoredFineVectors(best)
@@ -920,30 +771,32 @@ func TestExactSemanticSearchParallelMatchesSerialExpected(t *testing.T) {
 		{row: 2_047, score: half},
 	}
 
-	// The floor drops the 2,044 rows that score 0.
-	previous := runtime.GOMAXPROCS(1)
+	every := make([]uint64, len(vectors))
+	for row := range every {
+		every[row] = uint64(row)
+	}
+
+	previous := runtime.GOMAXPROCS(0)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	serial, err := exactSemanticSearch(t.Context(), vectors, query, half)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtime.GOMAXPROCS(4)
-	parallel, err := exactSemanticSearch(t.Context(), vectors, query, half)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(serial, want) {
-		t.Fatalf("serial hits=%+v, want %+v", serial, want)
-	}
-	if !reflect.DeepEqual(parallel, want) {
-		t.Fatalf("parallel hits=%+v, want %+v", parallel, want)
+	for _, workers := range []int{1, 4} {
+		runtime.GOMAXPROCS(workers)
+		for _, rows := range [][]uint64{nil, every} {
+			// The floor drops the 2,044 rows that score 0.
+			hits, err := exactSemanticSearch(t.Context(), vectors, query, rows, half)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(hits, want) {
+				t.Fatalf("%d workers, %d listed rows: hits=%+v, want %+v", workers, len(rows), hits, want)
+			}
+		}
 	}
 }
 
 func TestExactSemanticSearchCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := exactSemanticSearch(ctx, make([]semanticFineF16Vectors, 10_000), nil, noSemanticFloor)
+	_, err := exactSemanticSearch(ctx, make([]semanticFineF16Vectors, 10_000), nil, nil, noSemanticFloor)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error=%v, want cancellation", err)
 	}
@@ -954,7 +807,7 @@ func TestExactSemanticSearchRejectsInvalidMappedVector(t *testing.T) {
 	vectors[0][3][0] = 0x7e00
 	query := semanticVector{}
 	query[0] = 1
-	if _, err := exactSemanticSearch(t.Context(), vectors, testSemanticQuery(query), noSemanticFloor); err == nil {
+	if _, err := exactSemanticSearch(t.Context(), vectors, testSemanticQuery(query), nil, noSemanticFloor); err == nil {
 		t.Fatal("invalid semantic vector must fail")
 	}
 }
@@ -982,7 +835,7 @@ func BenchmarkExactSemanticRange(b *testing.B) {
 	vectors := make([]semanticFineF16Vectors, rowCount)
 	for row := range vectors {
 		for centroid := range vectors[row] {
-			vector := semanticUSearchTestVector(row*semanticFineCentroidsPerUnit + centroid + 1)
+			vector := testSemanticRowVector(row*semanticFineCentroidsPerUnit + centroid + 1)
 			stored, err := encodeSemanticF16Vector(&vector)
 			if err != nil {
 				b.Fatal(err)
@@ -994,7 +847,7 @@ func BenchmarkExactSemanticRange(b *testing.B) {
 		b.Run(fmt.Sprintf("tokens-%d", tokenCount), func(b *testing.B) {
 			query := make([]semanticVector, tokenCount)
 			for token := range query {
-				query[token] = semanticUSearchTestVector(token*31 + 11)
+				query[token] = testSemanticRowVector(token*31 + 11)
 			}
 			packed, err := prepareSemanticFineQuery(query)
 			if err != nil {
@@ -1037,55 +890,10 @@ func TestSemanticContentIDUsesRawBytes(t *testing.T) {
 			var contentID semanticContentID
 			copy(contentID[:], digest)
 			unit := extractSemanticUnitsWithID(string([]byte{'x', 0xff}), content, contentID, nil, nil)[0]
-			if _, _, err := checkedSemanticCandidate(unit, content, "Go"); (err != nil) != test.wantErr {
+			if _, err := checkedSemanticCandidate(unit, content, "Go"); (err != nil) != test.wantErr {
 				t.Fatalf("error=%v, want error=%t", err, test.wantErr)
 			}
 		})
-	}
-}
-
-// TestUSearchShardTrustedOnlyAsChecked opens a generation three times and
-// checks its shard after each open. The check trusts an untouched shard with
-// no hash. It hashes a touched shard, which passes. A touched shard with other
-// bytes of the same length fails.
-func TestUSearchShardTrustedOnlyAsChecked(t *testing.T) {
-	units, embeddings := testSemanticRowsAndVectors(t)
-	dir := filepath.Join(t.TempDir(), "semantic")
-	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head", units, embeddings); err != nil {
-		t.Fatal(err)
-	}
-	shard := filepath.Join(dir, semanticUSearchShardName(0))
-	validate := func() (bool, error) {
-		t.Helper()
-		generation, err := openSemanticGenerationForSearch(dir, "head")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = generation.Close() }()
-		before := semanticShardsHashed.Load()
-		err = generation.validateUSearchShard(0)
-		return semanticShardsHashed.Load() > before, err
-	}
-	if hashed, err := validate(); hashed || err != nil {
-		t.Fatalf("untouched shard: hashed=%t err=%v, want trusted", hashed, err)
-	}
-	later := time.Now().Add(time.Minute)
-	if err := os.Chtimes(shard, later, later); err != nil {
-		t.Fatal(err)
-	}
-	if hashed, err := validate(); !hashed || err != nil {
-		t.Fatalf("touched shard: hashed=%t err=%v, want a passing full check", hashed, err)
-	}
-	content, err := os.ReadFile(shard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	content[0] ^= 0xff
-	if err := os.WriteFile(shard, content, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := validate(); err == nil {
-		t.Fatal("a changed shard of the same length passed")
 	}
 }
 
@@ -1113,14 +921,11 @@ func TestFullCheckRejectsRowWithWrongID(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest.RowsFile = artifact
-	manifest.RowsCheck = semanticRowsCheck{}
-	if err := os.Remove(filepath.Join(dir, semanticManifestFile)); err != nil {
+	manifest.RowsCheck = fileStamp{}
+	if err := writeCacheJSON(dir, semanticManifestFile, manifest); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeSemanticManifest(filepath.Join(dir, semanticManifestFile), manifest); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openSemanticGenerationForSearch(dir, "head"); err == nil {
+	if _, err := openSemanticGeneration(dir, "head"); err == nil {
 		t.Fatal("a row with a wrong unit ID passed the full check")
 	}
 }

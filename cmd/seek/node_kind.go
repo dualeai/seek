@@ -11,8 +11,12 @@ type nodeKind interface {
 	// last complete index (corpusStale).
 	prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error)
 	// estimate gives the cache bytes of the node's next generation and
-	// whether the search rebuilds it (cache_budget.go).
-	estimate(ctx context.Context, plan node, vectors, probe bool) (bytes int64, rebuild bool, err error)
+	// whether the search can rebuild it (cache_budget.go). A node that does
+	// not rebuild gives 0 bytes: the caller counts its ledger size. It calls
+	// rebuilding as soon as it knows that the node rebuilds, before it counts
+	// the bytes. Without probe it can report a rebuild that the probe pass
+	// rules out.
+	estimate(ctx context.Context, plan node, q *budgetQuery, probe bool, rebuilding func()) (bytes int64, rebuild bool, err error)
 }
 
 // gitNode is the kind of a Git work tree.
@@ -25,7 +29,7 @@ type folderNode struct{}
 func (g *gitNode) prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error) {
 	state, err := gitNodeState(ctx, plan, g.paths)
 	if err != nil {
-		return openedNode{}, gitCorpusError(g.paths.RepoDir, plan.indexDir, err)
+		return openedNode{}, newCorpusError(corpusKindGit, g.paths.RepoDir, plan.indexDir, err)
 	}
 	// One combined whole-repo index serves both scoped and unscoped
 	// searches; the scope applies at search time.
@@ -56,14 +60,15 @@ func (g *gitNode) prepare(ctx context.Context, plan node, execution searchExecut
 // prepare builds the folder's index. A folder whose update fails while shards
 // exist serves them with a warning.
 func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecution) (openedNode, error) {
-	indexState, err := ensureFolderCorpusFreshWithExecution(ctx, plan, execution)
+	demand := &semanticDemand{plan: plan, query: execution.query, operands: execution.operands}
+	indexState, err := ensureFolderCorpusFreshWithExecution(ctx, plan, execution, demand)
 	if err != nil {
 		if !plan.servesStale(err) {
 			return openedNode{}, err
 		}
 		indexState = corpusStale
 	}
-	capture := plan.folder
+	captured := plan.folder
 	// After a tree change, the shared capture is stale, and this prepare
 	// walked the folder again. The index's state file then holds the state
 	// that it built or checked. Without this state, a node read again after a
@@ -75,12 +80,13 @@ func (*folderNode) prepare(ctx context.Context, plan node, execution searchExecu
 	return openedNode{
 		plan:       plan,
 		indexState: indexState,
+		warm:       demand.warm,
 		// The walk state and the model path base give the semantic source
 		// (folderSemanticSource). The read checks the state under the lock
 		// (readStateFile in readNodeEvidence).
 		version: func() (string, string, bool) {
-			if state, _, ok := capture.current(); ok {
-				return state, plan.folderSemanticSource(state), true
+			if walk, ok := captured.current(); ok {
+				return walk.stateHash, plan.folderSemanticSource(walk.stateHash), true
 			}
 			return built, plan.folderSemanticSource(built), built != ""
 		},

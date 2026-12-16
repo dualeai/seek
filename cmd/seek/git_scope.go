@@ -27,6 +27,24 @@ type gitScopeOperand struct {
 	dir  bool
 }
 
+// scopeGitPlan completes plan, the corpus plan of the Git node at paths
+// (buildGitCorpusPlan): it sets the kind behavior and the scope.
+// operands are the paths that the search covers; none, or the work-tree root,
+// covers the whole node. A scoped search reads the combined whole-repository
+// index; the scope applies at search time.
+func scopeGitPlan(plan node, paths gitPaths, operands []gitScopeOperand) (node, error) {
+	plan.behavior = &gitNode{paths: paths}
+	if len(operands) == 0 {
+		return plan, nil
+	}
+	scope, err := gitScopeQuery(plan.root, operands)
+	if err != nil {
+		return node{}, err
+	}
+	plan.scope = scope
+	return plan, nil
+}
+
 // gitScopeQuery gives the search-time filter that restricts a Git corpus
 // search to the path operands below the work-tree root. An operand at the root
 // selects the whole work tree: the filter is nil. A directory that another

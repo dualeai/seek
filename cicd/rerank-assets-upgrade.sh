@@ -23,13 +23,6 @@ tokenizers_darwin_arm64_url="${tokenizers_release}/libtokenizers.darwin-arm64.ta
 tokenizers_linux_amd64_url="${tokenizers_release}/libtokenizers.linux-amd64.tar.gz"
 tokenizers_linux_arm64_url="${tokenizers_release}/libtokenizers.linux-arm64.tar.gz"
 
-usearch_version=2.26.5
-usearch_release="https://github.com/unum-cloud/USearch/releases/download/v${usearch_version}"
-usearch_darwin_amd64_url="${usearch_release}/usearch_macos_x86_64_${usearch_version}.zip"
-usearch_darwin_arm64_url="${usearch_release}/usearch_macos_arm64_${usearch_version}.zip"
-usearch_linux_amd64_url="${usearch_release}/usearch_linux_amd64_${usearch_version}.so"
-usearch_linux_arm64_url="${usearch_release}/usearch_linux_arm64_${usearch_version}.so"
-
 # The NumKong release libraries hold the vector kernels (semantic_numkong.go).
 # Seek pins 7.8.4: its release has a library for each of the four release
 # targets. 7.8.5 has none for three of them.
@@ -52,7 +45,7 @@ ort_linux_amd64_url="https://github.com/microsoft/onnxruntime/releases/download/
 ort_linux_arm64_url="https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/onnxruntime-linux-aarch64-${ort_version}.tgz"
 ort_notices_url="https://raw.githubusercontent.com/microsoft/onnxruntime/v${ort_version}/ThirdPartyNotices.txt"
 
-for command_name in awk cmp curl tar unzip uv wc zstd; do
+for command_name in awk cmp curl tar uv wc zstd; do
 	command -v "${command_name}" >/dev/null 2>&1 || fail "missing command: ${command_name}"
 done
 replace_if_changed() {
@@ -103,17 +96,6 @@ extract_runtime() {
 	replace_if_changed "${label}" "${temporary}" "${destination}" 0755
 }
 
-extract_zip_member() {
-	local label=$1
-	local archive=$2
-	local member=$3
-	local destination=$4
-	local temporary="${destination}.tmp.$$"
-
-	unzip -p "${archive}" "${member}" >"${temporary}"
-	replace_if_changed "${label}" "${temporary}" "${destination}" 0755
-}
-
 require_sha256() {
 	local label=$1
 	local path=$2
@@ -131,14 +113,12 @@ write_runtime_manifest() {
 	local file_name=$2
 	local source=$3
 	local destination=$4
-	local bytes
 	local sha256
 	local temporary="${destination}.tmp.$$"
 
-	bytes=$(wc -c < "${source}" | awk '{print $1}')
 	sha256=$(file_sha256 "${source}")
-	printf '{\n  "target": "%s",\n  "file_name": "%s",\n  "version": "%s",\n  "bytes": %s,\n  "sha256": "%s"\n}\n' \
-		"${target}" "${file_name}" "${ort_version}" "${bytes}" "${sha256}" > "${temporary}"
+	printf '{\n  "target": "%s",\n  "file_name": "%s",\n  "version": "%s",\n  "sha256": "%s"\n}\n' \
+		"${target}" "${file_name}" "${ort_version}" "${sha256}" > "${temporary}"
 	replace_if_changed "tracked ONNX Runtime ${target} manifest" \
 		"${temporary}" "${destination}" 0644
 }
@@ -162,12 +142,6 @@ tokenizers_darwin_amd64_archive="${source_dir}/libtokenizers-${tokenizers_versio
 tokenizers_darwin_arm64_archive="${source_dir}/libtokenizers-${tokenizers_version}-darwin-arm64.tar.gz"
 tokenizers_linux_amd64_archive="${source_dir}/libtokenizers-${tokenizers_version}-linux-amd64.tar.gz"
 tokenizers_linux_arm64_archive="${source_dir}/libtokenizers-${tokenizers_version}-linux-arm64.tar.gz"
-usearch_darwin_amd64_archive="${source_dir}/usearch-macos-x86_64-${usearch_version}.zip"
-usearch_darwin_arm64_archive="${source_dir}/usearch-macos-arm64-${usearch_version}.zip"
-usearch_darwin_amd64_source="${work_dir}/libusearch-darwin-amd64-${usearch_version}.dylib"
-usearch_darwin_arm64_source="${work_dir}/libusearch-darwin-arm64-${usearch_version}.dylib"
-usearch_linux_amd64_source="${source_dir}/libusearch-linux-amd64-${usearch_version}.so"
-usearch_linux_arm64_source="${source_dir}/libusearch-linux-arm64-${usearch_version}.so"
 numkong_darwin_amd64_source="${source_dir}/libnumkong-darwin-amd64-${numkong_version}.dylib"
 numkong_darwin_arm64_source="${source_dir}/libnumkong-darwin-arm64-${numkong_version}.dylib"
 numkong_linux_amd64_source="${source_dir}/libnumkong-linux-amd64-${numkong_version}.so"
@@ -191,14 +165,6 @@ download "tokenizers linux-amd64 archive" "${tokenizers_linux_amd64_url}" \
 	"${tokenizers_linux_amd64_archive}"
 download "tokenizers linux-arm64 archive" "${tokenizers_linux_arm64_url}" \
 	"${tokenizers_linux_arm64_archive}"
-download "USearch darwin-amd64 archive" "${usearch_darwin_amd64_url}" \
-	"${usearch_darwin_amd64_archive}"
-download "USearch darwin-arm64 archive" "${usearch_darwin_arm64_url}" \
-	"${usearch_darwin_arm64_archive}"
-download "USearch linux-amd64 library" "${usearch_linux_amd64_url}" \
-	"${usearch_linux_amd64_source}"
-download "USearch linux-arm64 library" "${usearch_linux_arm64_url}" \
-	"${usearch_linux_arm64_source}"
 download "NumKong darwin-amd64 library" "${numkong_darwin_amd64_url}" \
 	"${numkong_darwin_amd64_source}"
 download "NumKong darwin-arm64 library" "${numkong_darwin_arm64_url}" \
@@ -224,12 +190,6 @@ extract_runtime "ONNX Runtime linux-arm64 source" \
 	"${ort_linux_arm64_archive}" \
 	"onnxruntime-linux-aarch64-${ort_version}/lib/libonnxruntime.so.${ort_version}" \
 	"${ort_linux_arm64_source}"
-extract_zip_member "USearch darwin-amd64 library" \
-	"${usearch_darwin_amd64_archive}" "libusearch_c.dylib" \
-	"${usearch_darwin_amd64_source}"
-extract_zip_member "USearch darwin-arm64 library" \
-	"${usearch_darwin_arm64_archive}" "libusearch_c.dylib" \
-	"${usearch_darwin_arm64_source}"
 
 uv run --script "${repo_root}/cicd/lateon-static-fp16.py" \
 	"${model_source}" "${model_fp16_source}"
@@ -260,14 +220,6 @@ package_asset "tracked ONNX Runtime linux-amd64" "${ort_linux_amd64_source}" \
 	"${repo_root}/cmd/seek/rerank_assets_linux_amd64/libonnxruntime.so.zst"
 package_asset "tracked ONNX Runtime linux-arm64" "${ort_linux_arm64_source}" \
 	"${repo_root}/cmd/seek/rerank_assets_linux_arm64/libonnxruntime.so.zst"
-package_asset "tracked USearch darwin-amd64" "${usearch_darwin_amd64_source}" \
-	"${repo_root}/cmd/seek/semantic_assets_darwin_amd64/libusearch_c.dylib.zst"
-package_asset "tracked USearch darwin-arm64" "${usearch_darwin_arm64_source}" \
-	"${repo_root}/cmd/seek/semantic_assets_darwin_arm64/libusearch_c.dylib.zst"
-package_asset "tracked USearch linux-amd64" "${usearch_linux_amd64_source}" \
-	"${repo_root}/cmd/seek/semantic_assets_linux_amd64/libusearch_c.so.zst"
-package_asset "tracked USearch linux-arm64" "${usearch_linux_arm64_source}" \
-	"${repo_root}/cmd/seek/semantic_assets_linux_arm64/libusearch_c.so.zst"
 package_asset "tracked NumKong darwin-amd64" "${numkong_darwin_amd64_source}" \
 	"${repo_root}/cmd/seek/semantic_assets_darwin_amd64/libnumkong.dylib.zst"
 package_asset "tracked NumKong darwin-arm64" "${numkong_darwin_arm64_source}" \

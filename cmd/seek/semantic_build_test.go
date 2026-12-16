@@ -28,13 +28,13 @@ import (
 // which units it sends. It cannot prove the time or memory of a real model
 // call, or anything about the vectors or the search.
 type semanticBuildTestEmbedder struct {
-	embed func(context.Context, []semanticUnit) ([]semanticUnitEmbedding, error)
+	embed func(context.Context, []semanticUnit) ([]semanticFineVectors, error)
 }
 
 func (embedder semanticBuildTestEmbedder) EmbedSemanticUnits(
 	ctx context.Context,
 	units []semanticUnit,
-) ([]semanticUnitEmbedding, error) {
+) ([]semanticFineVectors, error) {
 	return embedder.embed(ctx, units)
 }
 
@@ -57,13 +57,13 @@ func (semanticBuildTestEmbedder) SemanticCallCPUs(context.Context) int { return 
 func (semanticBuildTestEmbedder) Close() error                         { return nil }
 
 // collectTestRows runs the collector over model batches and copied rows and
-// returns its output and the coarse blocks that it sent, by sequence.
+// returns its output.
 func collectTestRows(
 	t *testing.T,
 	dir string,
 	batches []semanticEncodedBatch,
 	copies [][]semanticCopiedRow,
-) (semanticBuildOutput, map[int]int, error) {
+) (semanticBuildOutput, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -77,15 +77,10 @@ func collectTestRows(
 		copied <- rows
 	}
 	close(copied)
-	coarseReady := make(chan semanticCoarseBatch, 64)
 	done := make(chan semanticBuildOutput, 1)
-	collectSemanticBatches(encoded, copied, dir, coarseReady, cancel, done)
-	blocks := map[int]int{}
-	for batch := range coarseReady {
-		blocks[batch.sequence] = len(batch.coarse)
-	}
+	collectSemanticBatches(encoded, copied, dir, cancel, done)
 	output := <-done
-	return output, blocks, ctx.Err()
+	return output, ctx.Err()
 }
 
 // testEmbeddedBatch returns a model batch with one unit for each of rows, each
@@ -101,26 +96,19 @@ func testEmbeddedBatch(rows []uint64, vector semanticVector) semanticEncodedBatc
 
 // TestCollectSemanticBatchesWritesRowsAtOffsets mixes model rows, out of
 // order, with rows copied from a live generation. Every row lands at its
-// offset in both vector files. The USearch stream gets the full first 128-row
-// block and the short last block.
+// offset in the vector file.
 func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 	source := &semanticGeneration{
-		vectors: testSemanticFineVectors([]semanticUnitEmbedding{
+		vectors: testSemanticFineVectors([]semanticFineVectors{
 			testSemanticUnitEmbedding(semanticVector{2: 1}), testSemanticUnitEmbedding(semanticVector{3: 1}),
 		}),
-		coarse: make([]semanticCoarseSNORM16Vectors, 2),
-	}
-	for row := range source.coarse {
-		for centroid := range source.coarse[row] {
-			source.coarse[row][centroid][2+row] = semanticSNORM16Scale
-		}
 	}
 	first := make([]uint64, 0, 128)
 	for row := range uint64(128) {
 		first = append(first, row)
 	}
 	dir := t.TempDir()
-	output, blocks, ctxErr := collectTestRows(t, dir,
+	output, ctxErr := collectTestRows(t, dir,
 		[]semanticEncodedBatch{
 			testEmbeddedBatch([]uint64{130}, semanticVector{1: 1}),
 			testEmbeddedBatch(first, semanticVector{0: 1}),
@@ -130,12 +118,8 @@ func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 	if output.err != nil || ctxErr != nil {
 		t.Fatalf("collector err=%v ctx=%v", output.err, ctxErr)
 	}
-	if output.rows != 131 || output.vectorsArtifact.Bytes != 131*semanticFineVectorBytesPerUnit ||
-		output.coarseArtifact.Bytes != 131*semanticCoarseVectorBytesPerUnit {
+	if output.rows != 131 || output.vectorsArtifact.Bytes != 131*semanticFineVectorBytesPerUnit {
 		t.Fatalf("output=%+v", output)
-	}
-	if blocks[0] != 128 || blocks[1] != 3 || len(blocks) != 2 {
-		t.Fatalf("coarse blocks=%v, want 128 and 3", blocks)
 	}
 	fine, err := os.ReadFile(filepath.Join(dir, semanticVectorsFile))
 	if err != nil {
@@ -146,13 +130,6 @@ func TestCollectSemanticBatchesWritesRowsAtOffsets(t *testing.T) {
 		if code := binary.LittleEndian.Uint16(fine[at:]); code != semanticF16One {
 			t.Errorf("row %d dimension %d holds %d", row, dimension, code)
 		}
-	}
-	coarse, err := os.ReadFile(filepath.Join(dir, semanticCoarseFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if at := 129*semanticCoarseVectorBytesPerUnit + 3*2; int16(binary.LittleEndian.Uint16(coarse[at:])) != semanticSNORM16Scale {
-		t.Error("the copied coarse row is not at its offset")
 	}
 }
 
@@ -172,7 +149,7 @@ func TestCollectSemanticBatchesRejectsInvalidInput(t *testing.T) {
 		"invalid":    {invalid},
 	} {
 		t.Run(name, func(t *testing.T) {
-			output, _, ctxErr := collectTestRows(t, t.TempDir(), batches, nil)
+			output, ctxErr := collectTestRows(t, t.TempDir(), batches, nil)
 			if output.err == nil || !errors.Is(ctxErr, context.Canceled) {
 				t.Fatalf("err=%v ctx=%v, want a failed, canceled build", output.err, ctxErr)
 			}
@@ -181,18 +158,15 @@ func TestCollectSemanticBatchesRejectsInvalidInput(t *testing.T) {
 }
 
 // TestCollectSemanticBatchesAcceptsNoRows collects no row: the build succeeds
-// with two empty vector files and sends no block.
+// with an empty vector file.
 func TestCollectSemanticBatchesAcceptsNoRows(t *testing.T) {
 	dir := t.TempDir()
-	output, blocks, ctxErr := collectTestRows(t, dir, nil, nil)
-	if output.err != nil || ctxErr != nil || output.rows != 0 || len(blocks) != 0 ||
-		output.vectorsArtifact.Bytes != 0 || output.coarseArtifact.Bytes != 0 {
-		t.Fatalf("empty build output=%+v blocks=%v ctx=%v", output, blocks, ctxErr)
+	output, ctxErr := collectTestRows(t, dir, nil, nil)
+	if output.err != nil || ctxErr != nil || output.rows != 0 || output.vectorsArtifact.Bytes != 0 {
+		t.Fatalf("empty build output=%+v ctx=%v", output, ctxErr)
 	}
-	for _, name := range []string{semanticVectorsFile, semanticCoarseFile} {
-		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Size() != 0 {
-			t.Fatalf("%s: %v", name, err)
-		}
+	if info, err := os.Stat(filepath.Join(dir, semanticVectorsFile)); err != nil || info.Size() != 0 {
+		t.Fatalf("%s: %v", semanticVectorsFile, err)
 	}
 }
 
@@ -203,7 +177,7 @@ func TestCollectSemanticBatchesCancelsAfterVectorCreationFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, semanticVectorsFile), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	output, _, ctxErr := collectTestRows(t, dir, nil, nil)
+	output, ctxErr := collectTestRows(t, dir, nil, nil)
 	if !errors.Is(output.err, os.ErrExist) || !errors.Is(ctxErr, context.Canceled) {
 		t.Fatalf("err=%v ctx=%v, want an existing-file error and cancellation", output.err, ctxErr)
 	}
@@ -237,7 +211,7 @@ func TestEncodeSemanticBatchesAdmitsReadyWorkAfterOneCallCompletes(t *testing.T)
 		embedder := semanticBuildTestEmbedder{embed: func(
 			_ context.Context,
 			units []semanticUnit,
-		) ([]semanticUnitEmbedding, error) {
+		) ([]semanticFineVectors, error) {
 			current := active.Add(1)
 			defer active.Add(-1)
 			for observed := peak.Load(); current > observed; observed = peak.Load() {
@@ -254,18 +228,17 @@ func TestEncodeSemanticBatchesAdmitsReadyWorkAfterOneCallCompletes(t *testing.T)
 			case 3:
 				fourthOnce.Do(func() { close(fourthStarted) })
 			}
-			return make([]semanticUnitEmbedding, len(units)), nil
+			return make([]semanticFineVectors, len(units)), nil
 		}}
 		clock := time.Unix(1, 0)
-		resources := searchResources{
-			now: func() time.Time {
+		resources := newSearchResources(
+			func() time.Time {
 				clock = clock.Add(time.Second)
 				return clock
 			},
-			effectiveCPUs:   func() int { return 2 },
-			availableMemory: func() int64 { return 1 << 30 },
-			callCPUs:        1,
-		}
+			func() int { return 2 },
+			func() int64 { return 1 << 30 },
+		).withModelCallCost(1)
 		encoded := make(chan semanticEncodedBatch, 4)
 		done := make(chan struct{})
 		go func() {
@@ -351,7 +324,7 @@ func TestEncodeSemanticBatchesTracksLiveCPULimit(t *testing.T) {
 		embedder := semanticBuildTestEmbedder{embed: func(
 			callCtx context.Context,
 			units []semanticUnit,
-		) ([]semanticUnitEmbedding, error) {
+		) ([]semanticFineVectors, error) {
 			currentPhase := phase.Load()
 			current := active.Add(1)
 			defer active.Add(-1)
@@ -379,22 +352,17 @@ func TestEncodeSemanticBatchesTracksLiveCPULimit(t *testing.T) {
 			case <-step:
 			case <-callCtx.Done():
 			}
-			return make([]semanticUnitEmbedding, len(units)), nil
+			return make([]semanticFineVectors, len(units)), nil
 		}}
 		var clock atomic.Int64
 		encoded := make(chan semanticEncodedBatch, batchCount)
 		done := make(chan struct{})
 		go func() {
-			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-				now: func() time.Time {
-					return time.Unix(clock.Add(1), 0)
-				},
-				effectiveCPUs: func() int { return int(effectiveCPUs.Load()) },
-				availableMemory: func() int64 {
-					return 1 << 30
-				},
-				callCPUs: 1,
-			})
+			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, newSearchResources(
+				func() time.Time { return time.Unix(clock.Add(1), 0) },
+				func() int { return int(effectiveCPUs.Load()) },
+				func() int64 { return 1 << 30 },
+			).withModelCallCost(1))
 			close(done)
 		}()
 
@@ -454,7 +422,7 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 		embedder := semanticBuildTestEmbedder{embed: func(
 			callCtx context.Context,
 			units []semanticUnit,
-		) ([]semanticUnitEmbedding, error) {
+		) ([]semanticFineVectors, error) {
 			row := units[0].row
 			current := active.Add(1)
 			defer active.Add(-1)
@@ -476,20 +444,17 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 			case <-step:
 			case <-callCtx.Done():
 			}
-			return make([]semanticUnitEmbedding, len(units)), nil
+			return make([]semanticFineVectors, len(units)), nil
 		}}
 		var clock atomic.Int64
 		encoded := make(chan semanticEncodedBatch, batchCount)
 		done := make(chan struct{})
 		go func() {
-			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-				now: func() time.Time {
-					return time.Unix(clock.Add(1), 0)
-				},
-				effectiveCPUs:   func() int { return 4 },
-				availableMemory: available.Load,
-				callCPUs:        1,
-			})
+			encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, newSearchResources(
+				func() time.Time { return time.Unix(clock.Add(1), 0) },
+				func() int { return 4 },
+				available.Load,
+			).withModelCallCost(1))
 			close(done)
 		}()
 
@@ -510,8 +475,9 @@ func TestEncodeSemanticBatchesTracksLiveMemoryHeadroom(t *testing.T) {
 
 // TestEncodeSemanticBatchesCancellationReleasesAllWeights fails every model
 // call of 4 batches that share one read-weight owner. The scheduler reports
-// the failure and cancels, and the deferred check finds all the read weight
-// released.
+// the failure and cancels. At the end the CPU gate holds no lease, so a later
+// model call of the command does not wait. The deferred check finds all the
+// read weight released.
 func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 	checkWeight := withReadSemLock(t)
 	defer checkWeight()
@@ -541,16 +507,12 @@ func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 	embedder := semanticBuildTestEmbedder{embed: func(
 		context.Context,
 		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
+	) ([]semanticFineVectors, error) {
 		return nil, wantErr
 	}}
 	encoded := make(chan semanticEncodedBatch, batchCount)
-	encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, searchResources{
-		now:             time.Now,
-		effectiveCPUs:   func() int { return 2 },
-		availableMemory: func() int64 { return 1 << 30 },
-		callCPUs:        1,
-	})
+	resources := newSearchResources(time.Now, func() int { return 2 }, func() int64 { return 1 << 30 }).withModelCallCost(1)
+	encodeSemanticBatches(ctx, embedder, batches, encoded, cancel, resources)
 
 	var sawFailure bool
 	for batch := range encoded {
@@ -558,6 +520,12 @@ func TestEncodeSemanticBatchesCancellationReleasesAllWeights(t *testing.T) {
 	}
 	if !sawFailure {
 		t.Fatal("model failure was not reported")
+	}
+	resources.cpu.mu.Lock()
+	used := resources.cpu.used
+	resources.cpu.mu.Unlock()
+	if used != 0 {
+		t.Fatalf("the CPU gate holds %d after the failed calls, want 0", used)
 	}
 }
 
@@ -581,7 +549,7 @@ func TestBuildSemanticGenerationReleasesSourceWeightOnModelFailure(t *testing.T)
 	embedder := semanticBuildTestEmbedder{embed: func(
 		context.Context,
 		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
+	) ([]semanticFineVectors, error) {
 		return nil, wantErr
 	}}
 	err := buildSemanticGeneration(
@@ -589,7 +557,7 @@ func TestBuildSemanticGenerationReleasesSourceWeightOnModelFailure(t *testing.T)
 		filepath.Join(t.TempDir(), "semantic"),
 		"source-1",
 		embedder,
-		searchResources{},
+		liveSearchResources(),
 		func(context.Context) (<-chan fileContent, func() error) {
 			return documents, func() error { return nil }
 		},
@@ -613,7 +581,7 @@ func TestBuildSemanticGenerationKeepsCollectorErrorAfterInternalCancellation(t *
 	embedder := semanticBuildTestEmbedder{embed: func(
 		context.Context,
 		[]semanticUnit,
-	) ([]semanticUnitEmbedding, error) {
+	) ([]semanticFineVectors, error) {
 		return nil, errors.New("unexpected model call")
 	}}
 	err := buildSemanticGeneration(
@@ -621,7 +589,7 @@ func TestBuildSemanticGenerationKeepsCollectorErrorAfterInternalCancellation(t *
 		dir,
 		"source-collector-error",
 		embedder,
-		searchResources{},
+		liveSearchResources(),
 		func(ctx context.Context) (<-chan fileContent, func() error) {
 			documents := make(chan fileContent)
 			go func() {
@@ -643,53 +611,24 @@ func TestBuildSemanticGenerationKeepsCollectorErrorAfterInternalCancellation(t *
 	}
 }
 
-// TestBuildSemanticGenerationKeepsGraphErrorAfterInternalCancellation puts a
-// directory where the first graph shard goes, so the shard save fails and
-// cancels the build. The source then reports that cancellation, as the Git
-// source does after an internal cancel. The build returns the save error, not
-// the cancellation.
-func TestBuildSemanticGenerationKeepsGraphErrorAfterInternalCancellation(t *testing.T) {
-	requireTools(t)
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, semanticUSearchShardName(0)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	documents := make(chan fileContent, 1)
-	documents <- fileContent{name: "app.go", content: []byte("package sample\nfunc Alpha() {}\n")}
-	close(documents)
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-		embeddings := make([]semanticUnitEmbedding, len(units))
-		for index := range embeddings {
-			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
-		}
-		return embeddings, nil
-	}}
-	err := buildSemanticGeneration(t.Context(), dir, "source-graph-error", embedder, searchResources{},
-		func(ctx context.Context) (<-chan fileContent, func() error) {
-			return documents, ctx.Err
-		}, &semanticReuseIndex{})
-	if err == nil || errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "USearch") {
-		t.Fatalf("semantic build error=%v, want the graph shard save error", err)
-	}
-}
-
 // semanticStubParser finds no symbol, so each file is one unit.
 type semanticStubParser struct{}
 
 func (semanticStubParser) Parse(string, []byte) ([]*ctags.Entry, error) { return nil, nil }
 func (semanticStubParser) Close()                                       {}
 
-// TestExtractSemanticDocumentsSendsWindowError gives the extractor a nil
-// tokenizer, which reports itself closed, so the window split of its one file
-// fails. The extractor must send that error to the build loop, which keeps the
-// first error of the build.
+// TestExtractSemanticDocumentsSendsWindowError gives the extractor a tokenizer
+// with no native tokenizer, which reports itself closed, so the window split
+// of its one file fails. The extractor must send that error to the build loop,
+// which keeps the first error of the build.
 func TestExtractSemanticDocumentsSendsWindowError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		jobs := make(chan semanticSourceDocument, 1)
 		jobs <- semanticSourceDocument{content: fileContent{name: "app.go", content: []byte("package sample\nfunc Alpha() {}\n")}}
 		close(jobs)
 		results := make(chan semanticExtractedFile)
-		go extractSemanticDocuments(t.Context(), semanticStubParser{}, nil, &semanticReuseIndex{}, searchResources{}, jobs, results)
+		tools := &semanticExtractTools{parser: semanticStubParser{}, tokenizer: &lateOnTokenizer{}}
+		go extractSemanticDocuments(t.Context(), tools, &semanticReuseIndex{}, liveSearchResources(), jobs, results)
 		synctest.Wait()
 		select {
 		case result := <-results:
@@ -716,15 +655,15 @@ func TestBuildSemanticGenerationHashesRawContent(t *testing.T) {
 	documents := make(chan fileContent, 1)
 	documents <- fileContent{name: "raw.txt", content: []byte{'a', 0xff, 'b'}}
 	close(documents)
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-		embeddings := make([]semanticUnitEmbedding, len(units))
+	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
+		embeddings := make([]semanticFineVectors, len(units))
 		for index := range embeddings {
 			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
 		}
 		return embeddings, nil
 	}}
 	dir := filepath.Join(t.TempDir(), "semantic")
-	if err := buildSemanticGeneration(t.Context(), dir, "source-raw", embedder, searchResources{},
+	if err := buildSemanticGeneration(t.Context(), dir, "source-raw", embedder, liveSearchResources(),
 		func(context.Context) (<-chan fileContent, func() error) {
 			return documents, func() error { return nil }
 		}, &semanticReuseIndex{}); err != nil {
@@ -734,12 +673,11 @@ func TestBuildSemanticGenerationHashesRawContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(filepath.Join(dir, semanticRowsFile))
+	data, err := os.ReadFile(filepath.Join(dir, semanticRowsFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := readSemanticRowsFrom(file, manifest.Rows, false)
-	_ = file.Close()
+	rows, err := parseSemanticRows(data, manifest.Rows, false)
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("rows=%d err=%v, want the rows of raw.txt", len(rows), err)
 	}
@@ -847,20 +785,33 @@ func TestSemanticConcurrencyControllerIgnoresSourceLimitedWindow(t *testing.T) {
 	}
 }
 
+// measureControllerWidth runs one whole measurement window at the width of
+// controller, as encodeSemanticBatches does. Each call has the row count rows,
+// and the calls end one second after start. Then it calls evaluate and returns
+// the width that evaluate sets.
+func measureControllerWidth(t *testing.T, controller *semanticConcurrencyController, start time.Time, rows, cpuLimit int, available int64) int {
+	t.Helper()
+	width := controller.activeLimit(cpuLimit)
+	controller.noteActive(width, start)
+	for calls := 1; !controller.noteCompletion(rows); calls++ {
+		if calls > 2*width {
+			t.Fatalf("the window at width %d did not end", width)
+		}
+	}
+	controller.evaluate(start.Add(time.Second), cpuLimit, available)
+	return controller.activeLimit(cpuLimit)
+}
+
 // TestSemanticConcurrencyControllerDoesNotLearnMemoryFromSourceGap measures a
 // memory drop over a window with a source gap. The controller learns no call
 // cost from that drop, so the width grows.
 func TestSemanticConcurrencyControllerDoesNotLearnMemoryFromSourceGap(t *testing.T) {
 	started := time.Unix(1, 0)
-	controller := &semanticConcurrencyController{
-		limit:             2,
-		previousLimit:     1,
-		bestLimit:         1,
-		performanceCPUs:   8,
-		growthCost:        7,
-		windowAvailable:   1_000,
-		growthSampleValid: true,
-		warmupDone:        true,
+	// The warm-up call takes 7 bytes of the free memory: a cost of 7 for each
+	// added call. Then the width is 2.
+	controller := newSemanticConcurrencyController(started, 1_007)
+	if got := measureControllerWidth(t, controller, started, 128, 8, 1_000); got != 2 {
+		t.Fatalf("warm-up width=%d, want 2", got)
 	}
 	controller.noteActive(2, started)
 	controller.noteStarved()
@@ -882,17 +833,13 @@ func TestSemanticConcurrencyControllerDoesNotLearnMemoryFromSourceGap(t *testing
 // and measures the widths again.
 func TestSemanticConcurrencyControllerReopensCeilingAfterSourceEpoch(t *testing.T) {
 	started := time.Unix(1, 0)
-	controller := &semanticConcurrencyController{
-		limit:              8,
-		previousLimit:      8,
-		bestLimit:          8,
-		performanceCeiling: 8,
-		performanceCPUs:    16,
-		bestRate:           1_024,
-		growthCost:         1,
-		windowAvailable:    1_000,
-		growthSampleValid:  true,
-		warmupDone:         true,
+	// On 16 CPUs, widths 2, 4 and 8 give 128, 256 and 1,024 rows/s. Width 16
+	// gives 512 rows/s, so the controller goes back to 8, which caps the width.
+	controller := newSemanticConcurrencyController(started, 1_001)
+	for step, probe := range []struct{ rows, want int }{{128, 2}, {32, 4}, {32, 8}, {64, 16}, {16, 8}} {
+		if got := measureControllerWidth(t, controller, started, probe.rows, 16, 1_000); got != probe.want {
+			t.Fatalf("probe %d: width=%d, want %d", step, got, probe.want)
+		}
 	}
 	controller.noteStarved()
 
@@ -1018,18 +965,13 @@ func TestSemanticConcurrencyControllerUsesMeasuredMemoryAndLiveCPU(t *testing.T)
 // best rate, and measures the widths again.
 func TestSemanticConcurrencyControllerRecalibratesAfterCPULimitChange(t *testing.T) {
 	started := time.Unix(1, 0)
-	controller := &semanticConcurrencyController{
-		limit:              2,
-		previousLimit:      2,
-		bestLimit:          2,
-		performanceCeiling: 2,
-		performanceCPUs:    8,
-		bestRate:           512,
-		growthCost:         1,
-		windowStarted:      started,
-		windowAvailable:    1_000,
-		growthSampleValid:  true,
-		warmupDone:         true,
+	// On 8 CPUs, width 2 gives 512 rows/s and width 4 gives 256, so the
+	// controller goes back to 2, which caps the width.
+	controller := newSemanticConcurrencyController(started, 1_001)
+	for step, probe := range []struct{ rows, want int }{{128, 2}, {128, 4}, {32, 2}} {
+		if got := measureControllerWidth(t, controller, started, probe.rows, 8, 1_000); got != probe.want {
+			t.Fatalf("probe %d: width=%d, want %d", step, got, probe.want)
+		}
 	}
 	controller.noteActive(2, started)
 	if got := controller.activeLimit(16); got != 2 {
@@ -1078,22 +1020,22 @@ func TestBuildSemanticFolderGenerationFailsOnTransientRead(t *testing.T) {
 		selected = append(selected, testFolderCandidate(t, name, filepath.Join(folder, name)))
 	}
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "b.go" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	t.Cleanup(func() { folderOpenFile = realOpen })
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-		embeddings := make([]semanticUnitEmbedding, len(units))
+	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
+		embeddings := make([]semanticFineVectors, len(units))
 		for index := range embeddings {
 			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
 		}
 		return embeddings, nil
 	}}
 	dir := filepath.Join(t.TempDir(), "semantic")
-	err := buildSemanticFolderGeneration(t.Context(), selected, t.TempDir(), "", "", dir, "source", embedder, liveSearchResources())
+	err := buildSemanticFolderGeneration(t.Context(), selected, t.TempDir(), "", "", dir, "source", embedder, liveSearchResources(), false)
 	if !errors.Is(err, syscall.EMFILE) {
 		t.Fatalf("err=%v, want EMFILE", err)
 	}
@@ -1102,15 +1044,16 @@ func TestBuildSemanticFolderGenerationFailsOnTransientRead(t *testing.T) {
 	}
 }
 
-// TestStartSemanticCtagsParsersClosesTheStartedParsers starts four ctags
-// workers at the same time. One start gets a fatal error, and the three others
-// start. The start returns that error and stops the three ctags processes.
-// The script selects the failed start with set -C: the shell then creates the
-// file with O_EXCL, so exactly one start creates it. The script does not use
-// mkdir: before 0.11.0, the uutils mkdir of the Ubuntu 26.04 runners exits 0
-// when a concurrent call has made the folder first
+// TestSemanticBuildClosesTheStartedParsersAfterAFailedStart builds eight
+// files, so several extraction workers start a ctags parser at the same time.
+// One start gets a fatal error, and the others start. The build returns that
+// error and stops every ctags process that started. The script selects the
+// failed start with set -C: the shell then creates the file with O_EXCL, so
+// exactly one start creates it. The script does not use mkdir. Before 0.11.0,
+// the uutils mkdir of the Ubuntu 26.04 runners exits 0 when a concurrent call
+// has made the folder first
 // (https://github.com/uutils/coreutils/issues/13970).
-func TestStartSemanticCtagsParsersClosesTheStartedParsers(t *testing.T) {
+func TestSemanticBuildClosesTheStartedParsersAfterAFailedStart(t *testing.T) {
 	dir := t.TempDir()
 	command := filepath.Join(dir, "ctags")
 	writeExecutable(t, command, `#!/bin/sh
@@ -1124,16 +1067,24 @@ exec cat >/dev/null
 `)
 	t.Setenv("CTAGS_COMMAND", command)
 	t.Setenv("ZQ_CTAGS_DIR", dir)
-	parsers, err := startSemanticCtagsParsers(4)
-	if err == nil || parsers != nil {
-		t.Fatalf("parsers=%v err=%v, want no parser and an error", parsers, err)
+	documents := make(chan fileContent, 8)
+	for index := range 8 {
+		documents <- makeFileContent(t, "app"+strconv.Itoa(index)+".go", []byte("package sample\nfunc Alpha() {}\n"))
 	}
-	if !strings.HasPrefix(err.Error(), "start semantic ctags worker: ") || !strings.Contains(err.Error(), "zqfatal") {
-		t.Fatalf("err=%q, want the start error of the failed worker", err)
+	close(documents)
+	embedder := semanticBuildTestEmbedder{embed: func(context.Context, []semanticUnit) ([]semanticFineVectors, error) {
+		return nil, errors.New("unexpected model call")
+	}}
+	err := buildSemanticGeneration(t.Context(), filepath.Join(t.TempDir(), "semantic"), "source-ctags", embedder,
+		liveSearchResources(), func(context.Context) (<-chan fileContent, func() error) {
+			return documents, func() error { return nil }
+		}, &semanticReuseIndex{})
+	if err == nil || !strings.HasPrefix(err.Error(), "start semantic ctags worker: ") || !strings.Contains(err.Error(), "zqfatal") {
+		t.Fatalf("err=%v, want the start error of the failed worker", err)
 	}
 	pids, err := filepath.Glob(filepath.Join(dir, "pid.*"))
-	if err != nil || len(pids) != 3 {
-		t.Fatalf("started workers %v (err=%v), want 3", pids, err)
+	if err != nil || len(pids) == 0 {
+		t.Fatalf("started workers %v (err=%v), want one or more", pids, err)
 	}
 	for _, path := range pids {
 		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Ext(path), "."))

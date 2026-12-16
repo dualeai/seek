@@ -18,7 +18,6 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/query"
-	"golang.org/x/sync/errgroup"
 	"log/slog"
 	"path/filepath"
 )
@@ -138,27 +137,15 @@ func loadShards(indexDir string) ([]zoekt.Searcher, error) {
 // loadShardPaths opens the shards at paths, which must not be empty. On an
 // error it closes the shards that it opened.
 func loadShardPaths(paths []string) ([]zoekt.Searcher, error) {
-	// The shards load in parallel to overlap mmap and metadata parsing; one
-	// shard loads with no goroutine. The searchers keep the path order, which
-	// the BM25 rescore reads.
-	searchers := make([]zoekt.Searcher, len(paths))
-	errs := make([]error, len(paths))
-	if len(paths) == 1 {
-		searchers[0], errs[0] = openShard(paths[0])
-	} else {
-		var wg sync.WaitGroup
-		for index, path := range paths {
-			wg.Go(func() { searchers[index], errs[index] = openShard(path) })
-		}
-		wg.Wait()
-	}
-	for index, err := range errs {
+	// The shards load in parallel to overlap mmap and metadata parsing. The
+	// searchers keep the path order, which the BM25 rescore reads.
+	return openAll(len(paths), func(index int) (zoekt.Searcher, error) {
+		searcher, err := openShard(paths[index])
 		if err != nil {
-			closeShards(slices.DeleteFunc(searchers, func(s zoekt.Searcher) bool { return s == nil }))
 			return nil, fmt.Errorf("%w: load shard %s: %w", errShardUnloadable, paths[index], err)
 		}
-	}
-	return searchers, nil
+		return searcher, nil
+	}, zoekt.Searcher.Close)
 }
 
 // errShardUnloadable marks index damage. That is a shard that exists but that
@@ -315,6 +302,26 @@ func closeShards(searchers []zoekt.Searcher) {
 	}
 }
 
+// openAll runs open for every index at the same time (runEach). When any open
+// fails, it releases every opened value and returns the first error by index.
+func openAll[T any](n int, open func(int) (T, error), release func(T)) ([]T, error) {
+	values := make([]T, n)
+	errs := make([]error, n)
+	runEach(n, callWork, func(index int) { values[index], errs[index] = open(index) })
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		for index, value := range values {
+			if errs[index] == nil {
+				release(value)
+			}
+		}
+		return nil, err
+	}
+	return values, nil
+}
+
 // bm25ShardParts prepares the rescore of a bm25 search. It records each
 // shard's counts for the command's average and asks Zoekt for its score debug
 // line. It returns the function that rebuilds each hit's parts. It returns nil
@@ -333,19 +340,11 @@ func bm25ShardParts(ctx context.Context, searchers []zoekt.Searcher, paths []str
 	// The paths are one node's shards, in its index directory.
 	record := readShardStatsRecord(filepath.Dir(paths[0]))
 	shards := make([]shardLengthStats, len(paths))
-	var group errgroup.Group
-	group.SetLimit(runtime.GOMAXPROCS(0))
-	for index, path := range paths {
-		group.Go(func() error {
-			stats, err := record.stats(ctx, path, searchers[index])
-			if err != nil {
-				return err
-			}
-			shards[index] = stats
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
+	errs := make([]error, len(paths))
+	runEach(len(paths), hostWork, func(index int) {
+		shards[index], errs[index] = record.stats(ctx, paths[index], searchers[index])
+	})
+	if err := errors.Join(errs...); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -440,26 +439,15 @@ func searchLoadedShards(
 		roundScores(r.Files)
 		return r.Files, nil
 	}
-	// The shard searches run on GOMAXPROCS goroutines. shardMax gives a
-	// corpus of many GiB hundreds of shards, and parallel searches make the
-	// query cost the maximum of the shards, not their sum. One shard needs no
-	// goroutine. Every shard search runs to its end, and the first failed
-	// shard in order gives the error.
+	// The shard searches run at the same time, at most GOMAXPROCS at once
+	// (runEach, hostWork). A corpus of many GiB has hundreds of shards
+	// (shardMax). With such a corpus, the query costs at least the sum of the
+	// shard searches divided by GOMAXPROCS, and at least the slowest shard.
+	// Every shard search runs to its end, and the first failed shard in order
+	// gives the error.
 	results := make([][]zoekt.FileMatch, len(searchers))
 	errs := make([]error, len(searchers))
-	if len(searchers) == 1 {
-		results[0], errs[0] = searchShard(0)
-	} else {
-		var group errgroup.Group
-		group.SetLimit(runtime.GOMAXPROCS(0))
-		for i := range searchers {
-			group.Go(func() error {
-				results[i], errs[i] = searchShard(i)
-				return nil
-			})
-		}
-		_ = group.Wait()
-	}
+	runEach(len(searchers), hostWork, func(i int) { results[i], errs[i] = searchShard(i) })
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -475,59 +463,68 @@ func searchLoadedShards(
 	return cloneFileMatches(files, config), nil
 }
 
-// zoektSearch runs one Zoekt shard search. It is one of five functions that
-// recover the panics of Zoekt shard calls:
+// zoektShardCall runs one Zoekt call that reads shard files, and recovers its
+// panic. Every Zoekt shard call goes through it:
 //   - zoektSearch runs one shard search;
 //   - zoektList lists one shard's repositories;
 //   - zoektOpen parses one shard file;
 //   - zoektReadMetadata reads the repository records of one shard file;
-//   - zoektShardCall runs any other Zoekt call that reads shard files (a delta
-//     Builder reads the records of the old shards).
+//   - any other Zoekt call that reads shard files (a delta Builder reads the
+//     records of the old shards) calls it directly.
 //
 // Zoekt's index package panics where it could return an error. Its own sharded
 // searcher recovers the panic at the shard boundary (search.searchOneShard).
-// Seek calls the shards itself, so every Zoekt shard call goes through these
-// five functions. A memory fault in a damaged mapping becomes a panic too
-// (debug.SetPanicOnFault). They cover only the Zoekt call. A panic in Seek's
-// own code still stops the process, so Seek does not take its own bug for
-// index damage.
-func zoektSearch(ctx context.Context, searcher zoekt.Searcher, q query.Q, opts *zoekt.SearchOptions) (_ *zoekt.SearchResult, err error) {
-	defer recoverShardPanic(&err)
-	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	result, err := searcher.Search(ctx, q, opts)
-	return result, shardCallError(err)
-}
-
-// zoektList lists every repository of one shard, with Zoekt's default list
-// options.
-func zoektList(ctx context.Context, searcher zoekt.Searcher) (_ *zoekt.RepoList, err error) {
-	defer recoverShardPanic(&err)
-	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	list, err := searcher.List(ctx, &query.Const{Value: true}, nil)
-	return list, shardCallError(err)
-}
-
-func zoektOpen(file index.IndexFile) (_ zoekt.Searcher, err error) {
-	defer recoverShardPanic(&err)
-	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	searcher, err := index.NewSearcher(file)
-	return searcher, shardCallError(err)
-}
-
+// Seek calls the shards itself, so it recovers here. A memory fault in a
+// damaged mapping becomes a panic too (debug.SetPanicOnFault). It covers only
+// the Zoekt call. A panic in Seek's own code still stops the process, so Seek
+// does not take its own bug for index damage. recoverShardPanic stays deferred
+// in this frame, the frame that the panic reaches.
 func zoektShardCall(call func() error) (err error) {
 	defer recoverShardPanic(&err)
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	return shardCallError(call())
 }
 
+// zoektSearch runs one Zoekt shard search (zoektShardCall).
+func zoektSearch(ctx context.Context, searcher zoekt.Searcher, q query.Q, opts *zoekt.SearchOptions) (result *zoekt.SearchResult, err error) {
+	err = zoektShardCall(func() error {
+		var callErr error
+		result, callErr = searcher.Search(ctx, q, opts)
+		return callErr
+	})
+	return result, err
+}
+
+// zoektList lists every repository of one shard, with Zoekt's default list
+// options (zoektShardCall).
+func zoektList(ctx context.Context, searcher zoekt.Searcher) (list *zoekt.RepoList, err error) {
+	err = zoektShardCall(func() error {
+		var callErr error
+		list, callErr = searcher.List(ctx, &query.Const{Value: true}, nil)
+		return callErr
+	})
+	return list, err
+}
+
+// zoektOpen parses one shard file (zoektShardCall).
+func zoektOpen(file index.IndexFile) (searcher zoekt.Searcher, err error) {
+	err = zoektShardCall(func() error {
+		var callErr error
+		searcher, callErr = index.NewSearcher(file)
+		return callErr
+	})
+	return searcher, err
+}
+
 // zoektReadMetadata drops a nil record: Zoekt gives one with no error for a
-// .meta file that holds null, a damaged record.
-func zoektReadMetadata(path string) (_ []*zoekt.Repository, err error) {
-	defer recoverShardPanic(&err)
-	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	repos, _, err := index.ReadMetadataPath(path)
-	repos = slices.DeleteFunc(repos, func(repo *zoekt.Repository) bool { return repo == nil })
-	return repos, shardCallError(err)
+// .meta file that holds null, a damaged record (zoektShardCall).
+func zoektReadMetadata(path string) (repos []*zoekt.Repository, err error) {
+	err = zoektShardCall(func() error {
+		var callErr error
+		repos, _, callErr = index.ReadMetadataPath(path)
+		return callErr
+	})
+	return slices.DeleteFunc(repos, func(repo *zoekt.Repository) bool { return repo == nil }), err
 }
 
 // shardCallError marks as index damage a Zoekt error that names a read past

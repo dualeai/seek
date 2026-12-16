@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -26,12 +28,11 @@ func damageVectorRows(t *testing.T, root, name string) int {
 		if err != nil {
 			return nil
 		}
-		file, err := os.Open(path)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := readSemanticRowsFrom(file, manifest.Rows, false)
-		_ = file.Close()
+		rows, err := parseSemanticRows(data, manifest.Rows, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +57,7 @@ func damageVectorRows(t *testing.T, root, name string) int {
 		if err != nil {
 			t.Fatal(err)
 		}
-		refreshSemanticRowsCheck(dir, semanticRowsCheckOf(info))
+		refreshSemanticRowsCheck(dir, fileStampOf(info))
 		changed += local
 		return nil
 	})
@@ -102,10 +103,9 @@ func TestDamagedVectorRowsAreRepairedOnce(t *testing.T) {
 				operands = []string{folder}
 				t.Chdir(t.TempDir())
 			} else {
-				repo := initGitRepo(t, "strict.go", "package sample\n// alpha beta\n")
+				repo := t.TempDir()
 				writeFileAt(t, repo, "semantic.go", "package sample\n// dispatches a request\n")
-				gitRunIn(t, repo, "add", ".")
-				gitRunIn(t, repo, "commit", "-q", "-m", "semantic")
+				initGitRepoNoRemoteAt(t, repo, "strict.go", "package sample\n// alpha beta\n")
 				t.Chdir(repo)
 			}
 			logs := captureTestLogs(t, slog.LevelWarn)
@@ -146,16 +146,59 @@ func TestDamagedVectorRowsAreRepairedOnce(t *testing.T) {
 	}
 }
 
+// TestDamagedVectorRowsOfAFileRootAreRepairedOnce damages the rows of a node
+// whose root is one file. The read finds the file on disk from its model
+// path, not from the root joined to the name. The test model accepts every
+// row, and the file holds no query word. So the file prints exactly when the
+// search binds its rows. The first search repairs the shards and then the
+// vectors, with one warning of each. The next two searches print the file
+// with no warning.
+func TestDamagedVectorRowsOfAFileRootAreRepairedOnce(t *testing.T) {
+	requireTools(t)
+	home := setTestUserCache(t)
+	t.Chdir(t.TempDir())
+	root := filepath.Join(t.TempDir(), "semantic.go")
+	writeFixtureFile(t, root, "package sample\n// dispatches a request\n")
+	logs := captureTestLogs(t, slog.LevelWarn)
+	search := func() string {
+		t.Helper()
+		output, _, err := stubSearch(t, payloadAccept, "alpha beta", root)
+		if err != nil && !errors.Is(err, errNoMatch) {
+			t.Fatalf("err=%v output:\n%s", err, output)
+		}
+		return output
+	}
+	if output := search(); !strings.Contains(output, "semantic.go") {
+		t.Fatalf("warm-up has no vector hit:\n%s", output)
+	}
+	if damageVectorRows(t, home, "semantic.go") == 0 {
+		t.Fatal("no row of semantic.go to damage")
+	}
+	from := len(logs.Records())
+	output := search()
+	shards, vectors, skips, next := repairWarnings(logs, from)
+	if shards != 1 || vectors != 1 || skips != 0 || strings.Contains(output, "semantic.go") {
+		t.Fatalf("first search: shard repairs=%d vector repairs=%d skips=%d, want 1, 1, 0 and no hit:\n%s",
+			shards, vectors, skips, output)
+	}
+	for run := 2; run <= 3; run++ {
+		output := search()
+		shards, vectors, skips, next = repairWarnings(logs, next)
+		if shards+vectors+skips != 0 || !strings.Contains(output, "semantic.go") {
+			t.Fatalf("search %d: warnings %d/%d/%d, want none and the vector hit:\n%s", run, shards, vectors, skips, output)
+		}
+	}
+}
+
 // TestDamagedRowsAreRepairedWhileAnotherFileChanges damages the rows of one
-// folder file while another file changes during every build. Each search sees
-// the tree change and reads the node again. The retry compares each file with
-// the published folder manifest (evidenceMismatch). So the changing file gives
-// no vector hit, and the unchanged file with damaged rows makes the vectors
-// rebuild. The next search finds the damaged file with no warning. The test
-// model accepts every row. So semantic.go and writer.log, which hold no query
-// word, print exactly when the search binds their rows. Both print in the
-// warm-up. writer.log prints in no search while it changes, and semantic.go
-// prints again after the repair.
+// folder file while another file grows at each open. A read of a file that
+// grew since the walk keeps it by name only (errFolderFileGrew), so writer.log
+// gets no rows and no mismatch. The first search repairs the shards, finds the
+// same mismatch on fresh shards, and unbinds the vectors. The second search
+// builds the new state with no warning. The test model accepts every row. So
+// semantic.go and writer.log, which hold no query word, print exactly when the
+// search binds their rows. Both print in the warm-up. writer.log prints in no
+// search while it grows, and semantic.go prints again after the repair.
 func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	requireTools(t)
 	home := setTestUserCache(t)
@@ -178,12 +221,12 @@ func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	if damageVectorRows(t, home, "semantic.go") == 0 {
 		t.Fatal("no row of semantic.go to damage")
 	}
-	// From now on, writer.log changes after each read, so every build reads
-	// it twice with different bytes.
+	// From now on, writer.log grows at each open, before the read. Each write
+	// makes it longer than any walk saw, with no lock needed.
 	var versions atomic.Int32
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
-		file, err := realOpen(path)
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
+		file, err := realOpen(ctx, path)
 		if err == nil && filepath.Base(path) == "writer.log" {
 			writeFileAt(t, folder, "writer.log", "version "+strings.Repeat("x", int(versions.Add(1)))+"\n")
 		}
@@ -205,11 +248,11 @@ func TestDamagedRowsAreRepairedWhileAnotherFileChanges(t *testing.T) {
 	}
 }
 
-// TestFileOfHalfTheShardFormatGetsNoVectorRows builds a folder under scaled
-// guard limits (a 2.5 MiB shard format). A shard takes at least 2 bytes for
-// each byte of content, so the shard of a 1.5 MiB file always passes the
+// TestFileOfHalfTheShardFormatGetsNoVectorRows builds a folder under the guard
+// test limits (a 256 KiB shard format). A shard takes at least 2 bytes for
+// each byte of content, so the shard of a 160 KiB file always passes the
 // format. The shard guard then keeps the file by name only, and the vector
-// build embeds none of it. A 512 KiB file gets its rows.
+// build embeds none of it. A 32 KiB file gets its rows.
 func TestFileOfHalfTheShardFormatGetsNoVectorRows(t *testing.T) {
 	requireTools(t)
 	swapGuardLimitsForTest(t)
@@ -218,8 +261,8 @@ func TestFileOfHalfTheShardFormatGetsNoVectorRows(t *testing.T) {
 	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\n// alpha beta\n")
 	line := "// dispatches a request\n"
-	writeFileAt(t, folder, "large.go", strings.Repeat(line, (3<<19)/len(line)+1))
-	writeFileAt(t, folder, "small.go", strings.Repeat(line, (1<<19)/len(line)))
+	writeFileAt(t, folder, "large.go", strings.Repeat(line, (5<<15)/len(line)+1))
+	writeFileAt(t, folder, "small.go", strings.Repeat(line, (1<<15)/len(line)))
 	output, scorer, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatalf("err=%v output:\n%s", err, output)
@@ -235,8 +278,8 @@ func TestFileOfHalfTheShardFormatGetsNoVectorRows(t *testing.T) {
 
 // TestDamagedRowsRepairWaitsForNoBuild checks that the repair of damaged rows
 // keeps every generation while a build holds the node's build lock. That build
-// can still link their graph files. Once the lock is free, the repair removes
-// the generations and the bound descriptor (joinedGenerationFile).
+// can still read them for reuse. Once the lock is free, the repair removes the
+// generations and the bound descriptor (joinedGenerationFile).
 func TestDamagedRowsRepairWaitsForNoBuild(t *testing.T) {
 	cacheDir := t.TempDir()
 	plan := node{cacheDir: cacheDir, indexDir: filepath.Join(cacheDir, "index"), root: t.TempDir()}
@@ -244,15 +287,12 @@ func TestDamagedRowsRepairWaitsForNoBuild(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(generation, semanticRowsFile), "rows\n")
 	writeFixtureFile(t, filepath.Join(cacheDir, lockFile), "")
 	writeFixtureFile(t, filepath.Join(cacheDir, joinedGenerationFile), "{}\n")
-	build, ok, err := tryBuildLock(cacheDir)
-	if err != nil || !ok {
-		t.Fatalf("take the build lock: ok=%v err=%v", ok, err)
-	}
+	release := holdLock(t, buildLock, cacheDir, lockExclusive)
 	removeDamagedVectors(t.Context(), plan)
 	if _, err := os.Stat(generation); err != nil {
 		t.Fatalf("the repair removed a generation while a build ran: %v", err)
 	}
-	releaseLock(build)
+	release()
 	removeDamagedVectors(t.Context(), plan)
 	if _, err := os.Stat(generation); !os.IsNotExist(err) {
 		t.Fatalf("the repair kept the damaged generation with no build: %v", err)

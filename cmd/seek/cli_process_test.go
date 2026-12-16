@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -39,6 +41,12 @@ func TestCLIProcessHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+// TestCLIProcessErrorsAndExitCodes checks the exit code, stdout and stderr of
+// commands with no result. A word near a gc command name is a query, so it
+// ends as a search with no match. The processes that search are lexical only,
+// because the model has no part in the choice of the command. One search with
+// no match uses the test model (runCLIWithTestModel). The symbol lookup of
+// TestCLIProcess_QueryShapeDecidesSemanticCache uses the bundled model.
 func TestCLIProcessErrorsAndExitCodes(t *testing.T) {
 	empty := t.TempDir()
 	cases := []struct {
@@ -48,6 +56,7 @@ func TestCLIProcessErrorsAndExitCodes(t *testing.T) {
 		wantStderr     string
 		stderrPrefix   string
 		stderrContains []string
+		testModel      bool
 		code           int
 	}{
 		{
@@ -74,26 +83,37 @@ func TestCLIProcessErrorsAndExitCodes(t *testing.T) {
 		},
 		{
 			name: "no match",
-			args: []string{"no_match_process_marker", empty},
+			args: []string{"--lexical-only", "no_match_process_marker", empty},
 			dir:  empty,
 			code: 1,
 		},
 		{
+			name:      "no match with the test model",
+			args:      []string{"no_match_process_marker", empty},
+			testModel: true,
+			code:      1,
+		},
+		{
 			name: "gcc query",
-			args: []string{"gcc", empty},
+			args: []string{"--lexical-only", "gcc", empty},
 			dir:  empty,
 			code: 1,
 		},
 		{
 			name: "misspelled gc query",
-			args: []string{"garbage-colect", empty},
+			args: []string{"--lexical-only", "garbage-colect", empty},
 			dir:  empty,
 			code: 1,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runCLIProcess(t, tc.dir, tc.args, nil)
+			var result cliProcessResult
+			if tc.testModel {
+				result = runCLIWithTestModel(t, t.TempDir(), tc.args...)
+			} else {
+				result = runCLIProcess(t, tc.dir, tc.args, nil)
+			}
 			if result.code != tc.code {
 				t.Fatalf("stdout=%q stderr=%q code=%d, want code=%d", result.stdout, result.stderr, result.code, tc.code)
 			}
@@ -180,21 +200,36 @@ func TestCLIProcess_VerboseFlagParseErrors(t *testing.T) {
 	}
 }
 
+// TestCLIProcess_MissingAutoDetectedCtagsIsActionable searches a new folder
+// with no ctags on PATH. The command ends with exit code 2, and stderr holds
+// only the error and its hint. The process is lexical only; a search with the
+// test model must give the same result.
 func TestCLIProcess_MissingAutoDetectedCtagsIsActionable(t *testing.T) {
 	folder := t.TempDir()
 	if err := os.WriteFile(filepath.Join(folder, "note.txt"), []byte("ctags_auto_process_marker\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	result := runCLIProcess(t, t.TempDir(), []string{"ctags_auto_process_marker", folder}, []string{
-		"PATH=" + t.TempDir(),
+	noTools := t.TempDir()
+	process := runCLIProcess(t, t.TempDir(), []string{"--lexical-only", "ctags_auto_process_marker", folder}, []string{
+		"PATH=" + noTools,
 	})
+	t.Setenv("PATH", noTools)
+	forceCtagsCommand(t, "")
+	testModel := runCLIWithTestModel(t, t.TempDir(), "ctags_auto_process_marker", folder)
 	want := "seek: Universal Ctags is not available\n" +
 		"hint: install Universal Ctags or set CTAGS_COMMAND=/path/to/ctags\n"
-	if result.stdout != "" || result.stderr != want || result.code != 2 {
-		t.Fatalf("stdout=%q stderr=%q code=%d, want empty stdout, stderr=%q, code=2", result.stdout, result.stderr, result.code, want)
+	for _, result := range []cliProcessResult{process, testModel} {
+		if result.stdout != "" || result.stderr != want || result.code != 2 {
+			t.Fatalf("stdout=%q stderr=%q code=%d, want empty stdout, stderr=%q, code=2", result.stdout, result.stderr, result.code, want)
+		}
 	}
 }
 
+// TestCLIProcess_StaleIndexCtagsWarningIsConcise changes a file of an indexed
+// folder, then searches with a ctags command that cannot run. The search
+// serves the old index with one short warning that names no path. The
+// processes are lexical only; a search with the test model must give the same
+// result.
 func TestCLIProcess_StaleIndexCtagsWarningIsConcise(t *testing.T) {
 	folder := t.TempDir()
 	file := filepath.Join(folder, "note.txt")
@@ -202,7 +237,7 @@ func TestCLIProcess_StaleIndexCtagsWarningIsConcise(t *testing.T) {
 		t.Fatal(err)
 	}
 	cacheDir := t.TempDir()
-	first := runCLIProcessWithCache(t, cacheDir, t.TempDir(), []string{"stale_ctags_marker", folder}, nil)
+	first := runCLIProcessWithCache(t, cacheDir, t.TempDir(), []string{"--lexical-only", "stale_ctags_marker", folder}, nil)
 	if first.code != 0 || !strings.Contains(first.stdout, "stale_ctags_marker") || first.stderr != "" {
 		t.Fatalf("initial stdout=%q stderr=%q code=%d, want clean indexed match", first.stdout, first.stderr, first.code)
 	}
@@ -213,25 +248,32 @@ func TestCLIProcess_StaleIndexCtagsWarningIsConcise(t *testing.T) {
 	if err := os.WriteFile(command, []byte("not executable\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	result := runCLIProcessWithCache(t, cacheDir, t.TempDir(), []string{"stale_ctags_marker", folder}, []string{
+	process := runCLIProcessWithCache(t, cacheDir, t.TempDir(), []string{"--lexical-only", "stale_ctags_marker", folder}, []string{
 		"CTAGS_COMMAND=" + command,
 	})
-	if result.code != 0 || !strings.Contains(result.stdout, "stale_ctags_marker") {
-		t.Fatalf("stdout=%q stderr=%q code=%d, want successful stale match", result.stdout, result.stderr, result.code)
-	}
-	for _, want := range []string{
-		"level=WARN",
-		"Index update failed; using the existing index",
-		"cannot use Universal Ctags command",
-		"set CTAGS_COMMAND to an executable Universal Ctags path",
-	} {
-		if !strings.Contains(result.stderr, want) {
-			t.Errorf("stderr missing %q: %s", want, result.stderr)
+	forceCtagsCommand(t, command)
+	testModel := runCLIWithTestModel(t, cacheDir, "stale_ctags_marker", folder)
+	for _, result := range []cliProcessResult{process, testModel} {
+		if result.code != 0 || !strings.Contains(result.stdout, "stale_ctags_marker") {
+			t.Fatalf("stdout=%q stderr=%q code=%d, want successful stale match", result.stdout, result.stderr, result.code)
 		}
-	}
-	for _, detail := range []string{folder, cacheDir, "permission denied", "Index update failure detail"} {
-		if strings.Contains(result.stderr, detail) {
-			t.Errorf("stderr exposes detail %q: %s", detail, result.stderr)
+		if strings.Count(result.stderr, "\n") != 1 {
+			t.Errorf("stderr=%q, want one line", result.stderr)
+		}
+		for _, want := range []string{
+			"level=WARN",
+			"Index update failed; using the existing index",
+			"cannot use Universal Ctags command",
+			"set CTAGS_COMMAND to an executable Universal Ctags path",
+		} {
+			if !strings.Contains(result.stderr, want) {
+				t.Errorf("stderr missing %q: %s", want, result.stderr)
+			}
+		}
+		for _, detail := range []string{folder, cacheDir, "permission denied", "Index update failure detail"} {
+			if strings.Contains(result.stderr, detail) {
+				t.Errorf("stderr exposes detail %q: %s", detail, result.stderr)
+			}
 		}
 	}
 }
@@ -292,8 +334,8 @@ func TestCLIProcess_LexicalOnlySkipsSemanticCacheAndModel(t *testing.T) {
 	for _, marker := range []string{
 		"Built semantic index",
 		"semantic inference",
-		"USearch",
 		"LateOn",
+		"NumKong", // the vector engine loads only for a vector search
 	} {
 		if strings.Contains(result.stderr, marker) {
 			t.Errorf("lexical-only stderr contains %q: %s", marker, result.stderr)
@@ -314,11 +356,14 @@ func TestCLIProcess_LexicalOnlySkipsSemanticCacheAndModel(t *testing.T) {
 // a symbol filter and a description reach it; a query of negations only gives
 // the model no text, so it builds none.
 //
-// The test runs the real process, as the --lexical-only test does. Both check
-// whether a command leaves semantic data in the cache. The in-process tests
-// check why; this test checks what a user sees. The symbol lookup expects the
-// model to add no file. So the folder has a fixed model path
-// (stableModelRoot), and the score is the same in each run.
+// The symbol lookup and the negations run the real process with the bundled
+// model, as the --lexical-only test does. So the process has a case that
+// builds the data and a case that does not. The other queries run the root
+// command with the test model (runCLIWithTestModel). Each case checks the
+// semantic data in the cache. The in-process tests check why; this test checks
+// what a user sees. The symbol lookup expects the model to add no file. So the
+// folder has a fixed model path (stableModelRoot), and the score is the same
+// in each run.
 func TestCLIProcess_QueryShapeDecidesSemanticCache(t *testing.T) {
 	requireTools(t)
 	folder := stableModelRoot(t)
@@ -331,34 +376,35 @@ func TestCLIProcess_QueryShapeDecidesSemanticCache(t *testing.T) {
 	for _, testCase := range []struct {
 		name        string
 		query       string
+		testModel   bool
 		wantCode    int
 		wantResults bool
 		wantVectors bool
 	}{
-		{name: "exact word", query: "alpha", wantCode: 0, wantResults: true, wantVectors: true},
+		{name: "exact word", query: "alpha", testModel: true, wantCode: 0, wantResults: true, wantVectors: true},
 		{name: "symbol lookup", query: "sym:Missing", wantCode: 1, wantResults: false, wantVectors: true},
-		{name: "description", query: "describes the sample", wantCode: 0, wantResults: true, wantVectors: true},
+		{name: "description", query: "describes the sample", testModel: true, wantCode: 0, wantResults: true, wantVectors: true},
 		{name: "negations only", query: "-file:missing", wantCode: 0, wantResults: true, wantVectors: false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			cacheDir := t.TempDir()
-			result := runCLIProcessWithCache(
-				t,
-				cacheDir,
-				t.TempDir(),
-				[]string{testCase.query, folder},
-				nil,
-			)
-			if result.code != testCase.wantCode {
+			var result cliProcessResult
+			if testCase.testModel {
+				result = runCLIWithTestModel(t, cacheDir, testCase.query, folder)
+			} else {
+				result = runCLIProcessWithCache(t, cacheDir, t.TempDir(), []string{testCase.query, folder}, nil)
+			}
+			if result.code != testCase.wantCode || result.stderr != "" {
 				t.Fatalf(
-					"exit code=%d, want %d: stdout=%q stderr=%q",
+					"exit code=%d, want %d and no stderr: stdout=%q stderr=%q",
 					result.code,
 					testCase.wantCode,
 					result.stdout,
 					result.stderr,
 				)
 			}
-			if testCase.wantResults != strings.Contains(result.stdout, "## "+filepath.Join(folder, "app.go")) {
+			if testCase.wantResults != strings.Contains(result.stdout, "## "+filepath.Join(folder, "app.go")) ||
+				testCase.wantResults != (result.stdout != "") {
 				t.Fatalf(
 					"results=%t, want %t: stdout=%q stderr=%q",
 					!testCase.wantResults,
@@ -424,10 +470,25 @@ func runCLIProcessWithCache(t *testing.T, cacheDir, dir string, args, extraEnv [
 	return cliProcessResult{stdout: stdout.String(), stderr: stderr.String(), code: cliProcessExitCode(t, runErr)}
 }
 
+// runCLIWithTestModel runs args through the root command in this process
+// (stubSearch), with cacheDir as its cache. The test model replaces the
+// bundled model and adds no file. The result holds what main gives for the
+// same command: stderr gets the lines of the CLI logger, then the error.
+func runCLIWithTestModel(t *testing.T, cacheDir string, args ...string) cliProcessResult {
+	t.Helper()
+	t.Setenv("SEEK_CACHE_DIR", cacheDir)
+	defer saveTestLogger()()
+	var stderr bytes.Buffer
+	slog.SetDefault(newCLILogger(&stderr, false))
+	stdout, _, err := stubSearch(t, payloadFar, args...)
+	reportCLIError(&stderr, err, false)
+	return cliProcessResult{stdout: stdout, stderr: stderr.String(), code: exitCodeForError(err)}
+}
+
 // runCLIProcessOnLine runs the CLI process as runCLIProcessWithCache does and
 // reads its stderr line by line. At the first line that match accepts, it
 // calls act with the process, once. The second result reports whether that
-// line came. The process writes the debug line of a lock wait (pollLock) only
+// line came. The process writes the debug line of a lock wait (beginWait) only
 // with --verbose; lockWaitLine matches it.
 func runCLIProcessOnLine(t *testing.T, cacheDir, dir string, args []string, match func(line string) bool, act func(*os.Process)) (cliProcessResult, bool) {
 	t.Helper()
@@ -456,17 +517,25 @@ func runCLIProcessOnLine(t *testing.T, cacheDir, dir string, args []string, matc
 }
 
 // lockWaitLine matches the stderr line of a lock wait of a CLI process. The
-// line holds reason (lockWaitBuild, lockWaitReaders, or lockWaitPublish) and
-// the path of the lock, so a wait on another lock does not match.
+// line holds reason as its whole message, and the path of the lock. So a wait
+// on another lock, or in another mode of the same lock, does not match. The
+// shared wait line of buildLock starts with its exclusive one. reason is the
+// wait line of a lock row (fileLock.waitLine).
 func lockWaitLine(reason, lock string) func(line string) bool {
+	msg := "msg=" + strconv.Quote(reason)
 	return func(line string) bool {
-		return strings.Contains(line, reason) && strings.Contains(line, lock)
+		return strings.Contains(line, msg) && strings.Contains(line, lock)
 	}
 }
 
 // cliProcessCommand returns the command of the CLI helper process: it runs
 // args in dir, with cacheDir as its cache and extraEnv last in its
-// environment.
+// environment. In a -race binary, a process with exit code 0 sleeps for
+// atexit_sleep_ms before it ends, 1000 by default
+// (https://go.dev/doc/articles/race_detector). The command sets this sleep to
+// 0, because the process of a user ends at once. The process still reports
+// each race that it finds on stderr, and a process that would end with code 0
+// ends with code 66. The other GORACE options stay.
 func cliProcessCommand(ctx context.Context, cacheDir, dir string, args, extraEnv []string) *exec.Cmd {
 	commandArgs := append([]string{"-test.run=^TestCLIProcessHelper$", "--"}, args...)
 	cmd := exec.CommandContext(ctx, os.Args[0], commandArgs...)
@@ -475,6 +544,7 @@ func cliProcessCommand(ctx context.Context, cacheDir, dir string, args, extraEnv
 		cliProcessHelperEnv + "=" + cliProcessTestMarker,
 		"SEEK_CACHE_DIR=" + cacheDir,
 		"CTAGS_COMMAND=",
+		"GORACE=atexit_sleep_ms=0 " + os.Getenv("GORACE"),
 	}
 	overrides = append(overrides, extraEnv...)
 	cmd.Env = append(cmd.Environ(), overrides...)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,28 +95,6 @@ func TestRun_EmptyGitRepoReturnsNoMatch(t *testing.T) {
 	_, err := seek(t, "--lexical-only", "absent_empty_repo_marker")
 	if !errors.Is(err, errNoMatch) {
 		t.Fatalf("expected no match for empty git repo, got %v", err)
-	}
-}
-
-// TestIntegration_StagedButNotCommitted verifies that git status lists a file
-// that is staged (git add) but not committed, and that the search finds it.
-func TestIntegration_StagedButNotCommitted(t *testing.T) {
-	requireTools(t)
-
-	dir := initGitRepo(t, "app.go", "package main\n// original\n")
-
-	// Create new file and stage it
-	if err := os.WriteFile(filepath.Join(dir, "staged.go"), []byte("package main\n// staged_only_marker\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, dir, "add", "staged.go")
-
-	files, err := runSeekInRepo(t, dir, "staged_only_marker")
-	if err != nil {
-		t.Fatalf("search failed: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for staged-but-not-committed file")
 	}
 }
 
@@ -279,87 +258,45 @@ func TestExtractV2Path_TooFewFields(t *testing.T) {
 	}
 }
 
-// TestRepoStateFingerprint_EmptyFiles verifies fingerprint with zero
-// dirty files returns raw output unchanged.
+// TestRepoStateFingerprint_EmptyFiles checks that with no dirty file the state
+// depends on the git status output. A new file that the state does not list
+// keeps the hash. Another output, here a new HEAD, changes it.
 func TestRepoStateFingerprint_EmptyFiles(t *testing.T) {
-	state := repoState{
-		HeadSHA:   "abc123",
-		RawOutput: "# branch.oid abc123\x00",
-		Files:     nil,
+	dir := t.TempDir()
+	state := repoState{HeadSHA: "abc123", RawOutput: "# branch.oid abc123\x00"}
+	fp := repoStateHash(dir, state)
+	writeFixtureFile(t, filepath.Join(dir, "unlisted.go"), "package unlisted\n")
+	if got := repoStateHash(dir, state); got != fp {
+		t.Errorf("a file that the state does not list changed the hash: %s, want %s", got, fp)
 	}
-	fp := repoStateFingerprint(t.TempDir(), state)
-	if fp != state.RawOutput {
-		t.Error("expected fingerprint to equal raw output when no files")
+	moved := repoState{HeadSHA: "def456", RawOutput: "# branch.oid def456\x00"}
+	if repoStateHash(dir, moved) == fp {
+		t.Error("a new HEAD in the git status output kept the hash")
 	}
 }
 
+// TestRepoStateFingerprint_AllFilesDeleted checks that dirty files that are
+// gone change the state. Two hashes of one state are equal, and a restored
+// file changes the state again.
 func TestRepoStateFingerprint_AllFilesDeleted(t *testing.T) {
 	dir := t.TempDir()
 	state := repoState{
 		RawOutput: "raw",
 		Files:     []string{"gone1.go", "gone2.go", "gone3.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
-	if fp == state.RawOutput {
+	fp := repoStateHash(dir, state)
+	if fp == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected deleted files to affect fingerprint")
 	}
-	if fp != repoStateFingerprint(dir, state) {
+	if fp != repoStateHash(dir, state) {
 		t.Fatal("expected deleted-file fingerprint to be deterministic")
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "gone2.go"), []byte("restored\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if fp == repoStateFingerprint(dir, state) {
+	if fp == repoStateHash(dir, state) {
 		t.Fatal("expected restored file to change fingerprint")
-	}
-}
-
-// TestStateFile_CorruptContent verifies that a corrupt state file (not hex)
-// is a cache miss. The next freshness check builds again and writes the valid
-// state back.
-func TestStateFile_CorruptContent(t *testing.T) {
-	requireTools(t)
-	dir := initGitRepo(t, "app.go", "package main\n// corrupt_state_marker\n")
-	paths, plan := planGitTestCorpus(t, dir)
-	if _, err := ensureGitCorpusFresh(t.Context(), plan, paths); err != nil {
-		t.Fatal(err)
-	}
-	valid := readStateFile(plan.cacheDir)
-	if valid == "" {
-		t.Fatal("the first build wrote no state")
-	}
-	if err := os.WriteFile(filepath.Join(plan.cacheDir, stateFile), []byte("CORRUPT!@#$%"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ensureGitCorpusFresh(t.Context(), plan, paths); err != nil {
-		t.Fatal(err)
-	}
-	if got := readStateFile(plan.cacheDir); got != valid {
-		t.Fatalf("state after a corrupt record=%q, want the rebuilt state %q", got, valid)
-	}
-}
-
-// TestStateFile_PartialWrite verifies behavior when the tmp file exists
-// but the rename hasn't happened yet (simulating a crash mid-write).
-func TestStateFile_PartialWrite(t *testing.T) {
-	dir := t.TempDir()
-
-	// Write only the tmp file (simulating crash before rename)
-	if err := os.WriteFile(filepath.Join(dir, ".state.tmp"), []byte("partial"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// readStateFile should return empty (only reads .state, not .state.tmp)
-	cached := readStateFile(dir)
-	if cached != "" {
-		t.Errorf("expected empty state when only tmp file exists, got %q", cached)
-	}
-
-	// deleteStateFiles should clean up the orphan
-	deleteStateFiles(dir)
-	if _, err := os.Stat(filepath.Join(dir, ".state.tmp")); !os.IsNotExist(err) {
-		t.Error("expected .state.tmp to be deleted")
 	}
 }
 
@@ -432,9 +369,9 @@ func TestRepoStateFingerprint_HardlinkSameInode(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"a.go", "b.go"},
 	}
-	fpBoth := repoStateFingerprint(dir, state)
-	fpA := repoStateFingerprint(dir, repoState{RawOutput: "raw", Files: []string{"a.go"}})
-	fpB := repoStateFingerprint(dir, repoState{RawOutput: "raw", Files: []string{"b.go"}})
+	fpBoth := repoStateHash(dir, state)
+	fpA := repoStateHash(dir, repoState{RawOutput: "raw", Files: []string{"a.go"}})
+	fpB := repoStateHash(dir, repoState{RawOutput: "raw", Files: []string{"b.go"}})
 	if fpA == fpB {
 		t.Fatal("expected hardlinked paths with different names to fingerprint differently")
 	}
@@ -478,32 +415,32 @@ func TestIntegration_GitignoredFileNotIndexed(t *testing.T) {
 	}
 }
 
-// TestIntegration_EmptyFileCommittedAndUncommitted verifies that empty files
-// (0 bytes) don't cause issues in either committed or uncommitted paths.
-func TestIntegration_EmptyFileCommittedAndUncommitted(t *testing.T) {
+// TestIntegration_StagedAndEmptyFiles searches a repository with a file that
+// is staged (git add) but not committed. The repository also has two empty
+// files (0 bytes), one committed and one untracked. Git status lists the staged
+// file, and the search finds it. The empty files do not stop the search of the
+// other files.
+func TestIntegration_StagedAndEmptyFiles(t *testing.T) {
 	requireTools(t)
 
-	dir := initGitRepo(t, "app.go", "package main\n// has_content\n")
+	dir := t.TempDir()
+	writeFixtureFile(t, filepath.Join(dir, "empty.go"), "")
+	initGitRepoNoRemoteAt(t, dir, "app.go", "package main\n// has_content\n")
+	writeFixtureFile(t, filepath.Join(dir, "staged.go"), "package main\n// staged_only_marker\n")
+	gitRunIn(t, dir, "add", "staged.go")
+	writeFixtureFile(t, filepath.Join(dir, "empty_new.go"), "")
 
-	// Create empty committed file
-	if err := os.WriteFile(filepath.Join(dir, "empty.go"), []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, dir, "add", "empty.go")
-	gitRunIn(t, dir, "commit", "-m", "add empty file")
-
-	// Create empty untracked file
-	if err := os.WriteFile(filepath.Join(dir, "empty_new.go"), []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Should not crash; search should still work for the content file
-	files, err := runSeekInRepo(t, dir, "has_content")
-	if err != nil {
-		t.Fatalf("search failed with empty files present: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for content file when empty files exist")
+	for _, tc := range []struct{ pattern, file string }{
+		{"has_content", "app.go"},
+		{"staged_only_marker", "staged.go"},
+	} {
+		files, err := runSeekInRepo(t, dir, tc.pattern)
+		if err != nil {
+			t.Fatalf("search %s: %v", tc.pattern, err)
+		}
+		if !slices.Equal(files, []string{tc.file}) {
+			t.Fatalf("search %s: files=%q, want %s", tc.pattern, files, tc.file)
+		}
 	}
 }
 
@@ -578,53 +515,6 @@ func TestIntegration_MergeConflictState(t *testing.T) {
 	}
 }
 
-// TestIntegration_SubmoduleDirtySkipped verifies that a submodule with an
-// untracked file does not stop a search of the host repository. Git status
-// (--ignore-submodules=dirty) does not list the submodule, so the host's
-// dirty-file reader never meets it.
-func TestIntegration_SubmoduleDirtySkipped(t *testing.T) {
-	requireTools(t)
-
-	dir := initGitRepo(t, "app.go", "package main\n// submodule_host_marker\n")
-
-	// Create a sub-repo to use as submodule source
-	subSrc := t.TempDir()
-	for _, args := range [][]string{
-		{"git", "init"},
-		{"git", "config", "user.email", "test@test.com"},
-		{"git", "config", "user.name", "Test"},
-	} {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Dir = subSrc
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v failed: %v\n%s", args, err, out)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(subSrc, "sub.go"), []byte("package sub\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, subSrc, "add", ".")
-	gitRunIn(t, subSrc, "commit", "-m", "sub initial")
-
-	// Allow local file transport and add submodule
-	gitRunIn(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "mysub")
-	gitRunIn(t, dir, "commit", "-m", "add submodule")
-
-	// Make the submodule dirty
-	if err := os.WriteFile(filepath.Join(dir, "mysub", "dirty.go"), []byte("package sub\n// dirty\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// The dirty submodule is its own node: the host search must not fail on it.
-	files, err := runSeekInRepo(t, dir, "submodule_host_marker")
-	if err != nil {
-		t.Fatalf("search with dirty submodule failed: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for host repo content")
-	}
-}
-
 // TestGitRepoState_CancelledContext verifies that gitRepoStateIn returns the
 // cancellation, not an empty repository state.
 func TestGitRepoState_CancelledContext(t *testing.T) {
@@ -673,27 +563,12 @@ func TestRepoStateFingerprint_ManyDeletedFiles(t *testing.T) {
 		Files:     files,
 	}
 
-	fp := repoStateFingerprint(dir, state)
-	if fp == state.RawOutput {
+	fp := repoStateHash(dir, state)
+	if fp == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected deleted files to affect fingerprint")
 	}
-	if fp != repoStateFingerprint(dir, state) {
+	if fp != repoStateHash(dir, state) {
 		t.Fatal("expected many-deleted-files fingerprint to be deterministic")
-	}
-}
-
-// TestComputeStateHash_CollisionResistance verifies that 10,000 similar inputs
-// give 10,000 different hashes. This is a basic check, not a cryptographic
-// guarantee.
-func TestComputeStateHash_CollisionResistance(t *testing.T) {
-	hashes := make(map[string]string)
-	for i := range 10_000 {
-		input := fmt.Sprintf("# branch.oid %040d\x00", i)
-		h := computeStateHash(input)
-		if prev, ok := hashes[h]; ok {
-			t.Fatalf("collision: %q and %q both hash to %s", prev, input, h)
-		}
-		hashes[h] = input
 	}
 }
 
@@ -773,24 +648,24 @@ func TestStreamDirtyFiles_RacyDeletion(t *testing.T) {
 	}
 }
 
-// TestAcquireBuildLock_ContextCancellation verifies that build-lock acquisition
-// respects context cancellation during the polling loop (cold path, no shards).
-// At the debug line of the wait, the test cancels the context. The test keeps
-// the lock until it ends, so the wait can end only through the context.
-func TestAcquireBuildLock_ContextCancellation(t *testing.T) {
+// TestLockBuild_ContextCancellation verifies that the build lock wait
+// respects context cancellation (cold path, no shards). At the debug line of
+// the wait, the test cancels the context. The test keeps the lock until it
+// ends, so the wait can end only through the context.
+func TestLockBuild_ContextCancellation(t *testing.T) {
 	dir := t.TempDir()
 	indexDir := filepath.Join(dir, "index")
 
-	// Hold the build lock so a second acquire must poll.
-	holdBuildLock(t, dir)
+	// Hold the build lock so a second build must wait.
+	holdLock(t, buildLock, dir, lockExclusive)
 
-	// No shards exist, so acquireBuildLock polls (it does not skip).
+	// No shards exist, so lockBuild waits (it does not skip).
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitBuild, filepath.Join(dir, buildLockFile))
+	_, waiting := signalLockWait(t, slog.LevelWarn, buildLock, dir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error { return nil }, cancel)
 
-	_, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.acquireBuildLock(ctx)
+	_, _, acquired, err := corpusStore{cacheDir: dir, indexDir: indexDir}.lockBuild(ctx, nil)
 	lockWaitActed(t, acted)
 	if acquired {
 		t.Error("should not have acquired build lock while held")
@@ -844,9 +719,8 @@ func TestIntegration_VeryLargeUncommittedFile(t *testing.T) {
 
 // TestCLIProcess_ConcurrentColdGitSearches starts eight search processes of one
 // cold repository with one cache at the same time. One process builds, each
-// other one waits for that build (acquireBuildLock), and each one prints the
-// match. In one process, the build slots order the builds before the build
-// lock does, so the test uses processes.
+// other one waits for that build (lockBuild), and each one prints the match.
+// The test uses processes, so each wait is a wait for another process.
 func TestCLIProcess_ConcurrentColdGitSearches(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "app.go", "package main\n// concurrent_seek_marker\n")

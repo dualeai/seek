@@ -6,6 +6,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
@@ -31,7 +34,9 @@ type semanticFileCandidate struct {
 // shard mapping. The read checked under the lock that the shards and the rows
 // hold the same index state. For a Git node, both then describe the same
 // bytes. A folder build reads each file once for Zoekt and once for the
-// vectors, so a save between the two reads makes them differ. On Kubernetes,
+// vectors, so a save between the two reads makes them differ. The two reads
+// can run at the same time. When both get the same bytes, the shards and the
+// rows agree, and the read serves that version of the file. On Kubernetes,
 // 1,500 candidates take 9 ms. A read of the same files from Git blobs takes
 // 98 ms, and a read from the disk takes 171 ms. A warm search of the
 // Kubernetes repository that uses the model takes about 150 ms less than with
@@ -71,12 +76,17 @@ func readSemanticEvidence(
 	for index := range files {
 		byPath[files[index].FileName] = index
 	}
+	// A later read can find a mismatch for many files, so it reads the folder
+	// manifest once. The read lock keeps the manifest fixed during the read.
+	manifest := sync.OnceValues(func() (folderManifest, bool) {
+		return readFolderManifest(read.plan.cacheDir, readStateFile(read.plan.cacheDir))
+	})
 	kept := make([]semanticFileCandidate, 0, len(candidates))
 	matches := make([]zoekt.FileMatch, 0, len(candidates))
 	for _, candidate := range candidates {
 		at, ok := byPath[candidate.unit.path]
 		if !ok {
-			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt) {
+			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt, manifest) {
 			case mismatchChangedFile:
 				return nil, treeChanged(read.plan)
 			case mismatchChangedAgain:
@@ -89,13 +99,13 @@ func readSemanticEvidence(
 				errShardUnloadable, candidate.unit.path))
 		}
 		file := &files[at]
-		unit, document, err := checkedSemanticCandidate(candidate.unit, file.Content, file.Language)
+		document, err := checkedSemanticCandidate(candidate.unit, file.Content, file.Language)
 		document.modelBase = read.plan.modelPathBase()
 		if err != nil {
 			if nameOnlyContent(file.Content) {
 				continue
 			}
-			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt) {
+			switch evidenceMismatch(read.plan, candidate.unit.path, node.attempt, manifest) {
 			case mismatchChangedFile:
 				return nil, treeChanged(read.plan)
 			case mismatchChangedAgain:
@@ -109,7 +119,7 @@ func readSemanticEvidence(
 		}
 		candidate.document = document
 		kept = append(kept, candidate)
-		matches = append(matches, semanticEvidenceFileMatch(file, unit, candidate.proxyScore, contextLines))
+		matches = append(matches, semanticEvidenceFileMatch(file, candidate.unit, candidate.proxyScore, contextLines))
 	}
 	for index, result := range wrapCorpusResults(read.plan, matches) {
 		kept[index].result = result
@@ -138,7 +148,7 @@ const (
 )
 
 // evidenceMismatch judges a mismatch for the file at name in the read of
-// attempt. The check cannot tell which side is wrong, so the repair goes in
+// attempt. manifest gives the published folder manifest. The check cannot tell which side is wrong, so the repair goes in
 // two steps. The first read rebuilds the shards (mismatchDamagedShard), unless
 // a folder file changed since the walk. A folder build reads each file once
 // for Zoekt and once for the vectors. So a save between the two reads gives a
@@ -149,7 +159,7 @@ const (
 // build. A folder file also counts as changed again when the walk capture is
 // stale on the first read. The same holds when a later read finds no readable
 // manifest or no manifest entry for it.
-func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind {
+func evidenceMismatch(plan node, name string, attempt int, manifest func() (folderManifest, bool)) evidenceMismatchKind {
 	if plan.folder == nil {
 		if attempt == 0 {
 			return mismatchDamagedShard
@@ -157,11 +167,11 @@ func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind 
 		return mismatchDamagedRows
 	}
 	if attempt == 0 {
-		_, selected, ok := plan.folder.current()
+		walk, ok := plan.folder.current()
 		if !ok {
 			return mismatchChangedAgain
 		}
-		for _, candidate := range selected {
+		for _, candidate := range walk.selected {
 			if candidate.name == name {
 				if folderFileChangedSince(candidate) {
 					return mismatchChangedFile
@@ -171,21 +181,25 @@ func evidenceMismatch(plan node, name string, attempt int) evidenceMismatchKind 
 		}
 		return mismatchDamagedShard
 	}
-	manifest, ok := readFolderManifest(plan.cacheDir, readStateFile(plan.cacheDir))
+	published, ok := manifest()
 	if !ok {
 		return mismatchChangedAgain
 	}
-	for _, entry := range manifest.Files {
-		if entry.Name != name {
-			continue
-		}
-		candidate, regular, err := lstatFolderCandidate(name, filepath.Join(plan.root, filepath.FromSlash(name)))
-		if err != nil || !regular || !folderManifestFileMatchesCandidate(entry, candidate) {
-			return mismatchChangedAgain
-		}
-		return mismatchDamagedRows
+	// The manifest keeps the name order of the walk.
+	at, found := slices.BinarySearchFunc(published.Files, name, func(entry folderManifestEntry, name string) int {
+		return strings.Compare(entry.Name, name)
+	})
+	if !found {
+		return mismatchChangedAgain
 	}
-	return mismatchChangedAgain
+	// The model path is the file's absolute path, also for a file root,
+	// whose root is the file itself.
+	path := filepath.FromSlash(semanticModelPath(plan.modelPathBase(), name))
+	candidate, regular, err := lstatFolderCandidate(name, path)
+	if err != nil || !regular || !folderManifestFileMatchesCandidate(published.Files[at], candidate) {
+		return mismatchChangedAgain
+	}
+	return mismatchDamagedRows
 }
 
 // folderFileChangedSince reports whether the file of a walk record differs on
@@ -196,24 +210,24 @@ func folderFileChangedSince(candidate folderCandidate) bool {
 }
 
 // checkedSemanticCandidate checks the shard bytes of a file against its row:
-// the content ID and the unit identity. It gives the unit with its text, and
-// the model document. The document takes Zoekt's language of the file, as the
+// the content ID and the unit identity. It gives the model document. The
+// document takes Zoekt's language of the file, as the
 // document of a strict hit does, so both routes give the model the same name.
 func checkedSemanticCandidate(
 	unit semanticUnit,
 	content []byte,
 	language string,
-) (semanticUnit, rerankDocument, error) {
+) (rerankDocument, error) {
 	if unit.end > uint64(len(content)) || unit.start >= unit.end ||
 		semanticContentID(sha256.Sum256(content)) != unit.contentID {
-		return semanticUnit{}, rerankDocument{}, fmt.Errorf("content does not match semantic row")
+		return rerankDocument{}, fmt.Errorf("content does not match semantic row")
 	}
 	unit.text = content[int(unit.start):int(unit.end)]
 	if makeSemanticUnitID(unit) != unit.id {
-		return semanticUnit{}, rerankDocument{}, fmt.Errorf("unit identity does not match semantic row")
+		return rerankDocument{}, fmt.Errorf("unit identity does not match semantic row")
 	}
 	text := string(bytes.ToValidUTF8(unit.text, []byte("�")))
-	return unit, rerankDocument{
+	return rerankDocument{
 		Path:     unit.path,
 		Language: language,
 		Symbol:   unit.symbol,
@@ -256,9 +270,6 @@ func semanticEvidenceFileMatch(
 }
 
 func semanticBeforeContext(content []byte, end, lines int) []byte {
-	if lines <= 0 || end <= 0 {
-		return nil
-	}
 	start := end
 	for range lines {
 		if start <= 0 {
@@ -275,9 +286,6 @@ func semanticBeforeContext(content []byte, end, lines int) []byte {
 }
 
 func semanticAfterContext(content []byte, start, lines int) []byte {
-	if lines <= 0 || start >= len(content) {
-		return nil
-	}
 	end := start
 	for range lines {
 		if end >= len(content) {

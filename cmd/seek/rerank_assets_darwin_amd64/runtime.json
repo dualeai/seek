@@ -2,6 +2,5 @@
   "target": "darwin-amd64",
   "file_name": "libonnxruntime.dylib",
   "version": "1.30.0",
-  "bytes": 30416744,
   "sha256": "ea861d45c34ea49640a05200acb9b39cc0ca2e8608bc29e47af89a438da965cc"
 }

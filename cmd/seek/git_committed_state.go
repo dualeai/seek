@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	committedGitStateFile = ".git-committed-v1"
+	committedGitStateFile = ".git-committed"
 	// committedGitStateVersion names the contents rule of the committed
 	// family: v2 holds every committed blob. A state of another version
 	// selects one native full build, so no delta extends a base of another

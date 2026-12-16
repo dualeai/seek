@@ -5,10 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -66,11 +64,11 @@ const (
 func (scorer *hybridTestScorer) EmbedSemanticUnits(
 	_ context.Context,
 	units []semanticUnit,
-) ([]semanticUnitEmbedding, error) {
+) ([]semanticFineVectors, error) {
 	if scorer.embedErr != nil {
 		return nil, scorer.embedErr
 	}
-	vectors := make([]semanticUnitEmbedding, len(units))
+	vectors := make([]semanticFineVectors, len(units))
 	for index, unit := range units {
 		var vector semanticVector
 		if scorer.vectorForUnit != nil {
@@ -78,11 +76,8 @@ func (scorer *hybridTestScorer) EmbedSemanticUnits(
 		} else {
 			vector = payloadUnitVector(unit, scorer.mode)
 		}
-		for centroid := range semanticCoarseCentroidsPerUnit {
-			vectors[index].coarse[centroid] = vector
-		}
 		for centroid := range semanticFineCentroidsPerUnit {
-			vectors[index].fine[centroid] = vector
+			vectors[index][centroid] = vector
 		}
 	}
 	return vectors, nil
@@ -108,10 +103,8 @@ func payloadUnitVector(unit semanticUnit, mode payloadMode) semanticVector {
 
 // testAxisVector puts a vector near axis, with small offsets on four more axes
 // chosen from a hash of seed. The offsets keep the vectors of different seeds
-// distinct, also after USearch's int8 cast, which merges small offsets on few
-// axes. USearch's graph can leave keys with one shared vector unreachable
-// (https://github.com/unum-cloud/USearch/issues/815). Equal seeds give equal
-// vectors. The offsets keep the cosine with the axis above 0.99.
+// distinct. Equal seeds give equal vectors. The offsets keep the cosine with
+// the axis above 0.99.
 func testAxisVector(axis int, seed []byte) semanticVector {
 	first := sha256.Sum256(seed)
 	sum := first[:]
@@ -402,139 +395,6 @@ func TestRunDefaultFolderJoinedSearchAddsSemanticOnlyFile(t *testing.T) {
 	}
 }
 
-// TestRunDefaultFilteredNativeFailureRecoversExactly damages the USearch graph
-// of a folder, then runs a filtered search with a model that accepts every
-// row. The native search fails. The exact recovery over the rows that the
-// filters keep finds every kept file and no other. The printed set and the
-// scored set are the kept files.
-func TestRunDefaultFilteredNativeFailureRecoversExactly(t *testing.T) {
-	requireTools(t)
-	t.Chdir(t.TempDir())
-	folder := t.TempDir()
-	writeFileAt(t, folder, "allowed/strict.go", "package sample\n// seed alpha beta\n")
-	// kept lists the files that the filters of the query below keep. Each
-	// candidate has its own text, so no two of them collapse into one result.
-	kept := []string{"allowed/strict.go", "allowed/meaning.go"}
-	for index := range semanticFilteredExactRows + 8 {
-		path := fmt.Sprintf("allowed/candidate-%03d.go", index)
-		writeFileAt(t, folder, path, fmt.Sprintf("package sample\n// alpha lexical candidate %03d\n", index))
-		kept = append(kept, path)
-	}
-	writeFileAt(t, folder, "allowed/leak_test.go", "package sample\n// alpha beta TEST_LEAK\n")
-	writeFileAt(t, folder, "allowed/leak.py", "# alpha beta LANGUAGE_LEAK\n")
-	writeFileAt(t, folder, "blocked/leak.go", "package sample\n// alpha beta PATH_LEAK\n")
-	// Two files have no query word, so only vectors find them. Only the exact
-	// recovery over the allowed rows can add the allowed one. It must not add
-	// the blocked one.
-	writeFileAt(t, folder, "allowed/meaning.go", "package sample\n// dispatches a request\n")
-	writeFileAt(t, folder, "blocked/meaning.go", "package sample\n// PATH_LEAK dispatches a request\n")
-	plan := planFolderTestCorpus(t, folder)
-
-	// The seed query gives the model text, so it builds the generation. The
-	// mode sets the vectors that the build writes, so it is the mode of the
-	// search below.
-	if _, _, err := stubSearch(t, payloadAccept, "seed alpha beta", folder); err != nil {
-		t.Fatal(err)
-	}
-	state, _, err := folderCorpusFingerprint(t.Context(), plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	semanticDir := semanticGenerationDir(plan.indexDir, plan.folderSemanticSource(state))
-	generation, err := openSemanticGenerationForSearch(semanticDir, plan.folderSemanticSource(state))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The kept files hold more rows than the direct exact route takes, so the
-	// filtered search reads the USearch graph that the test damages below.
-	mask, err := buildSemanticFilterMask(t.Context(), generation, selectedFilesKeep(kept...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !mask.partial() || mask.allowed <= semanticFilteredExactRows {
-		t.Fatalf("fallback fixture mask=%+v", mask)
-	}
-	if err := generation.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	manifest, err := readSemanticManifest(semanticDir, plan.folderSemanticSource(state))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Damage the graph, then refresh its manifest digest. The shard check
-	// before the first native use (validateUSearchShard) then passes, so the
-	// query reaches the native search error and the exact-vector recovery.
-	shardPath := filepath.Join(semanticDir, manifest.USearchFiles[0].Name)
-	shard, err := os.OpenFile(shardPath, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := shard.WriteAt([]byte("damaged"), 0); err != nil {
-		_ = shard.Close()
-		t.Fatal(err)
-	}
-	if err := shard.Close(); err != nil {
-		t.Fatal(err)
-	}
-	manifest.USearchFiles[0].semanticArtifact, err = inspectSemanticArtifact(shardPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifestBytes = append(manifestBytes, '\n')
-	if err := os.WriteFile(
-		filepath.Join(semanticDir, semanticManifestFile), manifestBytes, 0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if !plan.joinedGenerationsMatch(state, plan.folderSemanticSource(state), "") {
-		t.Fatal("fault fixture did not keep the joined generation eligible")
-	}
-
-	logs := captureTestLogs(t, slog.LevelDebug)
-	output, scorer, err := stubSearch(t, payloadAccept, `alpha beta lang:go file:allowed/ -file:_test\.go$`, folder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	slices.Sort(kept)
-	want := make([]string, 0, len(kept))
-	for _, path := range kept {
-		want = append(want, filepath.Join(folder, path))
-	}
-	if got := headerPaths(output); !slices.Equal(got, want) {
-		t.Fatalf("headers=%v, want the %d kept files", got, len(want))
-	}
-	for _, leak := range []string{"leak_test.go", "leak.py", "blocked/leak.go", "blocked/meaning.go", "TEST_LEAK", "LANGUAGE_LEAK", "PATH_LEAK"} {
-		if strings.Contains(output, leak) {
-			t.Fatalf("filtered fallback contains %q:\n%s", leak, output)
-		}
-	}
-	if scorer.scores.Load() != 1 {
-		t.Fatalf("filtered lexical re-rank calls=%d, want 1", scorer.scores.Load())
-	}
-	scored := documentPaths(scorer.documents())
-	if !slices.Equal(scored, kept) {
-		t.Fatalf("scored documents=%v, want the %d kept files", scored, len(kept))
-	}
-	// The debug record proves that the damaged graph failed. So
-	// allowed/meaning.go, which has no query word, came from the exact
-	// recovery.
-	foundRecoveryLog := false
-	for _, record := range logs.Records() {
-		if record.Message == "Filtered USearch search failed; using exact vectors" {
-			foundRecoveryLog = true
-			break
-		}
-	}
-	if !foundRecoveryLog {
-		t.Fatal("filtered native failure did not recover with exact vectors")
-	}
-}
-
 // TestVectorOnlyFilePrintsOnlyWhenTheModelAcceptsIt searches a folder whose
 // one file holds no query word, so only its rows can find it. The mode of the
 // test model sets where the rows lie and what the model says. A row far from
@@ -636,39 +496,32 @@ func TestRunDefaultRepairsDamagedSemanticGeneration(t *testing.T) {
 	}
 }
 
-// TestRunDefaultRerankFallbackLogsCause runs the default search with the real
-// model and a score fault. relaxed.go holds only some of the query words. Its
-// rows are in the retrieval radius of the real model, so the search sends it
+// TestRunDefaultRerankFallbackLogsCause runs a description with a test model
+// that accepts every row and fails in the score stage. relaxed.go holds only
+// some of the query words. Its rows are near the query, so the search sends it
 // to the score stage beside strict.go. The search falls back to the strict
-// order. It prints the file that holds every query word, drops relaxed.go,
-// and writes a debug record with the cause. The real model builds the vectors
-// and the query. The fault stops the score stage before the model runs it, so
-// the test costs two model batches. The folder has fixed path parts
-// (stableModelRoot), so the model reads the same paths in each run.
+// order. It prints the file that holds every query word, drops relaxed.go, and
+// writes a debug record with the cause. The test model proves the route after a
+// score failure, not which rows the real model has in the retrieval radius.
+// TestE2EMarkerRealModelFindsTheRetryFunction checks that with the real model.
 func TestRunDefaultRerankFallbackLogsCause(t *testing.T) {
 	requireTools(t)
-	folder := stableModelRoot(t)
+	setTestUserCache(t)
+	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\n// alpha beta\n")
 	writeFileAt(t, folder, "relaxed.go", "package sample\n// alpha\n")
 	wantErr := errors.New("test score failure")
 	logs := captureTestLogs(t, slog.LevelDebug)
-	model := observeModel(sharedModel(t))
-	model.score = func(context.Context, []rerankDocument) error { return wantErr }
+	model := observeModel(&hybridTestScorer{mode: payloadAccept, scoreErr: wantErr})
 
 	output, err := seekWith(t, model.factory(), "alpha beta", folder)
 	if model.embeds.Load() != 1 || model.prepares.Load() != 1 || model.scores.Load() != 1 {
-		t.Fatalf("fallback calls embed=%d prepare=%d score=%d (provider %s)",
-			model.embeds.Load(), model.prepares.Load(), model.scores.Load(), sharedModelProvider())
+		t.Fatalf("fallback calls embed=%d prepare=%d score=%d",
+			model.embeds.Load(), model.prepares.Load(), model.scores.Load())
 	}
-	model.mu.Lock()
-	candidates := make([]rerankDocument, 0, len(model.scored))
-	for _, scored := range model.scored {
-		candidates = append(candidates, scored.document)
-	}
-	model.mu.Unlock()
 	// The fallback can drop relaxed.go only if relaxed.go is a candidate.
-	if got, want := documentPaths(candidates), []string{"relaxed.go", "strict.go"}; !slices.Equal(got, want) {
-		t.Fatalf("the search sent %v to the score stage, want %v (provider %s)", got, want, sharedModelProvider())
+	if got, want := documentPaths(model.documents()), []string{"relaxed.go", "strict.go"}; !slices.Equal(got, want) {
+		t.Fatalf("the search sent %v to the score stage, want %v", got, want)
 	}
 	if err != nil || !strings.Contains(output, "## "+filepath.Join(folder, "strict.go")) ||
 		strings.Contains(output, "relaxed.go") {
@@ -742,22 +595,15 @@ func TestRunDefaultSemanticBuildFailureKeepsLexicalSearchAndCanRepair(t *testing
 }
 
 // requireSearchableGeneration opens the generation of source as a search
-// does, then runs the check that a native search runs before it reads each
-// USearch shard.
+// does.
 func requireSearchableGeneration(t *testing.T, plan node, source string) {
 	t.Helper()
 	generation, err := plan.openJoinedSemanticGeneration(source)
 	if err != nil {
 		t.Fatalf("open repaired semantic data: %v", err)
 	}
-	defer func() { _ = generation.Close() }()
-	if len(generation.usearch) == 0 {
-		t.Fatal("repaired semantic data has no USearch shard")
-	}
-	for index := range generation.usearch {
-		if err := generation.validateUSearchShard(index); err != nil {
-			t.Fatalf("repaired USearch shard %d: %v", index, err)
-		}
+	if err := generation.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -807,12 +653,12 @@ func TestRunDefaultSemanticQueryFailureUsesLexicalOutput(t *testing.T) {
 // embed call holds only the units of the dirty file.
 func TestDirtyGitSearchUsesCommittedVectors(t *testing.T) {
 	requireTools(t)
+	repo := t.TempDir()
+	writeFileAt(t, repo, "target.go", "package sample\n// dispatches the request\n")
+	initGitRepoNoRemoteAt(t, repo, "app.go", "package sample\n// alpha beta\n")
+	// Each case has a new cache and leaves the work tree clean.
 	for _, seeded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing-vectors=%t", seeded), func(t *testing.T) {
-			repo := initGitRepo(t, "app.go", "package sample\n// alpha beta\n")
-			writeFileAt(t, repo, "target.go", "package sample\n// dispatches the request\n")
-			gitRunIn(t, repo, "add", ".")
-			gitRunIn(t, repo, "commit", "-m", "semantic target")
 			setTestUserCache(t)
 			accept := modelFactory(&hybridTestScorer{mode: payloadAccept})
 			if seeded {
@@ -916,7 +762,7 @@ func TestDefaultFolderBuildPublishesAndUpdatesJoinedGeneration(t *testing.T) {
 	scorer := observeModel(&hybridTestScorer{})
 	execution := testSemanticSearchExecution(t, scorer.factory())
 
-	if state, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution); err != nil {
+	if state, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution, &semanticDemand{plan: plan}); err != nil {
 		t.Fatal(err)
 	} else if state != corpusSearchable {
 		t.Fatalf("folder state=%d, want searchable", state)
@@ -930,7 +776,7 @@ func TestDefaultFolderBuildPublishesAndUpdatesJoinedGeneration(t *testing.T) {
 	}
 
 	writeFileAt(t, folder, "app.go", "package sample\n// second semantic folder text with a new length\n")
-	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution); err != nil {
+	if _, err := ensureFolderCorpusFreshWithExecution(t.Context(), plan, execution, &semanticDemand{plan: plan}); err != nil {
 		t.Fatal(err)
 	}
 	secondState, _, err := folderCorpusFingerprint(t.Context(), plan)
@@ -957,7 +803,8 @@ func TestDefaultFolderBuildPublishesAndUpdatesJoinedGeneration(t *testing.T) {
 // of the file is a candidate. Zoekt keeps only its name, and a vector hit
 // shows the text that Zoekt keeps. So the description search prints no vector
 // hit of the file and reports no index damage. The name-only notice counts
-// it, as for a strict search.
+// it, as for a strict search. Under the guard test limits, a 32 KiB file of
+// random words wraps, and the vector build still embeds it.
 func TestRunDefaultFolderJoinedSearchKeepsGuardedFileByName(t *testing.T) {
 	requireTools(t)
 	swapGuardLimitsForTest(t)
@@ -969,25 +816,26 @@ func TestRunDefaultFolderJoinedSearchKeepsGuardedFileByName(t *testing.T) {
 	// Go comment lines keep the file valid source for ctags.
 	var guarded strings.Builder
 	guarded.WriteString("package sample\n// " + needle + " dispatches a request to its handler\n")
-	for _, line := range strings.SplitAfter(string(randomWordText(5, 1<<19, "")), "\n") {
+	for _, line := range strings.SplitAfter(string(randomWordText(5, 1<<15, "")), "\n") {
 		if line != "" && line != "\n" {
 			guarded.WriteString("// " + line)
 		}
 	}
 	writeFileAt(t, folder, "guarded.go", guarded.String())
 
-	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
+	output, scorer, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Contains(scorer.unitPaths(), "guarded.go") {
+		t.Fatal("the build embedded no unit of guarded.go, so the test proves nothing")
 	}
 	if got, want := headerPaths(output), []string{filepath.Join(folder, "strict.go")}; !slices.Equal(got, want) ||
 		!strings.Contains(output, oneNameOnlyNotice) {
 		t.Fatalf("headers=%v, want %v and the name-only notice:\n%s", got, want, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") {
-			t.Fatalf("the guarded file gave %q", record.Message)
-		}
+	if shards, vectors, _, _ := repairWarnings(logs, 0); shards+vectors != 0 {
+		t.Fatalf("the guarded file gave %d shard and %d vector repairs", shards, vectors)
 	}
 
 	// The text index holds only the name: the exact term has no match there.
@@ -1025,10 +873,10 @@ func TestEditDuringSearchShowsInTheNextSearch(t *testing.T) {
 }
 
 // TestFolderFileSavedDuringTheBuildIsATreeChange saves a folder file between
-// the two reads of one build: Zoekt indexes the old bytes and the vectors the
-// new ones. With a model that accepts every row, the search sees a tree
-// change, not index damage. It reads the node again and shows the vector hit
-// with the new text, with no damage warning.
+// the two reads of one build (writeFolderFileOnEachOpen): one read gets the
+// old bytes and the other the new ones. With a model that accepts every row,
+// the search sees a tree change, not index damage. It reads the node again and
+// shows the vector hit with the new text, with no damage warning.
 func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -1040,23 +888,12 @@ func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 	after := "package sample\n// dispatches a requesT\n"
 	writeFileAt(t, folder, "semantic.go", before)
 	target := filepath.Join(folder, "semantic.go")
-	snapshot := filepath.Join(t.TempDir(), "snapshot.go")
-	writeFixtureFile(t, snapshot, before)
-	var opens atomic.Int32
-	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
-		if filepath.Base(path) == "semantic.go" && opens.Add(1) == 1 {
-			// The first read gets the old bytes; the save lands before the
-			// second read.
-			file, err := realOpen(snapshot)
-			if err == nil {
-				writeFixtureFile(t, target, after)
-			}
-			return file, err
-		}
-		return realOpen(path)
-	}
-	t.Cleanup(func() { folderOpenFile = realOpen })
+	opens := 0
+	// The first open saves the new bytes; later opens read them.
+	writeFolderFileOnEachOpen(t, target, func(n int) (string, bool) {
+		opens = n
+		return after, n == 1
+	})
 	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatal(err)
@@ -1066,20 +903,65 @@ func TestFolderFileSavedDuringTheBuildIsATreeChange(t *testing.T) {
 		for _, record := range logs.Records() {
 			t.Logf("log %s: %s", record.Level, record.Message)
 		}
-		t.Fatalf("want the vector hit with the new text (opens=%d):\n%s", opens.Load(), output)
+		t.Fatalf("want the vector hit with the new text (opens=%d):\n%s", opens, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") {
-			t.Fatalf("a save during the build was taken for damage: %s", record.Message)
-		}
+	// Two reads in the first build, and two in the build of the retry.
+	if opens != 4 {
+		t.Fatalf("opens=%d, want 4: the search reads the node again", opens)
+	}
+	if shards, vectors, _, _ := repairWarnings(logs, 0); shards+vectors != 0 {
+		t.Fatalf("a save during the build was taken for damage: %d shard and %d vector repairs", shards, vectors)
 	}
 }
 
+// writeFolderFileOnEachOpen replaces folderOpenFile for the folder file at
+// path, as a log or an autosave writes it. The nth open opens the file. Then,
+// when next(n) asks for a write, the hook renames the new content over path.
+// The open file keeps the bytes of the moment, and the next open gets the new
+// ones. The text read and the vector read of a build can run at the same time.
+// So a lock makes each open and its write run before the next open. The new
+// content must keep the size of the file, because the read keeps a file that
+// grew since the walk by name only. The hook runs on build goroutines, so it
+// returns an error and does not stop the test.
+func writeFolderFileOnEachOpen(t *testing.T, path string, next func(n int) (content string, write bool)) {
+	t.Helper()
+	temp := filepath.Join(t.TempDir(), "next")
+	var write sync.Mutex
+	opens := 0
+	realOpen := folderOpenFile
+	folderOpenFile = func(ctx context.Context, name string) (*os.File, error) {
+		if filepath.Base(name) != filepath.Base(path) {
+			return realOpen(ctx, name)
+		}
+		write.Lock()
+		defer write.Unlock()
+		file, err := realOpen(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		opens++
+		content, ok := next(opens)
+		if !ok {
+			return file, nil
+		}
+		err = os.WriteFile(temp, []byte(content), 0o644)
+		if err == nil {
+			err = os.Rename(temp, path)
+		}
+		if err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		return file, nil
+	}
+	t.Cleanup(func() { folderOpenFile = realOpen })
+}
+
 // TestFolderFileWrittenDuringEveryBuildKeepsTheNode writes a folder file
-// between the two reads of every build, as a log or an autosave does. The
-// model accepts every row, so the file would print if the search read its
-// rows. The retry sees the file change again, so the file gives no vector hit.
-// The node keeps its strict hit, with no damage warning and no skip.
+// between the two reads of every build (writeFolderFileOnEachOpen). The model
+// accepts every row, so the file would print if the search read its rows. The
+// retry sees the file change again, so the file gives no vector hit. The node
+// keeps its strict hit, with no damage warning and no skip.
 func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -1087,30 +969,10 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	logs := captureTestLogs(t, slog.LevelWarn)
 	folder := t.TempDir()
 	writeFileAt(t, folder, "strict.go", "package sample\n// alpha beta\n")
-	writeFileAt(t, folder, "semantic.go", "package sample\n// version 0\n")
-	target := filepath.Join(folder, "semantic.go")
-	var opens atomic.Int32
-	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
-		if filepath.Base(path) != "semantic.go" {
-			return realOpen(path)
-		}
-		// Each read gets the bytes of the moment, then the file changes.
-		file, err := realOpen(path)
-		if err == nil {
-			snapshot := filepath.Join(t.TempDir(), "snapshot.go")
-			content, readErr := io.ReadAll(file)
-			_ = file.Close()
-			if readErr != nil {
-				return nil, readErr
-			}
-			writeFixtureFile(t, snapshot, string(content))
-			writeFixtureFile(t, target, fmt.Sprintf("package sample\n// version %d\n", opens.Add(1)))
-			return realOpen(snapshot)
-		}
-		return nil, err
-	}
-	t.Cleanup(func() { folderOpenFile = realOpen })
+	writeFileAt(t, folder, "semantic.go", "package sample\n// version 0000\n")
+	writeFolderFileOnEachOpen(t, filepath.Join(folder, "semantic.go"), func(n int) (string, bool) {
+		return fmt.Sprintf("package sample\n// version %04d\n", n), true
+	})
 	output, _, err := stubSearch(t, payloadAccept, "alpha beta", folder)
 	if err != nil {
 		t.Fatalf("err=%v output:\n%s", err, output)
@@ -1119,10 +981,8 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 		t.Fatalf("headers=%v, want %v: the node keeps its strict hit, and the file written during every build gives no vector hit:\n%s",
 			got, want, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") || strings.Contains(record.Message, "Skipped a search node") {
-			t.Fatalf("a file written during every build gave %q", record.Message)
-		}
+	if shards, vectors, skips, _ := repairWarnings(logs, 0); shards+vectors+skips != 0 {
+		t.Fatalf("a file written during every build gave repair warnings %d/%d/%d", shards, vectors, skips)
 	}
 }
 
@@ -1134,17 +994,16 @@ func TestFolderFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 func TestGitDirtyFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "strict.go", "package sample\n// alpha beta\n")
+	repo := t.TempDir()
 	writeFileAt(t, repo, "semantic.go", "package sample\n// committed\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "semantic")
+	initGitRepoNoRemoteAt(t, repo, "strict.go", "package sample\n// alpha beta\n")
 	writeFileAt(t, repo, "semantic.go", "package sample\n// version 0\n")
 	t.Chdir(repo)
 	logs := captureTestLogs(t, slog.LevelWarn)
 	var opens atomic.Int32
 	realOpen := dirtyOpenFile
-	dirtyOpenFile = func(path string) (*os.File, error) {
-		file, err := realOpen(path)
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
+		file, err := realOpen(ctx, path)
 		if err == nil && filepath.Base(path) == "semantic.go" {
 			writeFileAt(t, repo, "semantic.go",
 				fmt.Sprintf("package sample\n// version %d%s\n", opens.Add(1), strings.Repeat("!", int(opens.Load()))))
@@ -1156,13 +1015,12 @@ func TestGitDirtyFileWrittenDuringEveryBuildKeepsTheNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err=%v output:\n%s", err, output)
 	}
-	if got, want := headerPaths(output), []string{"strict.go"}; opens.Load() < 2 || !slices.Equal(got, want) {
+	// Two reads in the first build, and two in the build of the retry.
+	if got, want := headerPaths(output), []string{"strict.go"}; opens.Load() != 4 || !slices.Equal(got, want) {
 		t.Fatalf("headers=%v (opens=%d), want %v: the node keeps its strict hit, and the dirty file gives no vector hit:\n%s",
 			got, opens.Load(), want, output)
 	}
-	for _, record := range logs.Records() {
-		if strings.Contains(record.Message, "Index damage") || strings.Contains(record.Message, "Skipped a search node") {
-			t.Fatalf("a dirty file written during every build gave %q", record.Message)
-		}
+	if shards, vectors, skips, _ := repairWarnings(logs, 0); shards+vectors+skips != 0 {
+		t.Fatalf("a dirty file written during every build gave repair warnings %d/%d/%d", shards, vectors, skips)
 	}
 }

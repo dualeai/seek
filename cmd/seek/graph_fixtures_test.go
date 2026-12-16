@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -37,7 +38,8 @@ func (f *graphFixture) path(rel string) string {
 	return filepath.Join(f.root, filepath.FromSlash(rel))
 }
 
-// GitRepo creates a repository at rel with one committed file.
+// GitRepo creates a repository at rel with one commit. The commit holds file
+// and each file that the folder already has.
 func (f *graphFixture) GitRepo(rel, file, content string) string {
 	f.t.Helper()
 	dir := f.path(rel)
@@ -51,8 +53,7 @@ func (f *graphFixture) graphFile(rel, marker string) {
 	writeFixtureFile(f.t, f.path(rel), marker+" "+rel+"\n")
 }
 
-// graphRepo creates a repository at rel whose one committed file holds marker
-// and its fixture path.
+// graphRepo is GitRepo with a file that holds marker and its fixture path.
 func (f *graphFixture) graphRepo(rel, file, marker string) string {
 	f.t.Helper()
 	return f.GitRepo(rel, file, marker+" "+rel+"/"+file+"\n")
@@ -63,16 +64,12 @@ func (f *graphFixture) graphRepo(rel, file, marker string) string {
 // that a search of "." from the root finds, each with its corpus tag.
 func (f *graphFixture) edgeGraph(marker string) map[string]string {
 	f.t.Helper()
-	repoA := f.graphRepo("repoA", "a.txt", marker)
-	writeFixtureFile(f.t, filepath.Join(repoA, ".gitignore"), "ignored/\n")
+	// The commit of graphRepo also holds the files that the folder has before.
+	writeFixtureFile(f.t, f.path("repoA/.gitignore"), "ignored/\n")
 	f.graphFile("repoA/sub/folder/b.txt", marker)
-	gitRunIn(f.t, repoA, "add", ".gitignore", "sub/folder/b.txt")
-	gitRunIn(f.t, repoA, "commit", "-m", "content")
-
-	repoB := f.graphRepo("repoA/repoB", "b.txt", marker)
+	f.graphRepo("repoA", "a.txt", marker)
 	f.graphFile("repoA/repoB/deep/d.txt", marker)
-	gitRunIn(f.t, repoB, "add", "deep/d.txt")
-	gitRunIn(f.t, repoB, "commit", "-m", "deep")
+	repoB := f.graphRepo("repoA/repoB", "b.txt", marker)
 	f.graphRepo("repoA/sub/folder/repoD", "m.txt", marker)
 	f.graphFile("repoA/ignored/loose.txt", marker)
 	f.graphRepo("repoA/ignored/repoE", "m.txt", marker)
@@ -167,8 +164,7 @@ func (f *graphFixture) HostileRepo(rel string, vector hostileVector, marker stri
 		source := f.t.TempDir()
 		initGitRepoNoRemoteAt(f.t, source, file, marker+"\n")
 		f.commitAttributes(source, "*.txt filter=subpwn\n")
-		gitRunIn(f.t, dir, "-c", "protocol.file.allow=always", "submodule", "add", source, "sub")
-		gitRunIn(f.t, dir, "commit", "-m", "add submodule")
+		addTestSubmodule(f.t, dir, source, "sub")
 		sub := filepath.Join(dir, "sub")
 		gitRunIn(f.t, sub, "config", "filter.subpwn.clean", script)
 		f.makeStatDirty(sub, file)
@@ -359,6 +355,58 @@ for arg do
   esac
 done
 `
+
+// openTestFIFO makes a FIFO at path and opens it for reading and writing. Linux
+// and macOS do that with no wait. So a child that opens one end of the FIFO
+// never waits for the test. The caller closes the file.
+func openTestFIFO(t *testing.T, path string) *os.File {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fifo, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fifo
+}
+
+// shimGate makes a FIFO at path and returns the call that opens the gate. A Git
+// shim waits at the gate with a read of one line from the FIFO. So it goes on at
+// once when the gate opens. One shim process can wait. The cleanup opens the
+// gate too, so a failed test leaves no shim.
+func shimGate(t *testing.T, path string) (open func()) {
+	t.Helper()
+	fifo := openTestFIFO(t, path)
+	open = func() { _, _ = fifo.WriteString("\n") }
+	t.Cleanup(func() {
+		open()
+		_ = fifo.Close()
+	})
+	return open
+}
+
+// waitForFile waits until path exists, for 1 minute at most, so a test that
+// waits for a Git shim fails and does not hang.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Since(start) > time.Minute {
+			t.Fatalf("%s did not appear in 1 min", path)
+		}
+	}
+}
+
+// addTestSubmodule adds the repository source as a submodule at rel in parent
+// and commits it.
+func addTestSubmodule(t testing.TB, parent, source, rel string) {
+	t.Helper()
+	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, rel)
+	gitRunIn(t, parent, "commit", "-q", "-m", "add submodule "+rel)
+}
 
 // installGitShim puts a git script first on PATH until the test ends. The
 // script runs gitShimSubcommand, then body. SEEK_TEST_REAL_GIT names the real

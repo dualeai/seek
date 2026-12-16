@@ -6,12 +6,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/query"
-	"golang.org/x/sync/errgroup"
 )
 
 // zoektNotIndexedMarker is the prefix that Zoekt stores in place of the content
@@ -52,12 +50,16 @@ func nameOnlyContent(content []byte) bool {
 }
 
 // warnUnindexedFileOperands warns for each file named as an exact path operand
-// that has no content match and no searchable content. The index stores the
-// reason of each document kept by name only, from Zoekt or from a Seek reader.
-// This check only reads it back, so a new Zoekt skip reason needs no change
-// here. A document that Seek keeps by name because it has none of its bytes
-// carries seekNoBytesReason. The warning states that reason in Seek's own
-// words.
+// that has no content match and no searchable content. files holds the
+// regular-file operands from the operand resolver (displayOperands), so this
+// check does not run Abs, Stat and EvalSymlinks again to find them. It still
+// stats each file operand to match a single-file node by file identity. In a
+// Git or folder node, it also looks up the on-disk case of an operand with no
+// content match. The index stores the reason of each document kept by name
+// only, from Zoekt or from a Seek reader. This check only reads it back, so a
+// new Zoekt skip reason needs no change here. A document that Seek keeps by
+// name because it has none of its bytes carries seekNoBytesReason. The warning
+// states that reason in Seek's own words.
 //
 // The check searches only the nodes that this command opened (openedNodes). A
 // search with no failed node opens every plan.
@@ -68,11 +70,10 @@ func warnUnindexedFileOperands(
 	ctx context.Context,
 	plans []node,
 	opened *openedNodes,
-	operands []string,
+	files []string,
 	results []corpusSearchResult,
 	dirtyByCorpus map[corpusID]dirtyFileSet,
 ) {
-	files := regularFileOperands(operands)
 	if len(files) == 0 {
 		return
 	}
@@ -121,19 +122,11 @@ func warnUnindexedFileOperands(
 	// Each check opens its corpus's shards again. Run them in parallel, then
 	// warn in plan order.
 	reasons := make([][]string, len(checks))
-	var group errgroup.Group
-	group.SetLimit(runtime.GOMAXPROCS(0))
-	for i, check := range checks {
-		group.Go(func() error {
-			reasons[i] = check.reasons(ctx)
-			return nil
-		})
-	}
-	_ = group.Wait()
+	runEach(len(checks), hostWork, func(i int) { reasons[i] = checks[i].reasons(ctx) })
 	for i, check := range checks {
 		for j, reason := range reasons[i] {
 			if reason != "" {
-				slog.Warn("File content is not searchable", "file", check.paths[j], "reason", reason)
+				slog.Warn("File content is not searchable", "path", check.paths[j], "cause", reason)
 			}
 		}
 	}
@@ -156,7 +149,7 @@ type markerCheck struct {
 func (check markerCheck) reasons(ctx context.Context) []string {
 	matches, err := searchPlannedCorpusParsed(ctx, check.plan, check.dirty, notIndexedMarkerQuery(), defaultSearchConfig())
 	if err != nil {
-		slog.Debug("Skipped the not-indexed check", "root", check.plan.root, "error", err)
+		slog.Debug("Skipped the not-indexed check", "root", check.plan.displayRoot, "error", err)
 		return nil
 	}
 	reasons := make([]string, len(check.names))
@@ -168,24 +161,6 @@ func (check markerCheck) reasons(ctx context.Context) []string {
 		}
 	}
 	return reasons
-}
-
-// regularFileOperands returns the canonical paths of the operands that are
-// regular files, with the case the user typed.
-func regularFileOperands(operands []string) []string {
-	var files []string
-	for _, operand := range operands {
-		abs, err := filepath.Abs(operand)
-		if err != nil {
-			continue
-		}
-		info, err := os.Stat(abs)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		files = append(files, canonicalCorpusPath(abs))
-	}
-	return files
 }
 
 // fileOperandIdentities maps the file identity of each file operand to the

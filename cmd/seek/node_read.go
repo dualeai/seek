@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
@@ -24,8 +24,11 @@ import (
 //     the shards, and the race detector does not see a use after it.
 //   - Every result is a clone (cloneFileMatches), so no result points into a
 //     shard after close.
-//   - close runs before openNode prepares the node again, and the marked
-//     context that openNodeRead returns does not leave the read.
+//   - close runs before openNode prepares the node again. A folder preparation
+//     can open a read to check its vectors. It can hand that read to the node
+//     read of the same openNode (warmNodeRead). The node read then marks its
+//     own context with the hold (lockHold.held). The marked context that
+//     openNodeRead returns does not leave the read.
 //   - The read of a model query takes the text of its semantic hits from the
 //     loaded shards before it closes (readSemanticEvidence).
 //   - Every search sees only the current copy of each file (currentCopies).
@@ -34,12 +37,16 @@ import (
 type nodeRead struct {
 	plan node
 	// dirty holds the dirty files of the node's capture.
-	dirty   dirtyFileSet
-	lock    *os.File // nil after close
-	load    sync.Once
-	loaded  nodeShards
-	loadErr error
+	dirty dirtyFileSet
+	hold  *lockHold // nil after close
+	// load is the shard load of the read. It runs with the context that
+	// openNodeRead returns, so a canceled search cannot become the load
+	// error of every later search of the read.
+	load *lazy[nodeShards]
 }
+
+// errNodeReadClosed is the error of a search or a load of a closed node read.
+var errNodeReadClosed = fmt.Errorf("%w: a search of a closed node read", errInvariant)
 
 // nodeShards is one load of a node's shards.
 type nodeShards struct {
@@ -51,20 +58,22 @@ type nodeShards struct {
 	current query.Q
 }
 
-// openNodeRead takes the node's shared read lock. dirty holds the dirty files
-// of the node's capture (nil for a folder node). It returns the read and ctx
-// marked by withReadLockHeld, so a build or publish wait inside the read fails
-// as a lock-order defect.
+// openNodeRead takes the node's shared read lock (corpusLock). dirty holds the
+// dirty files of the node's capture (nil for a folder node). It returns the
+// read and ctx marked with the rank of the lock. So a build, slot, or publish
+// wait inside the read fails as a lock-order defect. GC can move the corpus
+// folder while the read waits for its lock. The read then finds no folder at
+// the path and reports index damage, so openNode builds the node again in the
+// same command.
 func openNodeRead(ctx context.Context, plan node, dirty dirtyFileSet) (*nodeRead, context.Context, error) {
-	lock, err := os.OpenFile(filepath.Join(plan.cacheDir, lockFile), os.O_CREATE|os.O_RDWR, 0o644)
+	hold, ctx, err := corpusLock.wait(ctx, plan.cacheDir, lockShared)
+	if errors.Is(err, errCorpusEvicted) {
+		return nil, ctx, fmt.Errorf("%w: %w", errShardUnloadable, err)
+	}
 	if err != nil {
-		return nil, ctx, fmt.Errorf("open search lock: %w", err)
+		return nil, ctx, err
 	}
-	if err := acquireReadLock(ctx, lock); err != nil {
-		_ = lock.Close()
-		return nil, ctx, fmt.Errorf("acquire search lock: %w", err)
-	}
-	return &nodeRead{plan: plan, dirty: dirty, lock: lock}, withReadLockHeld(ctx), nil
+	return &nodeRead{plan: plan, dirty: dirty, hold: hold, load: newLazy[nodeShards](ctx, errNodeReadClosed)}, ctx, nil
 }
 
 // shards loads the node's shards once per read. The load starts at the first
@@ -75,35 +84,40 @@ func openNodeRead(ctx context.Context, plan node, dirty dirtyFileSet) (*nodeRead
 // The read holds the read lock, so the shard list cannot interleave with a
 // successful swap; the folder delta lists its own build directory.
 func (r *nodeRead) shards(ctx context.Context) (nodeShards, error) {
-	r.load.Do(func() {
+	return r.load.get(ctx, func(owner context.Context) (nodeShards, error) {
+		// A live publish holds .lock exclusive from the .swapping marker to its
+		// removal (publishShardFamilyLocked). So a marker that this read sees
+		// under its shared lock is a swap that a crash or a failed move back
+		// stopped. The family can then be torn. Report damage: openNode
+		// prepares again, and the build repairs the family
+		// (recoverIncompleteSwap).
+		if _, err := os.Lstat(filepath.Join(r.plan.cacheDir, swappingMarkerFile)); err == nil {
+			return nodeShards{}, fmt.Errorf("%w: a publish of the node did not finish", errShardUnloadable)
+		}
 		paths, err := familyShardNames(r.plan.indexDir)
 		if err != nil || len(paths) == 0 {
-			r.loadErr = err
-			return
+			return nodeShards{}, err
 		}
 		searchers, err := loadShardPaths(paths)
 		if err != nil {
-			r.loadErr = err
-			return
+			return nodeShards{}, err
 		}
-		current, err := currentCopies(ctx, searchers, paths, r.dirty)
+		current, err := currentCopies(owner, searchers, paths, r.dirty)
 		if err != nil {
 			closeShards(searchers)
-			r.loadErr = err
-			return
+			return nodeShards{}, err
 		}
-		r.loaded = nodeShards{searchers: searchers, paths: paths, current: current}
 		slog.Debug("Loaded the node's shards", "root", r.plan.displayRoot, "shards", len(searchers))
+		return nodeShards{searchers: searchers, paths: paths, current: current}, nil
 	})
-	return r.loaded, r.loadErr
 }
 
 // search runs q on the node's shards within the node's scope, on the current
 // copy of each file. With no loaded shard it reports errShardUnloadable:
 // damage that openNode repairs.
 func (r *nodeRead) search(ctx context.Context, q query.Q, config searchConfig) ([]zoekt.FileMatch, error) {
-	if r.lock == nil {
-		return nil, fmt.Errorf("%w: a search of a closed node read", errInvariant)
+	if r.hold == nil {
+		return nil, errNodeReadClosed
 	}
 	shards, err := r.shards(ctx)
 	if err != nil {
@@ -159,15 +173,16 @@ func (r *nodeRead) damage(err error) error {
 // close closes the loaded shards, then releases the read lock. A second call
 // does nothing.
 func (r *nodeRead) close() {
-	if r.lock == nil {
+	if r.hold == nil {
 		return
 	}
-	// No search loads the shards after close.
-	r.load.Do(func() {})
-	closeShards(r.loaded.searchers)
-	r.loaded = nodeShards{}
-	releaseLock(r.lock)
-	r.lock = nil
+	// No search loads the shards after close; close waits for a running load.
+	_ = r.load.close(func(loaded nodeShards) error {
+		closeShards(loaded.searchers)
+		return nil
+	})
+	r.hold.release()
+	r.hold = nil
 }
 
 // currentCopies gives the clause that keeps only the current copy of each
@@ -218,9 +233,7 @@ func currentCopies(ctx context.Context, searchers []zoekt.Searcher, paths []stri
 		return nil, err
 	}
 	stale := make(map[string]struct{}, len(dirty))
-	for name := range dirty {
-		stale[name] = struct{}{}
-	}
+	maps.Copy(stale, dirty)
 	for _, files := range listed {
 		for _, file := range files {
 			stale[file.FileName] = struct{}{}

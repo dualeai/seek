@@ -3,7 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -21,7 +25,7 @@ import (
 func seedCorpusWithSize(tb testing.TB, cacheRoot, hash string, usedAt time.Time, indexBytes int) string {
 	tb.Helper()
 	dir := seedCorpus(tb, cacheRoot, hash, usedAt)
-	shard := filepath.Join(dir, "index", "fake.zoekt")
+	shard := filepath.Join(corpusIndexDirOf(dir), "fake.zoekt")
 	if err := os.WriteFile(shard, make([]byte, indexBytes), 0o644); err != nil {
 		tb.Fatalf("write fake shard: %v", err)
 	}
@@ -249,13 +253,13 @@ func TestGCCmd_SortedCtxCancel_EvictsNothing(t *testing.T) {
 // fail, so only this test covers it. A check for actionEvicted alone would
 // count too few.
 func TestGC_EmitGCRow_TrashedCountsAsEvicted(t *testing.T) {
-	for _, action := range []gcAction{actionEvicted, actionTrashed} {
+	for _, res := range []gcRowResult{{action: actionEvicted}, {action: actionTrashed, err: errors.New("remove trash entry")}} {
 		stats := &gcTableStats{}
 		row := gcRow{entry: corpusDirEntry{name: "x"}, size: 4096}
-		emitGCRow(io.Discard, stats, row, time.Now(), gcRowResult{action: action})
+		emitGCRow(io.Discard, stats, row, time.Now(), res)
 		if stats.evictCount != 1 || stats.evictBytes != 4096 {
 			t.Errorf("action %d: evictCount=%d evictBytes=%d, want 1/4096",
-				action, stats.evictCount, stats.evictBytes)
+				res.action, stats.evictCount, stats.evictBytes)
 		}
 	}
 	// A kept row must NOT count toward the freed total.
@@ -283,7 +287,7 @@ func TestGC_PlanCorpusEviction(t *testing.T) {
 		t.Fatal(err)
 	}
 	keep := map[corpusID]bool{corpusID(fakeCorpusHash(4)): true}
-	evict, err := planCorpusEviction(root, entries, false, keep, true)
+	evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForBudget, keep: keep, record: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +295,7 @@ func TestGC_PlanCorpusEviction(t *testing.T) {
 	if !maps.Equal(evict, want) {
 		t.Fatalf("evict=%v, want %v (LRU, skip the held corpus, stop at the budget)", evict, want)
 	}
-	all, err := planCorpusEviction(root, entries, true, nil, true)
+	all, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictAll, record: true})
 	if err != nil || len(all) != len(entries) {
 		t.Fatalf("--all plan=%v err=%v, want every corpus", all, err)
 	}
@@ -340,15 +344,11 @@ func TestGC_StreamingDefault_RendersBeforeLaterCorporaProcessed(t *testing.T) {
 	seedCorpus(t, root, first, stale)
 	lastDir := seedCorpus(t, root, last, stale)
 
-	// An orphan tmp manifest in the last corpus (hash order):
-	// sweepCorpusOrphans deletes it when runGC processes that corpus.
-	marker := filepath.Join(lastDir, folderManifestFileName+".tmp")
+	// A file that the allow-list does not hold, in the last corpus (hash
+	// order): sweepCorpus deletes it when runGC processes that corpus.
+	marker := filepath.Join(lastDir, "leftover.junk")
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatalf("write marker: %v", err)
-	}
-	old := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(marker, old, old); err != nil {
-		t.Fatalf("chtimes marker: %v", err)
 	}
 
 	w := &rowProbeWriter{
@@ -525,5 +525,175 @@ func TestGCCmd_SortBySize_DryRunLiveParity_Evicted(t *testing.T) {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatalf("live run did not evict %s: err=%v", dir, err)
 		}
+	}
+}
+
+// otherLayoutCorpusHash names a corpus whose layout key is not one of this
+// binary (corpusLayouts).
+func otherLayoutCorpusHash(t *testing.T, id int) string {
+	t.Helper()
+	current := corpusLayouts()
+	for _, prefix := range []string{"00000000", "11111111"} {
+		name := prefix + fmt.Sprintf("%0*x", corpusHashHexLen-corpusLayoutKeyHexLen, id)
+		if !current(corpusID(name)) {
+			return name
+		}
+	}
+	t.Fatal("no prefix outside the layout keys of this binary")
+	return ""
+}
+
+// TestPlanEvictsOtherLayoutsBeforeSegments puts the cache over its budget by
+// one corpus of another layout. Its eviction alone fits the budget. So the plan
+// keeps the unit-store segment and the corpus of this layout, in the budget
+// mode and in the GC mode.
+func TestPlanEvictsOtherLayoutsBeforeSegments(t *testing.T) {
+	root := cacheRootForTest(t)
+	now := time.Now()
+	other := otherLayoutCorpusHash(t, 1)
+	seedCorpus(t, root, other, now.Add(-time.Hour))
+	seedCorpus(t, root, fakeCorpusHash(2), now.Add(-48*time.Hour))
+	segment := filepath.Join(semanticUnitsDirFor(root), "old"+semanticUnitsSegmentExt)
+	writeFixtureFile(t, segment, strings.Repeat("s", 4096))
+	if err := os.Chtimes(segment, now.Add(-72*time.Hour), now.Add(-72*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes+4096))
+	entries, err := enumerateCorpusDirs(filepath.Join(root, corporaDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[corpusID]bool{corpusID(other): true}
+	for _, mode := range []evictionMode{evictForBudget, evictForGC} {
+		evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: mode})
+		if err != nil || !maps.Equal(evict, want) {
+			t.Fatalf("mode %d: evict=%v err=%v, want only the corpus of another layout", mode, evict, err)
+		}
+	}
+	// A budget that does not parse: the GC still evicts the corpus of another
+	// layout, and the search evicts nothing.
+	t.Setenv(envCacheBudget, "5Q")
+	if evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForGC}); err == nil || !maps.Equal(evict, want) {
+		t.Fatalf("GC with a bad budget: evict=%v err=%v, want the corpus of another layout and an error", evict, err)
+	}
+	if evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: evictForBudget}); err == nil || len(evict) != 0 {
+		t.Fatalf("search with a bad budget: evict=%v err=%v, want no corpus and an error", evict, err)
+	}
+}
+
+// TestPlanEvictsSegmentsOfAnotherStoreFirst puts the cache over its budget by
+// one unit-store segment. A newer segment of another row-key prefix goes, and
+// the older segment of this store stays.
+func TestPlanEvictsSegmentsOfAnotherStoreFirst(t *testing.T) {
+	root := cacheRootForTest(t)
+	now := time.Now()
+	write := func(path string, at time.Time) {
+		t.Helper()
+		writeFixtureFile(t, path, strings.Repeat("s", 4096))
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := filepath.Join(cacheUnitsDir(root), "00ff", "new"+semanticUnitsSegmentExt)
+	write(other, now.Add(-time.Hour))
+	write(filepath.Join(semanticUnitsDirFor(root), "old"+semanticUnitsSegmentExt), now.Add(-72*time.Hour))
+	t.Setenv(envCacheBudget, "4096")
+	// The plan names each segment that it lists. So the test finds the
+	// segment of another store by its path, not by a copy of the name format.
+	evict, units, err := planCorpusEviction(root, nil, evictionPlan{mode: evictForBudget})
+	if err != nil || len(units) != 2 || len(evict) != 1 {
+		t.Fatalf("evict=%v units=%v err=%v, want one of 2 segments", evict, units, err)
+	}
+	for _, unit := range units {
+		if evict[unit.name] != (unit.path == other) {
+			t.Fatalf("evict=%v, want only the segment of another store (%s)", evict, other)
+		}
+	}
+}
+
+// TestGCCmd_DryRunShowsOtherLayoutsOnABudgetError gives a budget that does not
+// parse. The live GC still evicts the corpus of another layout, so the dry run
+// lists it as evicted, then returns the budget error.
+func TestGCCmd_DryRunShowsOtherLayoutsOnABudgetError(t *testing.T) {
+	root := cacheRootForTest(t)
+	other := otherLayoutCorpusHash(t, 1)
+	seedCorpus(t, root, other, time.Now().Add(-time.Hour))
+	t.Setenv(envCacheBudget, "5Q")
+	var err error
+	out := captureStdoutGC(t, func() { err = runGCCommand(context.Background(), []string{"--dry-run"}) })
+	if err == nil || !strings.Contains(err.Error(), "cache budget") {
+		t.Fatalf("dry run with a bad budget: err=%v, want the budget error", err)
+	}
+	requireRow(t, out, other, "evicted")
+}
+
+// TestGCCmd_DryRunCountsUnusedPathsAsRemoved gives a volume where the 5 %
+// free-space floor sets the budget. It adds a 1 MiB file that the live GC
+// removes before it plans. The file is a path that the allow-list does not
+// hold, or a file in the trash. Its bytes are then free, and both corpora fit.
+// The dry run plans the same.
+func TestGCCmd_DryRunCountsUnusedPathsAsRemoved(t *testing.T) {
+	for name, parts := range map[string][]string{
+		"unused path": {rerankerDir, "junk.bin"},
+		"trash":       {corporaDir, gcTrashDir, "junk.bin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := cacheRootForTest(t)
+			t.Setenv(envCacheBudget, "")
+			usedAt := time.Now().Add(-48 * time.Hour)
+			seedCorpusWithSize(t, root, fakeCorpusHash(1), usedAt, 1024)
+			seedCorpusWithSize(t, root, fakeCorpusHash(2), usedAt, 2048)
+			junk := filepath.Join(append([]string{root}, parts...)...)
+			writeFixtureFile(t, junk, strings.Repeat("j", 1<<20))
+			// Capacity 100 MiB: the floor keeps 5 MiB free. With 4.5 MiB free
+			// and the junk, the budget is 2 MiB + 4.5 MiB - 5 MiB = 1.5 MiB.
+			// That is under the 2 MiB of the corpora. With the junk removed it
+			// is 2.5 MiB.
+			old := cacheVolume
+			cacheVolume = func(string) (int64, int64, error) {
+				free := int64(9) << 19
+				if _, err := os.Stat(junk); errors.Is(err, fs.ErrNotExist) {
+					free += 1 << 20
+				}
+				return 100 << 20, free, nil
+			}
+			t.Cleanup(func() { cacheVolume = old })
+			assertDryRunLiveParity(t)
+		})
+	}
+}
+
+// TestSweepCorpusLocksOnlyACorpusWithALeftover sweeps two corpora while a
+// reader holds each corpus lock. The clean corpus gets no lock try, so a
+// search never meets a sweep there. The corpus with a leftover gets a try,
+// which finds the reader, and its leftover stays for the next GC.
+func TestSweepCorpusLocksOnlyACorpusWithALeftover(t *testing.T) {
+	root := cacheRootForTest(t)
+	now := time.Now()
+	clean := seedCorpus(t, root, fakeCorpusHash(1), now)
+	dirty := seedCorpus(t, root, fakeCorpusHash(2), now)
+	leftover := filepath.Join(dirty, "leftover.junk")
+	writeFixtureFile(t, leftover, "junk")
+	holdLock(t, corpusLock, clean, lockShared)
+	holdLock(t, corpusLock, dirty, lockShared)
+	trash, err := openTrash(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := captureTestLogs(t, slog.LevelDebug)
+	for _, dir := range []string{clean, dirty} {
+		sweepCorpus(t.Context(), corpusDirEntry{name: corpusID(filepath.Base(dir)), path: dir}, trash, now)
+	}
+	tries := map[string]int{}
+	for _, record := range logs.Records() {
+		if record.Message == "Skipped a lock that another holder has" {
+			tries[filepath.Dir(fmt.Sprint(testLogAttrs(record)["lock"]))]++
+		}
+	}
+	if tries[clean] != 0 || tries[dirty] != 1 {
+		t.Fatalf("held-lock tries = %v, want none for the clean corpus and one for the corpus with a leftover", tries)
+	}
+	if _, err := os.Stat(leftover); err != nil {
+		t.Fatalf("the leftover of a held corpus: %v, want it kept for the next GC", err)
 	}
 }

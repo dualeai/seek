@@ -85,25 +85,30 @@ type indexWindowKey struct{}
 
 // withIndexWindow sets the window of a command whose graph has nodes nodes,
 // before its first build. At most that many builds run. So the two windows of
-// the one build of a one-node search take the whole build budget
-// (buildWindowBytes). A search of many nodes splits the budget among its build
-// slots. Each build takes its two windows from buildWindows, so commands that
-// run at the same time share the budget.
+// the one build of a one-node search take the whole build slot (buildSlot). A
+// search of many nodes splits the slot among its builds. Each build takes its
+// two windows from the build slot, so commands that run at the same time share
+// it.
 func withIndexWindow(ctx context.Context, nodes int) context.Context {
 	return context.WithValue(ctx, indexWindowKey{}, indexWindowFor(readBudgetBytes, nodes))
 }
 
 // indexWindow is the window of a build under ctx: the window of its command,
 // or indexWindowBytes outside a command. A large-document window rotates at
-// it, a delta payload must stay below it, and a build slot takes two of it.
-// Every production build runs under runSearchCommand, so only tests that call
-// a build directly use indexWindowBytes.
+// it, a delta payload must stay below it, and a build slot takes two of it
+// (buildSlotWeight). Every production build runs under runSearchCommand, so
+// only tests that call a build directly use indexWindowBytes.
 func indexWindow(ctx context.Context) int64 {
 	if window, ok := ctx.Value(indexWindowKey{}).(int64); ok {
 		return window
 	}
 	return indexWindowBytes
 }
+
+// buildSlotWeight is the weight that a build under ctx takes from the build
+// slot (buildSlot). It is the two windows of its command: one for the lexical
+// and one for the semantic consumer.
+func buildSlotWeight(ctx context.Context) int64 { return 2 * indexWindow(ctx) }
 
 // documentContentLimit is the most content seek gives Zoekt for one document:
 // zoektShardFormatBytes, because one shard cannot hold more. Every reader sends

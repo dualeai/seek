@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,19 +25,11 @@ import (
 // the one cache budget. No live generation references its segments, so they
 // go first, oldest first, when the cache is over budget.
 const (
-	semanticUnitsDir         = "units"
 	semanticUnitsMagic       = "SEEKUNIT"
 	semanticUnitsHeaderBytes = len(semanticUnitsMagic) + 8
-	semanticUnitRecordBytes  = 32 + semanticFineVectorBytesPerUnit + semanticCoarseVectorBytesPerUnit
+	semanticUnitRecordBytes  = 32 + semanticFineVectorBytesPerUnit
 	semanticUnitsSegmentExt  = ".seg"
 )
-
-// semanticUnitsDirFor is the store of one row-key prefix
-// (semanticRowKeyPrefix): a new model, representation, codec, or inference
-// runtime starts a new store.
-func semanticUnitsDirFor(cacheRoot string) string {
-	return filepath.Join(cacheRoot, corporaDir, semanticUnitsDir, hex.EncodeToString(semanticRowKeyPrefix()[:16]))
-}
 
 // semanticUnitSegment is one mapped segment: records sorted by key.
 type semanticUnitSegment struct {
@@ -86,7 +77,7 @@ func openSemanticUnits(cacheRoot string) []*semanticUnitSegment {
 // mapSemanticUnitSegment maps one segment file and checks its length and its
 // header (magic and record count).
 func mapSemanticUnitSegment(path string) (*semanticUnitSegment, error) {
-	file, err := openRegularSemanticFile(path)
+	file, err := openRegularCacheFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -160,9 +151,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 	segments := openSemanticUnits(cacheRoot)
 	defer closeSemanticUnits(segments)
 	type pending struct {
-		key    semanticRowKey
-		fine   []byte
-		coarse []byte
+		key  semanticRowKey
+		fine []byte
 	}
 	var records []pending
 	var opened []*semanticGeneration
@@ -186,9 +176,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 			}
 			held[row.key] = struct{}{}
 			records = append(records, pending{
-				key:    row.key,
-				fine:   unsafe.Slice((*byte)(unsafe.Pointer(&generation.vectors[index])), semanticFineVectorBytesPerUnit),
-				coarse: unsafe.Slice((*byte)(unsafe.Pointer(&generation.coarse[index])), semanticCoarseVectorBytesPerUnit),
+				key:  row.key,
+				fine: unsafe.Slice((*byte)(unsafe.Pointer(&generation.vectors[index])), semanticFineVectorBytesPerUnit),
 			})
 		}
 	}
@@ -210,9 +199,8 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 			}
 			held[key] = struct{}{}
 			records = append(records, pending{
-				key:    key,
-				fine:   record[32 : 32+semanticFineVectorBytesPerUnit],
-				coarse: record[32+semanticFineVectorBytesPerUnit:],
+				key:  key,
+				fine: record[32 : 32+semanticFineVectorBytesPerUnit],
 			})
 		}
 		merged = append(merged, segment)
@@ -229,7 +217,9 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 	// complete one maps as a valid segment. A writer that merges it holds its
 	// records, so this rename can fail with no loss. An eviction that removes
 	// it makes the rename fail too. That plan would also remove the renamed
-	// segment, which is as new and at least as large.
+	// segment, which is as new and at least as large. It does not use
+	// writeCacheFileAtomic: that temporary name does not end in .seg, so the
+	// budget would not count a crash leftover.
 	name := fmt.Sprintf("%020d-%d%s", time.Now().UnixNano(), os.Getpid(), semanticUnitsSegmentExt)
 	temp := filepath.Join(dir, "."+name)
 	file, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -248,9 +238,6 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 		_, writeErr = writer.Write(record.key[:])
 		if writeErr == nil {
 			_, writeErr = writer.Write(record.fine)
-		}
-		if writeErr == nil {
-			_, writeErr = writer.Write(record.coarse)
 		}
 	}
 	if writeErr == nil {
@@ -271,14 +258,14 @@ func archiveSupersededUnits(indexDir string, keep ...string) {
 }
 
 // openGenerationAt opens the generation in dir for its rows and vectors
-// (openSemanticGenerationRows), whatever its source: it takes the source from
-// the manifest.
+// (openSemanticGeneration), whatever its source: it takes the source from the
+// manifest.
 func openGenerationAt(dir string) (*semanticGeneration, error) {
 	manifest, err := readSemanticManifestUnchecked(dir)
 	if err != nil {
 		return nil, err
 	}
-	return openSemanticGenerationRows(dir, manifest.Source)
+	return openSemanticGeneration(dir, manifest.Source)
 }
 
 func semanticUnitsHold(segments []*semanticUnitSegment, key semanticRowKey) bool {
@@ -293,20 +280,15 @@ func semanticUnitsHold(segments []*semanticUnitSegment, key semanticRowKey) bool
 // semanticRowVectorsValid checks the stored codes of one row before a build
 // copies them: damage in one generation must not spread to the next.
 func semanticRowVectorsValid(generation *semanticGeneration, row uint64) bool {
-	if row >= uint64(len(generation.vectors)) || row >= uint64(len(generation.coarse)) {
+	if row >= uint64(len(generation.vectors)) {
 		return false
 	}
-	return semanticVectorsValid(&generation.vectors[row], &generation.coarse[row])
+	return semanticVectorsValid(&generation.vectors[row])
 }
 
-func semanticVectorsValid(fine *semanticFineF16Vectors, coarse *semanticCoarseSNORM16Vectors) bool {
+func semanticVectorsValid(fine *semanticFineF16Vectors) bool {
 	for centroid := range fine {
 		if validateSemanticF16Vector(&fine[centroid]) != nil {
-			return false
-		}
-	}
-	for centroid := range coarse {
-		if validateSemanticSNORM16Vector(&coarse[centroid]) != nil {
 			return false
 		}
 	}
@@ -314,14 +296,16 @@ func semanticVectorsValid(fine *semanticFineF16Vectors, coarse *semanticCoarseSN
 }
 
 // semanticUnitsSegments lists the segments of every store (one for each
-// row-key prefix) as eviction candidates.
-func semanticUnitsSegments(cacheRoot string) []corpusDirEntry {
-	base := filepath.Join(cacheRoot, corporaDir, semanticUnitsDir)
+// row-key prefix) as eviction candidates, and the size of each by its name.
+// One lstat of each segment gives its time and its size.
+func semanticUnitsSegments(cacheRoot string) ([]corpusDirEntry, map[corpusID]int64) {
+	base := cacheUnitsDir(cacheRoot)
 	stores, err := os.ReadDir(base)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var entries []corpusDirEntry
+	sizes := make(map[corpusID]int64)
 	for _, store := range stores {
 		segments, err := os.ReadDir(filepath.Join(base, store.Name()))
 		if err != nil {
@@ -335,12 +319,14 @@ func semanticUnitsSegments(cacheRoot string) []corpusDirEntry {
 			if err != nil {
 				continue
 			}
+			name := corpusID(semanticUnitsDir + "/" + store.Name() + "/" + segment.Name())
 			entries = append(entries, corpusDirEntry{
-				name:   corpusID(semanticUnitsDir + "/" + store.Name() + "/" + segment.Name()),
+				name:   name,
 				path:   filepath.Join(base, store.Name(), segment.Name()),
 				usedAt: info.ModTime(),
 			})
+			sizes[name] = info.Size()
 		}
 	}
-	return entries
+	return entries, sizes
 }

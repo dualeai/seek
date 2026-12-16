@@ -18,7 +18,7 @@ upgrade:
 	go mod tidy
 
 # Maintainer-only: download fixed search sources, derive the model, and update
-# the tracked model, tokenizer, ONNX Runtime, USearch, and NumKong resources. No
+# the tracked model, tokenizer, ONNX Runtime, and NumKong resources. No
 # build or release target invokes this.
 search-assets-upgrade:
 	bash ./cicd/rerank-assets-upgrade.sh

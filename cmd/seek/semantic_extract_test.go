@@ -87,11 +87,11 @@ func buildSemanticTestUnits(t *testing.T, files map[string][]byte) []semanticUni
 	requireTools(t)
 	var mu sync.Mutex
 	var embedded []semanticUnit
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
+	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
 		mu.Lock()
 		embedded = append(embedded, units...)
 		mu.Unlock()
-		embeddings := make([]semanticUnitEmbedding, len(units))
+		embeddings := make([]semanticFineVectors, len(units))
 		for index := range embeddings {
 			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
 		}
@@ -103,7 +103,7 @@ func buildSemanticTestUnits(t *testing.T, files map[string][]byte) []semanticUni
 	}
 	close(documents)
 	if err := buildSemanticGeneration(
-		t.Context(), filepath.Join(t.TempDir(), "semantic"), "source-extract", embedder, searchResources{},
+		t.Context(), filepath.Join(t.TempDir(), "semantic"), "source-extract", embedder, liveSearchResources(),
 		func(context.Context) (<-chan fileContent, func() error) {
 			return documents, func() error { return nil }
 		},

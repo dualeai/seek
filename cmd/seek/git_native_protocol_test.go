@@ -28,7 +28,7 @@ var (
 func TestNativeGitRecordParserAllocations(t *testing.T) {
 	treeRecord := []byte("100644 blob " + nativeTestOID + "\tpath/to/file.go\x00")
 	if allocs := testing.AllocsPerRun(1000, func() {
-		entry, err := parseNativeGitTreeRecord(treeRecord)
+		entry, err := parseNativeGitTreeRecord(treeRecord, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +52,8 @@ func TestNativeGitRecordParserAllocations(t *testing.T) {
 // installFakeGit puts a shell script named git alone on PATH. FAKE_GIT_MODE
 // selects its reply. A mode with a malformed reply exits 0 after it, unless its
 // name ends in _hang. So only a reply check of Seek can fail the call. An
-// unknown mode exits 64.
+// unknown mode exits 64. A large reply comes from one printf of a block that the
+// script doubles, because a printf for each line or byte is slow.
 func installFakeGit(t *testing.T) {
 	t.Helper()
 	binDir := t.TempDir()
@@ -102,9 +103,9 @@ case "$FAKE_GIT_MODE" in
   valid_then_fail)
     printf '100644 blob 0123456789abcdef0123456789abcdef01234567\tfile.go\0'
     printf 'FIRST_GIT_ERROR\n' >&2
-    i=0
-    while [ "$i" -lt 40000 ]; do printf x >&2; i=$((i + 1)); done
-    printf '\nLAST_GIT_ERROR\n' >&2
+    block=x
+    while [ "${#block}" -lt 40000 ]; do block=$block$block; done
+    printf '%s\nLAST_GIT_ERROR\n' "$block" >&2
     exit 7
     ;;
   truncated)
@@ -177,12 +178,12 @@ case "$FAKE_GIT_MODE" in
     exit 0
     ;;
   batch_check_blocked_pipes)
-    i=0
-    while [ "$i" -lt 8192 ]; do
-      printf '0123456789abcdef0123456789abcdef01234567 blob 3\n'
-      i=$((i + 1))
-    done
-    while IFS= read -r line; do :; done
+    block='0123456789abcdef0123456789abcdef01234567 blob 3
+'
+    i=1
+    while [ "$i" -lt 8192 ]; do block=$block$block; i=$((i * 2)); done
+    printf '%s' "$block"
+    /bin/cat >/dev/null
     exit 0
     ;;
   batch_content_truncated)
@@ -212,12 +213,13 @@ case "$FAKE_GIT_MODE" in
     exit 0
     ;;
   batch_content_blocked_pipes)
-    i=0
-    while [ "$i" -lt 8192 ]; do
-      printf '0123456789abcdef0123456789abcdef01234567 blob 3\nabc\n'
-      i=$((i + 1))
-    done
-    while IFS= read -r line; do :; done
+    block='0123456789abcdef0123456789abcdef01234567 blob 3
+abc
+'
+    i=1
+    while [ "$i" -lt 8192 ]; do block=$block$block; i=$((i * 2)); done
+    printf '%s' "$block"
+    /bin/cat >/dev/null
     exit 0
     ;;
   diff_valid_then_fail)
@@ -389,7 +391,7 @@ func TestParseNativeGitTreeRecordModesAndBytePaths(t *testing.T) {
 		{"160000", "commit", "submodule"},
 	} {
 		record := []byte(test.mode + " " + test.object + " " + nativeTestOID + "\t" + test.path + "\x00")
-		entry, err := parseNativeGitTreeRecord(record)
+		entry, err := parseNativeGitTreeRecord(record, false)
 		if err != nil {
 			t.Fatalf("parse %q: %v", record, err)
 		}
@@ -409,9 +411,13 @@ func TestParseNativeGitTreeRecordRejectsMalformedInput(t *testing.T) {
 		[]byte("100644 blob " + strings.ToUpper(nativeTestOID) + "\tfile.go\x00"),
 		[]byte("100644 blob " + nativeTestOID + "\t\x00"),
 	} {
-		if _, err := parseNativeGitTreeRecord(record); err == nil {
+		if _, err := parseNativeGitTreeRecord(record, false); err == nil {
 			t.Fatalf("parse %q succeeded", record)
 		}
+	}
+	// With sizes, a header that ends in a space has an empty size field.
+	if _, err := parseNativeGitTreeRecord([]byte("100644 blob "+nativeTestOID+" \tfile.go\x00"), true); err == nil {
+		t.Fatal("parse of an empty size field succeeded")
 	}
 }
 
@@ -455,7 +461,7 @@ func TestBoundedGitStderrKeepsStartAndEnd(t *testing.T) {
 
 func TestNativeGitTreeStartFailure(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 	if err == nil || !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("error=%v, want Git executable failure", err)
 	}
@@ -465,7 +471,7 @@ func TestNativeGitTreeChecksLateExitAndBoundedStderr(t *testing.T) {
 	installFakeGit(t)
 	t.Setenv("FAKE_GIT_MODE", "valid_then_fail")
 	seen := 0
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func(entries []gitTreeEntry) error {
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func(entries []gitTreeEntry) error {
 		seen += len(entries)
 		return nil
 	})
@@ -482,7 +488,7 @@ func TestNativeGitTreeChecksLateExitAndBoundedStderr(t *testing.T) {
 func TestNativeGitTreeRejectsEarlyEOF(t *testing.T) {
 	installFakeGit(t)
 	t.Setenv("FAKE_GIT_MODE", "truncated")
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "truncated Git tree record") {
 		t.Fatalf("error=%v", err)
 	}
@@ -493,7 +499,7 @@ func TestNativeGitTreeParseFailureKillsAndJoinsChild(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	t.Setenv("FAKE_GIT_PID_FILE", pidFile)
 	t.Setenv("FAKE_GIT_MODE", "malformed_then_hang")
-	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+	err := readNativeGitTree(t.Context(), t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 	if err == nil {
 		t.Fatal("malformed tree succeeded")
 	}
@@ -532,7 +538,7 @@ func TestNativeGitTreeCancellationAndDeadline(t *testing.T) {
 			ctx, end := test.context()
 			defer end()
 			pidLine := stopWhenFakeGitStarts(t, pidFile, end)
-			err := readNativeGitTree(ctx, t.TempDir(), nativeTestOID, func([]gitTreeEntry) error { return nil })
+			err := readNativeGitTree(ctx, t.TempDir(), nativeTestOID, false, func([]gitTreeEntry) error { return nil })
 			if !errors.Is(err, test.want) {
 				t.Fatalf("error=%v, want %v", err, test.want)
 			}
@@ -543,19 +549,11 @@ func TestNativeGitTreeCancellationAndDeadline(t *testing.T) {
 
 // stopWhenFakeGitStarts makes pidFile a FIFO and calls stop when the fake Git
 // writes its PID line to it. So a test cancels the child only after it runs,
-// however slow the host is. The returned function gives that line. The test
-// holds the FIFO open for reading and writing. So the fake Git never waits for
-// a reader, and the cleanup ends a read that no fake Git ends.
+// however slow the host is. The returned function gives that line. The cleanup
+// ends a read that no fake Git ends.
 func stopWhenFakeGitStarts(t *testing.T, pidFile string, stop func()) (pidLine func() string) {
 	t.Helper()
-	if err := syscall.Mkfifo(pidFile, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Linux and macOS open a FIFO for reading and writing with no wait.
-	fifo, err := os.OpenFile(pidFile, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fifo := openTestFIFO(t, pidFile)
 	lines := make(chan string, 1)
 	exited := make(chan struct{})
 	go func() {
@@ -609,19 +607,25 @@ func fakeTreeEntry(oid string) gitTreeEntry {
 }
 
 // TestScanNativeGitDeltaChangesSplitsChunksAndAcceptsDuplicates scans a diff
-// whose new and old blobs fill more than one batch chunk, all with one blob ID
-// on each side. Each new blob info keeps its own path across the chunk
-// boundary, and the old blobs count their held bytes.
+// whose new and old blobs fill two batch chunks, all with one blob ID on each
+// side. The first chunk holds every new blob and the first old ones. Each new
+// blob info keeps its own path, and the old blobs of both chunks count their
+// held bytes. The blobs are in a pack: Git opens the file of a loose object
+// again for each of the 12,291 requests.
 func TestScanNativeGitDeltaChangesSplitsChunksAndAcceptsDuplicates(t *testing.T) {
 	requireTools(t)
 	repoDir := initEmptyGitRepo(t)
-	for name, content := range map[string]string{"old": "abc", "new": "abcde"} {
-		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	writeFileAt(t, repoDir, "old", "abc")
+	writeFileAt(t, repoDir, "new", "abcde")
+	oids := gitOutputIn(t, repoDir, "hash-object", "-w", "old", "new")
+	pack := exec.Command("git", "pack-objects", "-q", ".git/objects/pack/pack")
+	pack.Dir = repoDir
+	pack.Stdin = strings.NewReader(oids + "\n")
+	if err := pack.Run(); err != nil {
+		t.Fatalf("pack the two blobs: %v", err)
 	}
-	oldOID := gitObjectID(gitOutputIn(t, repoDir, "hash-object", "-w", "old"))
-	newOID := gitObjectID(gitOutputIn(t, repoDir, "hash-object", "-w", "new"))
+	oldID, newID, _ := strings.Cut(oids, "\n")
+	oldOID, newOID := gitObjectID(oldID), gitObjectID(newID)
 	// One more path than half a chunk: the new and old blobs fill two chunks.
 	diff := make([]gitDiffEntry, gitObjectBatchSize/2+1)
 	for i := range diff {
@@ -689,7 +693,7 @@ func TestNativeGitBatchCheckReplyFailures(t *testing.T) {
 			}
 			// Wait sets ProcessState: a nil value is a child that no call
 			// joined.
-			if batch.execCmd.ProcessState == nil {
+			if batch.stream.cmd.ProcessState == nil {
 				t.Fatal("the failed batch did not join its child")
 			}
 			// A missing blob in a repository that is not a partial clone is

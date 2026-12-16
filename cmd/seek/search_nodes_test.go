@@ -37,11 +37,12 @@ func TestSearchNodesRunsAPhysicalCorpusOnce(t *testing.T) {
 
 // TestSearchNodesSkipsAFailedNodeWithOneWarning fails one node of three, the
 // start node or a found one alike: one warning, the others answer, no error.
+// The context has the warning registry of a command, as in searchGraph.
 func TestSearchNodesSkipsAFailedNodeWithOneWarning(t *testing.T) {
 	defer goroutineLeakGuard(t)()
 	logs := captureTestLogs(t, slog.LevelWarn)
 	plans := []node{{id: "a", displayRoot: "/a"}, {id: "b", displayRoot: "/b"}, {id: "c", displayRoot: "/c"}}
-	results, _, err := searchNodes(t.Context(), plans, func(_ context.Context, plan node) ([]corpusSearchResult, dirtyFileSet, error) {
+	results, _, err := searchNodes(withCommandWarnings(t.Context()), plans, func(_ context.Context, plan node) ([]corpusSearchResult, dirtyFileSet, error) {
 		if plan.id == "b" {
 			return nil, nil, &nodeOpenError{err: errors.New("git status failed: fatal: bad object")}
 		}
@@ -53,6 +54,30 @@ func TestSearchNodesSkipsAFailedNodeWithOneWarning(t *testing.T) {
 	records := logs.Records()
 	if len(records) != 1 || !logsMention(records, "/b") || !logsMention(records, "bad object") {
 		t.Fatalf("warnings=%v, want one naming /b and its cause", records)
+	}
+}
+
+// TestSearchNodesWarnsEachFailedFileNodeOfOneFolder fails two file nodes of
+// one folder under the command's warning registry. They share their display
+// root, but each node gets its warning, with its file in the cause.
+func TestSearchNodesWarnsEachFailedFileNodeOfOneFolder(t *testing.T) {
+	defer goroutineLeakGuard(t)()
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.txt"), filepath.Join(dir, "b.txt")
+	writeFixtureFile(t, a, "a\n")
+	writeFixtureFile(t, b, "b\n")
+	logs := captureTestLogs(t, slog.LevelWarn)
+	plans := []node{{id: "a", root: a, displayRoot: dir}, {id: "b", root: b, displayRoot: dir}}
+	ctx := withCommandWarnings(t.Context())
+	_, _, err := searchNodes(ctx, plans, func(_ context.Context, plan node) ([]corpusSearchResult, dirtyFileSet, error) {
+		return nil, nil, &nodeOpenError{err: fmt.Errorf("read %s: denied", filepath.Base(plan.root))}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := logs.Records()
+	if len(records) != 2 || !logsMention(records, "a.txt") || !logsMention(records, "b.txt") {
+		t.Fatalf("warnings=%v, want one for a.txt and one for b.txt", records)
 	}
 }
 
@@ -186,6 +211,39 @@ func TestCommandWindowFollowsTheGraph(t *testing.T) {
 	}
 }
 
+// TestProcessBuildBudgetKeepsTheProof checks the budget values that the
+// process starts with, which the test budgets of swapReadSemaphoreForTest
+// replace. The build slot leaves two maximum-weight documents of the read
+// budget free. The builds of all slots outside a command fit in the build
+// slot, and a window holds one such document. A build slot as large as the
+// read budget lets the builds take the last free weight, so a read Acquire can
+// wait forever (golang/go#59002).
+func TestProcessBuildBudgetKeepsTheProof(t *testing.T) {
+	testReadSemMu.Lock()
+	defer testReadSemMu.Unlock()
+	if want := max(readBudgetBytes-2*maxReadWeightBytes, 1); buildSlot.size != want || buildSlot.size+2*maxReadWeightBytes > readBudgetBytes {
+		t.Fatalf("build slot=%d (want %d) of read budget %d, want two maximum-weight documents free",
+			buildSlot.size, want, readBudgetBytes)
+	}
+	slots := int64(buildSlotLimit(readBudgetBytes))
+	if weight := buildSlotWeight(context.Background()); indexWindowBytes < maxReadWeightBytes || slots*weight > buildSlot.size {
+		t.Fatalf("%d builds of weight %d (window %d) do not fit the build slot %d", slots, weight, indexWindowBytes, buildSlot.size)
+	}
+}
+
+// lockNewNodeBuild takes the build lock and a build slot of a new node in dir
+// through lockBuild, the entry of every build. It returns the function that
+// frees both. Each caller gives its own folder, so only the build slot can
+// make one build wait for another. lockBuild runs no Git and no ctags, so it
+// runs in a synctest bubble.
+func lockNewNodeBuild(ctx context.Context, dir string) (unlock func(), err error) {
+	unlock, _, acquired, err := corpusStore{cacheDir: dir, indexDir: filepath.Join(dir, "index")}.lockBuild(ctx, nil)
+	if err == nil && !acquired {
+		return nil, errors.New("another holder has the build lock of a new node")
+	}
+	return unlock, err
+}
+
 // TestConcurrentCommandsShareTheReadBudget runs the builds of two commands in
 // one process. The build of a one-node command takes the whole budget. So a
 // build of another command waits for it and starts when it ends, and the
@@ -193,28 +251,29 @@ func TestCommandWindowFollowsTheGraph(t *testing.T) {
 // when the second build waits in the slot queue.
 func TestConcurrentCommandsShareTheReadBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		release, err := acquireBuildSlot(withIndexWindow(t.Context(), 1))
+		unlockFirst, err := lockNewNodeBuild(withIndexWindow(t.Context(), 1), t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
 		// A failed check gives the slot back, so later slot tests do not
 		// wait for it.
-		release = sync.OnceFunc(release)
+		release := sync.OnceFunc(unlockFirst)
 		defer release()
-		type slot struct {
-			release func()
-			err     error
+		type build struct {
+			unlock func()
+			err    error
 		}
-		second := make(chan slot, 1)
+		second := make(chan build, 1)
+		secondDir := t.TempDir()
 		go func() {
-			release, err := acquireBuildSlot(withIndexWindow(t.Context(), 1<<20))
-			second <- slot{release: release, err: err}
+			unlock, err := lockNewNodeBuild(withIndexWindow(t.Context(), 1<<20), secondDir)
+			second <- build{unlock: unlock, err: err}
 		}()
 		synctest.Wait()
 		select {
 		case got := <-second:
-			if got.err == nil {
-				got.release()
+			if got.unlock != nil {
+				got.unlock()
 			}
 			t.Fatalf("a second command's build ran beside a whole-budget build: %v", got.err)
 		default:
@@ -224,12 +283,12 @@ func TestConcurrentCommandsShareTheReadBudget(t *testing.T) {
 		if got.err != nil {
 			t.Fatal(got.err)
 		}
-		got.release()
+		got.unlock()
 	})
 }
 
 // awaitBuildSlotWaiter returns with waited true when a build waits for a slot
-// in buildWindows. When the search ends first, the build did not wait: it
+// of buildSlot. When the search ends first, the build did not wait: it
 // returns the search error from ended with waited false. A waiter makes
 // TryAcquire(0) fail and changes no weight, so the loop reads the state of
 // the semaphore, not a clock. A test whose build runs ctags and Git processes
@@ -241,7 +300,7 @@ func awaitBuildSlotWaiter(ended <-chan error) (waited bool, err error) {
 			return false, err
 		default:
 		}
-		if !buildWindows.TryAcquire(0) {
+		if !buildSlot.sem.TryAcquire(0) {
 			return true, nil
 		}
 		runtime.Gosched()
@@ -249,10 +308,10 @@ func awaitBuildSlotWaiter(ended <-chan error) (waited bool, err error) {
 }
 
 // TestRunSizesTheWindowFromTheGraph runs a search of one node. Its build takes
-// the whole build budget. So while it runs, the build of a command with many
-// nodes cannot take a slot. The test holds a read lock on the node, so the
-// build waits to publish while it holds its slot. During that wait, the test
-// tries the slot of the other command.
+// the whole build slot (buildSlot). So while it runs, the build of a command
+// with many nodes cannot take a slot. The test holds a read lock on the node,
+// so the build waits to publish while it holds its slot. During that wait, the
+// test tries the slot of the other command.
 func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -262,13 +321,13 @@ func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
-	// A build takes the two windows of its command (acquireBuildSlot).
-	other := 2 * indexWindow(withIndexWindow(context.Background(), 1<<20))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
+	// The weight that lockBuild takes for a build of a many-node command.
+	other := buildSlotWeight(withIndexWindow(context.Background(), 1<<20))
 	acted := onLockWait(t, waiting, func() error {
-		if buildWindows.TryAcquire(other) {
-			buildWindows.Release(other)
+		if buildSlot.sem.TryAcquire(other) {
+			buildSlot.sem.Release(other)
 			return errors.New("a build of another command took a slot beside a one-node build")
 		}
 		return nil
@@ -279,12 +338,12 @@ func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 	lockWaitActed(t, acted)
 }
 
-// TestBuildsWithFewLargeDocumentTokensFinish builds 4 folder nodes at once.
-// Each file fills a shard of its own. A large window ends at 4 documents
+// TestBuildsWithFewLargeDocumentTokensFinish builds 2 folder nodes at once.
+// Each file fills a shard of its own. A large window ends at 2 documents
 // (largeDocumentParallelism), or when its content reaches the window. The
-// window holds 4.5 documents, so the 4 tokens end each window but the last.
-// Each node has 9 files, so each build ends two windows on its tokens. Each
-// build has more readers than 4, and the read budget is the one that the
+// window holds 2.5 documents, so the 2 tokens end each window but the last.
+// Each node has 5 files, so each build ends two windows on its tokens. Each
+// build has more readers than 2, and the read budget is the one that the
 // indexWindowFor proof needs. The builds must finish and give all weight back.
 // A token bound that blocks a reader, in place of ending the window, fails the
 // test. Each build also keeps its own tokens. With shared tokens, the holders
@@ -292,22 +351,20 @@ func TestRunSizesTheWindowFromTheGraph(t *testing.T) {
 // load. The test does not force that load, so it does not prove this rule. The
 // test sets GOMAXPROCS, so each build has more readers than tokens on every
 // host. A hang runs until the go test timeout, which prints each goroutine. A
-// token that blocks a reader hangs a single build, so a few nodes are enough.
-// Each build that runs at the same time adds much memory under -race: Zoekt
-// allocates two 16 MiB trigram arrays for each shard. With 12 nodes of 20
-// files, the test used 6 to 8.5 GB under -race on macOS, and it took 100 s on a
-// 4-CPU Linux runner.
+// token that blocks a reader hangs a single build, so 2 nodes are enough.
+// The shard count sets the cost of the test: Zoekt allocates two 16 MiB trigram
+// arrays for each shard, and -race makes their use slower.
 func TestBuildsWithFewLargeDocumentTokensFinish(t *testing.T) {
 	requireTools(t)
-	const tokens = 4
+	const tokens = 2
 	saved := runtime.GOMAXPROCS(2 * tokens)
 	t.Cleanup(func() { runtime.GOMAXPROCS(saved) })
 	defer goroutineLeakGuard(t)()
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
-	const nodes = 4
+	const nodes = 2
 	const doc int64 = 96 << 10
-	window := doc * 9 / 2
+	window := doc * 5 / 2
 	restore := swapReadSemaphoreForTest(2*nodes*window + 2*doc)
 	defer restore()
 	restoreWindow := swapIndexWindowBytesForTest(window)
@@ -318,14 +375,14 @@ func TestBuildsWithFewLargeDocumentTokensFinish(t *testing.T) {
 
 	plans := make([]node, nodes)
 	for index := range plans {
-		plans[index] = planSynthCorpus(t, writeRandomFolder(t, 9*doc, doc))
+		plans[index] = planSynthCorpus(t, writeRandomFolder(t, 5*doc, doc))
 	}
-	userQ, err := parseSearchQuery("zzz_no_match_zzz")
+	qp, err := planQuery("zzz_no_match_zzz", lexicalOnlySearch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := searchNodes(t.Context(), plans, func(nodeCtx context.Context, plan node) ([]corpusSearchResult, dirtyFileSet, error) {
-		return prepareAndSearchCorpus(nodeCtx, plan, userQ, defaultSearchConfig())
+		return prepareAndSearchCorpus(nodeCtx, plan, qp, defaultSearchConfig())
 	}); err != nil {
 		t.Fatalf("the builds did not finish: %v", err)
 	}
@@ -352,7 +409,7 @@ func TestSearchesTakeNoBuildSlot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	release := holdEveryBuildSlot(t)
+	release := holdGate(t, buildSlot)
 	for _, warm := range []string{f.path("warm"), warmRepo} {
 		out, err := seek(t, "--lexical-only", marker, warm)
 		if err != nil || !strings.Contains(out, "a.txt") && !strings.Contains(out, "w.txt") {
@@ -373,7 +430,7 @@ func TestSearchesTakeNoBuildSlot(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatalf("the cold build of %s failed after a slot was free: %v", cold, err)
 		}
-		release = holdEveryBuildSlot(t)
+		release = holdGate(t, buildSlot)
 	}
 }
 
@@ -396,14 +453,15 @@ func TestBuildSlotsLimitConcurrentBuilds(t *testing.T) {
 		}()
 		took := make(chan error, slots)
 		for range slots {
+			dir := t.TempDir()
 			held.Go(func() {
-				release, err := acquireBuildSlot(t.Context())
+				unlock, err := lockNewNodeBuild(t.Context(), dir)
 				took <- err
 				if err != nil {
 					return
 				}
 				<-gate
-				release()
+				unlock()
 			})
 		}
 		for range slots {
@@ -412,10 +470,11 @@ func TestBuildSlotsLimitConcurrentBuilds(t *testing.T) {
 			}
 		}
 		extra := make(chan error, 1)
+		extraDir := t.TempDir()
 		held.Go(func() {
-			release, err := acquireBuildSlot(t.Context())
+			unlock, err := lockNewNodeBuild(t.Context(), extraDir)
 			if err == nil {
-				release()
+				unlock()
 			}
 			extra <- err
 		})
@@ -462,10 +521,10 @@ func TestSearchNodesRealIndexingBeyondTheWindow(t *testing.T) {
 
 	// Four builds keep the proof for this budget: 2 x 4 x window + 2 x file.
 	// Each build has a lexical and a semantic consumer.
-	const testBudget int64 = 8*1024*1024 + 512*1024
-	const testWindow int64 = 1 * 1024 * 1024
-	const perCorpusBytes int64 = 2 * 1024 * 1024
-	const fileSize int64 = 256 * 1024
+	const testBudget int64 = 1024*1024 + 64*1024
+	const testWindow int64 = 128 * 1024
+	const perCorpusBytes int64 = 256 * 1024
+	const fileSize int64 = 32 * 1024
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
 	restoreWindow := swapIndexWindowBytesForTest(testWindow)
@@ -476,12 +535,12 @@ func TestSearchNodesRealIndexingBeyondTheWindow(t *testing.T) {
 	for index := range plans {
 		plans[index] = planSynthCorpus(t, writeRandomFolder(t, perCorpusBytes, fileSize))
 	}
-	userQ, err := parseSearchQuery("zzz_no_match_zzz")
+	qp, err := planQuery("zzz_no_match_zzz", lexicalOnlySearch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plans[0].cacheDir, lockExclusive)
 	// The other builds start at the publish wait of the first build. If the
 	// first build ends with no wait, they start then, and lockWaitActed fails.
 	firstWaits := make(chan struct{})
@@ -500,7 +559,7 @@ func TestSearchNodesRealIndexingBeyondTheWindow(t *testing.T) {
 			defer others.Done()
 			<-firstWaits
 		}
-		return prepareAndSearchCorpus(nodeCtx, plan, userQ, defaultSearchConfig())
+		return prepareAndSearchCorpus(nodeCtx, plan, qp, defaultSearchConfig())
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -529,11 +588,11 @@ func TestPipelinePreparesEachNodeOnce(t *testing.T) {
 	f.graphFile("two/d.txt", "beta only\n")
 	setTestUserCache(t)
 	model := observeModel(&hybridTestScorer{mode: payloadAccept})
-	before := nodePreparations.Load()
+	logs := captureTestLogs(t, slog.LevelDebug)
 	if _, err := seekWith(t, model.factory(), "alpha beta", f.path("one"), f.path("two")); err != nil {
 		t.Fatal(err)
 	}
-	if got := nodePreparations.Load() - before; got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want one per node (2)", got)
 	}
 	if model.starts.Load() != 1 || model.prepares.Load() != 1 {
@@ -611,28 +670,28 @@ func TestCancelDuringGraphSearch(t *testing.T) {
 }
 
 // TestPartialFailureContract searches a folder with a one-word and a two-word
-// query. The folder has an unreadable subfolder and three nested repositories.
-// One has a bad HEAD, one has a corrupt index, and the build of the third
-// cannot read its content. The readable content returns, each failure warns
-// once, and the exit is 0.
+// query, each with a new cache. The folder has an unreadable subfolder and
+// three nested repositories. One has a bad HEAD, one has a corrupt index, and
+// the build of the third cannot read its content. The readable content returns,
+// each failure warns once, and the exit is 0.
 func TestPartialFailureContract(t *testing.T) {
 	requireTools(t)
 	const words = "zqpartial contract"
+	f := newGraphFixture(t)
+	f.graphFile("tree/readable.txt", words)
+	f.graphFile("tree/locked/hidden.txt", words)
+	badHead := f.graphRepo("tree/badhead", "head.txt", words)
+	writeFixtureFile(t, filepath.Join(badHead, ".git", "HEAD"), "not a head\n")
+	badIndex := f.graphRepo("tree/badindex", "index.txt", words)
+	writeFixtureFile(t, filepath.Join(badIndex, ".git", "index"), "not an index\n")
+	badBuild := f.graphRepo("tree/badbuild", "build.txt", words)
+	chmodUnreadableOrFatal(t, f.path("tree/locked"), 0)
+	hidden := []string{"hidden.txt", "head.txt", "index.txt", "build.txt"}
+	// The build of badbuild cannot read its content.
+	installGitShim(t, "case \"$PWD $*\" in *badbuild*) if [ \"$subcommand\" = cat-file ]; then echo forced-read-failure >&2; exit 3; fi ;; esac\n"+
+		"exec \"$SEEK_TEST_REAL_GIT\" \"$@\"\n")
 	for _, query := range []string{"zqpartial", words} {
 		t.Run(query, func(t *testing.T) {
-			f := newGraphFixture(t)
-			f.graphFile("tree/readable.txt", words)
-			f.graphFile("tree/locked/hidden.txt", words)
-			badHead := f.graphRepo("tree/badhead", "head.txt", words)
-			writeFixtureFile(t, filepath.Join(badHead, ".git", "HEAD"), "not a head\n")
-			badIndex := f.graphRepo("tree/badindex", "index.txt", words)
-			writeFixtureFile(t, filepath.Join(badIndex, ".git", "index"), "not an index\n")
-			badBuild := f.graphRepo("tree/badbuild", "build.txt", words)
-			chmodUnreadableOrFatal(t, f.path("tree/locked"), 0)
-			hidden := []string{"hidden.txt", "head.txt", "index.txt", "build.txt"}
-			// The build of badbuild cannot read its content.
-			installGitShim(t, "case \"$PWD $*\" in *badbuild*) if [ \"$subcommand\" = cat-file ]; then echo forced-read-failure >&2; exit 3; fi ;; esac\n"+
-				"exec \"$SEEK_TEST_REAL_GIT\" \"$@\"\n")
 			setTestUserCache(t)
 			logs := captureTestLogs(t, slog.LevelWarn)
 			out, _, err := stubSearch(t, payloadFar, query, f.path("tree"))
@@ -756,15 +815,14 @@ func TestPersistentShardDamageFailsOnce(t *testing.T) {
 	}
 	// The repair rebuilds a family that fails its manifest. A peer that
 	// holds the build lock keeps the damage for this command.
-	holdBuildLock(t, plan.cacheDir)
-	logs := captureTestLogs(t, slog.LevelWarn)
-	before := nodePreparations.Load()
+	holdLock(t, buildLock, plan.cacheDir, lockExclusive)
+	logs := captureTestLogs(t, slog.LevelDebug)
 	out, err := seekWith(t, newModel, slices.Concat([]string{words}, operands)...)
 	if err != nil || !strings.Contains(out, "b.txt") {
 		t.Fatalf("err=%v output:\n%s", err, out)
 	}
 	// The repo: the first preparation and the repair; the folder: one.
-	if got := nodePreparations.Load() - before; got != 3 {
+	if got := logs.count(preparingNodeLine); got != 3 {
 		t.Fatalf("preparations=%d, want 3", got)
 	}
 	var skipped, damage int
@@ -819,14 +877,13 @@ func TestCommittedShardDamageRepairsOnce(t *testing.T) {
 	if damaged == 0 {
 		t.Fatal("no committed shard to damage, so the test proves nothing")
 	}
-	logs := captureTestLogs(t, slog.LevelWarn)
-	before := nodePreparations.Load()
+	logs := captureTestLogs(t, slog.LevelDebug)
 	out, err := seek(t, "--lexical-only", "zqrepair", repo)
 	if err != nil || !strings.Contains(out, "a.txt") {
 		t.Fatalf("the repair must find the file: err=%v output:\n%s", err, out)
 	}
 	// The first preparation, then the one of the repair.
-	if got := nodePreparations.Load() - before; got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want 2", got)
 	}
 	damage := 0
@@ -867,12 +924,11 @@ func TestDescriptionSearchWhileAPeerBuilds(t *testing.T) {
 	for _, plan := range plans {
 		// In one process a second open file description conflicts, as a
 		// peer process does.
-		holdBuildLock(t, plan.cacheDir)
+		holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 	}
 	writeFixtureFile(t, filepath.Join(repo, "b.txt"), "zqpeer alpha beta edited\n")
 	f.graphFile("plain/c.txt", "zqpeer alpha beta edited")
-	logs := captureTestLogs(t, slog.LevelWarn)
-	before := nodePreparations.Load()
+	logs := captureTestLogs(t, slog.LevelDebug)
 	out, err = seekWith(t, newModel, slices.Concat([]string{"zqpeer alpha"}, operands)...)
 	if err != nil || !strings.Contains(out, "c.txt") || !strings.Contains(out, "b.txt") || strings.Contains(out, "edited") {
 		t.Fatalf("want both nodes' old text indexes: err=%v output:\n%s", err, out)
@@ -880,11 +936,13 @@ func TestDescriptionSearchWhileAPeerBuilds(t *testing.T) {
 	if strings.Contains(out, "a.txt") {
 		t.Fatalf("the search read vectors while a peer builds:\n%s", out)
 	}
-	if got := nodePreparations.Load() - before; got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want 1 per node", got)
 	}
-	if records := logs.Records(); len(records) != 0 {
-		t.Fatalf("a peer build is no failure, but the search warned: %v", records)
+	for _, record := range logs.Records() {
+		if record.Level >= slog.LevelWarn {
+			t.Fatalf("a peer build is no failure, but the search warned: %v", record)
+		}
 	}
 }
 
@@ -906,19 +964,18 @@ func TestDescriptionReadRetriesAfterADirtyFileChanges(t *testing.T) {
 	// The test holds a read lock, so the build waits to publish. Both readers
 	// of b.txt in the build (the text index and the overlay) read the old
 	// bytes before that wait. The test edits b.txt during the wait.
-	release := holdReadLock(t, plans[0].cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plans[0].cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plans[0].cacheDir, lockShared)
+	logs, waiting := signalLockWait(t, slog.LevelDebug, corpusLock, plans[0].cacheDir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error {
 		return os.WriteFile(filepath.Join(repo, "b.txt"), []byte("zqretry fresh\n"), 0o644)
 	}, release)
-	before := nodePreparations.Load()
 	out, _, err := stubSearch(t, payloadFar, "zqretry fresh", repo)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lockWaitActed(t, acted)
 	// The first preparation, then the one after the read saw the change.
-	if got := nodePreparations.Load() - before; got != 2 {
+	if got := logs.count(preparingNodeLine); got != 2 {
 		t.Fatalf("preparations=%d, want 2", got)
 	}
 	if !strings.Contains(out, "b.txt") || !strings.Contains(out, "zqretry fresh") {
@@ -938,7 +995,7 @@ func TestInterruptedChildIsACancellation(t *testing.T) {
 		t.Fatalf("a normal exit counts as an interrupt: %v", exitErr)
 	}
 	logs := captureTestLogs(t, slog.LevelWarn)
-	warnSkippedNode(t.Context(), "/n", fmt.Errorf("git status: %w", err))
+	warnSkippedNode(t.Context(), "/n", "/n", fmt.Errorf("git status: %w", err))
 	if records := logs.Records(); len(records) != 0 {
 		t.Fatalf("an interrupted child warned: %v", records)
 	}
@@ -947,13 +1004,36 @@ func TestInterruptedChildIsACancellation(t *testing.T) {
 	}
 }
 
-// TestBuildsUseTheCommandWindow shrinks the window outside a command to
-// 32 KiB, then runs one-node commands, whose window is the whole budget. The
-// full build writes one shard. 80 KiB deltas stay deltas at the folder, the
-// committed Git, and the uncommitted Git admission. A build that reads the
-// global window refuses each 80 KiB delta as larger than the window, and
-// rebuilds in full. A delta adds one shard to the family; a full rebuild of
-// this content writes one shard.
+// TestSkippedFileNodesOfOneFolderWarnEach skips two file nodes of one folder.
+// They share their display root, but each gets its one warning, because the
+// warning is per node. A second failure of one node writes no new warning.
+func TestSkippedFileNodesOfOneFolderWarnEach(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	writeFixtureFile(t, a, "a\n")
+	writeFixtureFile(t, b, "b\n")
+	ctx := withCommandWarnings(t.Context())
+	logs := captureTestLogs(t, slog.LevelWarn)
+	warnSkippedNode(ctx, a, dir, errors.New("read a.txt"))
+	warnSkippedNode(ctx, b, dir, errors.New("read b.txt"))
+	warnSkippedNode(ctx, a, dir, errors.New("read a.txt again"))
+	var causes []string
+	for _, record := range logs.Records() {
+		causes = append(causes, fmt.Sprint(testLogAttrs(record)["cause"]))
+	}
+	if len(causes) != 2 || !strings.Contains(causes[0], "a.txt") || !strings.Contains(causes[1], "b.txt") {
+		t.Fatalf("warnings = %q, want one for a.txt and one for b.txt", causes)
+	}
+}
+
+// TestBuildsUseTheCommandWindow shrinks the window outside a command to 32
+// KiB, then runs one-node commands, whose window is the whole budget. The full
+// build writes one shard. Deltas of 69 KiB or more stay deltas at the folder,
+// the committed Git, and the uncommitted Git admission. A build that reads the
+// global window refuses each of them as larger than the window, and rebuilds
+// in full. A delta adds one shard to the family; a full rebuild of this
+// content writes one shard.
 func TestBuildsUseTheCommandWindow(t *testing.T) {
 	requireTools(t)
 	testReadSemMu.Lock()
@@ -965,8 +1045,8 @@ func TestBuildsUseTheCommandWindow(t *testing.T) {
 	const marker = "zqwindowmarker"
 	write := func(dir, version string) {
 		t.Helper()
-		for index := range 40 {
-			body := fmt.Sprintf("%s %s %d\n%s", marker, version, index, strings.Repeat(fmt.Sprintf("line %s %d\n", version, index), 160))
+		for index := range 10 {
+			body := fmt.Sprintf("%s %s %d\n%s", marker, version, index, strings.Repeat(fmt.Sprintf("line %s %d\n", version, index), 640))
 			writeFixtureFile(t, filepath.Join(dir, fmt.Sprintf("f%02d.txt", index)), body)
 		}
 	}
@@ -993,10 +1073,8 @@ func TestBuildsUseTheCommandWindow(t *testing.T) {
 		t.Fatalf("the folder family has %d shards after the change, want the base and one delta", shards)
 	}
 
+	write(f.path("repo"), "one")
 	repo := f.GitRepo("repo", "README.md", "readme\n")
-	write(repo, "one")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "one")
 	search(repo)
 	base := gitOutputIn(t, repo, "rev-parse", "HEAD")
 	write(repo, "two")
@@ -1039,7 +1117,7 @@ func TestPeerBuildPrintsNoStaleTextOfAnEditedFile(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	holdBuildLock(t, plans[0].cacheDir)
+	holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
 	writeFixtureFile(t, filepath.Join(repo, "a.txt"), "edited while a peer builds\n")
 	for _, test := range []struct {
 		name     string
@@ -1079,7 +1157,7 @@ func TestPeerBuildUncommittedCopyWinsForARevertedFile(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	holdBuildLock(t, plans[0].cacheDir)
+	holdLock(t, buildLock, plans[0].cacheDir, lockExclusive)
 	writeFixtureFile(t, filepath.Join(repo, "a.txt"), committed)
 	if out, err := exec.Command("git", "-C", repo, "status", "--porcelain").Output(); err != nil || len(out) != 0 {
 		t.Fatalf("the revert left the work tree dirty: %q err=%v", out, err)

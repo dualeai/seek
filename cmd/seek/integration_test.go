@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -54,9 +55,18 @@ func initEmptyGitRepo(tb testing.TB) string {
 // addTestOrigin adds an origin remote to the repository dir and returns dir.
 // The remote gives the setup of a common clone. The committed indexer reads
 // no remote (nativeGitRepository), so the remote does not change the index.
+// It appends the lines that git remote add writes, with no Git process.
 func addTestOrigin(tb testing.TB, dir string) string {
 	tb.Helper()
-	gitRunIn(tb, dir, "remote", "add", "origin", "https://github.com/test/repo.git")
+	config, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	_, err = config.WriteString("[remote \"origin\"]\n\turl = https://github.com/test/repo.git\n" +
+		"\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+	if err := errors.Join(err, config.Close()); err != nil {
+		tb.Fatal(err)
+	}
 	return dir
 }
 
@@ -67,14 +77,32 @@ func initEmptyGitRepoNoRemote(tb testing.TB) string {
 
 func initEmptyGitRepoNoRemoteAt(tb testing.TB, dir string) string {
 	tb.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	config, err := testGitConfig()
+	if err != nil {
 		tb.Fatal(err)
 	}
-	gitRunIn(tb, dir, "init")
-	gitRunIn(tb, dir, "config", "user.email", "test@test.com")
-	gitRunIn(tb, dir, "config", "user.name", "Test")
+	gitDir := filepath.Join(dir, ".git")
+	writeGitTriadAt(tb, gitDir)
+	writeFixtureFile(tb, filepath.Join(gitDir, "config"), config)
 	return dir
 }
+
+// testGitConfig returns the config of a new repository on this file system,
+// with a user identity. Git writes it once for the test process, because some
+// of its values depend on the file system. So a new repository starts no Git
+// process.
+var testGitConfig = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "seek-test-git-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if out, err := exec.Command("git", "init", "-q", "--template=", dir).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git init: %w\n%s", err, out)
+	}
+	config, err := os.ReadFile(filepath.Join(dir, ".git", "config"))
+	return string(config) + "[user]\n\temail = test@test.com\n\tname = Test\n", err
+})
 
 // initGitRepo is initEmptyGitRepo with one commit that holds fileName. It
 // returns the repository directory and does not change the working directory.
@@ -88,13 +116,34 @@ func initGitRepoNoRemote(tb testing.TB, fileName, content string) string {
 	return initGitRepoNoRemoteAt(tb, tb.TempDir(), fileName, content)
 }
 
+// initGitRepoNoRemoteAt writes fileName into dir, then makes dir a repository
+// with all its files in one commit.
 func initGitRepoNoRemoteAt(tb testing.TB, dir, fileName, content string) string {
 	tb.Helper()
-	initEmptyGitRepoNoRemoteAt(tb, dir)
 	writeFileAt(tb, dir, fileName, content)
-	gitRunIn(tb, dir, "add", ".")
-	gitRunIn(tb, dir, "commit", "-m", "initial")
+	gitInitCommitAll(tb, dir)
 	return dir
+}
+
+// initGitRepoFiles is initGitRepo with one commit that holds each file of
+// files. The keys are the paths and the values are the contents.
+func initGitRepoFiles(tb testing.TB, files map[string]string) string {
+	tb.Helper()
+	dir := tb.TempDir()
+	for path, content := range files {
+		writeFileAt(tb, dir, path, content)
+	}
+	gitInitCommitAll(tb, dir)
+	return addTestOrigin(tb, dir)
+}
+
+// gitInitCommitAll makes dir a Git repository with all its files in one
+// commit.
+func gitInitCommitAll(tb testing.TB, dir string) {
+	tb.Helper()
+	initEmptyGitRepoNoRemoteAt(tb, dir)
+	gitRunIn(tb, dir, "add", ".")
+	gitRunIn(tb, dir, "commit", "-q", "-m", "initial")
 }
 
 // setTestUserCache sets HOME to a new temporary directory and XDG_CACHE_HOME
@@ -211,15 +260,16 @@ func runSeekInRepo(t *testing.T, repoDir, pattern string) ([]string, error) {
 }
 
 // runSeekInPlannedGitCorpus refreshes and searches plan for pattern with no
-// CLI, and returns the file names of the results. Tests and benchmarks use it
-// to search a node that they planned before. A test of what a user sees uses
+// CLI, and returns the file names of the results. It plans the query as a
+// --lexical-only search does (planQuery). Tests and benchmarks use it to
+// search a node that they planned before. A test of what a user sees uses
 // runSeekInRepo or seek, which also run the CLI planning and the output format.
 func runSeekInPlannedGitCorpus(ctx context.Context, pattern string, plan node) ([]string, error) {
-	query, err := parseSearchQuery(pattern)
+	qp, err := planQuery(pattern, lexicalOnlySearch)
 	if err != nil {
 		return nil, err
 	}
-	results, _, err := prepareAndSearchCorpus(ctx, plan, query, defaultSearchConfig())
+	results, _, err := prepareAndSearchCorpus(ctx, plan, qp, defaultSearchConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -231,24 +281,15 @@ func runSeekInPlannedGitCorpus(ctx context.Context, pattern string, plan node) (
 	return fileNames, nil
 }
 
-// initScopedGitRepo is initGitRepo with seed.go and a committed a/app.go and
+// initScopedGitRepo is initGitRepo with a committed seed.go, a/app.go and
 // b/app.go. Both app.go files hold marker, so a scope leak prints b/app.go.
 func initScopedGitRepo(t *testing.T, marker string) string {
 	t.Helper()
-
-	dir := initGitRepo(t, "seed.go", "package seed\n")
-	for _, name := range []string{"a", "b"} {
-		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		content := []byte("package " + name + "\n// " + marker + "\n")
-		if err := os.WriteFile(filepath.Join(dir, name, "app.go"), content, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	gitRunIn(t, dir, "add", ".")
-	gitRunIn(t, dir, "commit", "-m", "add scoped files")
-	return dir
+	return initGitRepoFiles(t, map[string]string{
+		"seed.go":  "package seed\n",
+		"a/app.go": "package a\n// " + marker + "\n",
+		"b/app.go": "package b\n// " + marker + "\n",
+	})
 }
 
 // assertScopedRunIncludesOnly searches query in operand, a path of a repository
@@ -275,10 +316,12 @@ func assertScopedOutputIncludesOnlyA(t *testing.T, out string) {
 	}
 }
 
-// gitRunIn runs a git command in dir. A Git error fails t.
+// gitRunIn runs a git command in dir. A Git error fails t. The command starts
+// no git maintenance process: a test repository is too small for one to do
+// work, and each commit would start one.
 func gitRunIn(t testing.TB, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.Command("git", append([]string{"-c", "maintenance.auto=false"}, args...)...)
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -305,11 +348,9 @@ func initGitWorktree(t *testing.T, fileName, content string) (string, string) {
 	t.Helper()
 
 	repoDir := initGitRepo(t, fileName, content)
-	gitRunIn(t, repoDir, "branch", "worktree-branch")
-
 	worktreeRoot := t.TempDir()
 	worktreeDir := filepath.Join(worktreeRoot, "wt")
-	gitRunIn(t, repoDir, "worktree", "add", worktreeDir, "worktree-branch")
+	gitRunIn(t, repoDir, "worktree", "add", "-b", "worktree-branch", worktreeDir)
 
 	return repoDir, worktreeDir
 }
@@ -532,7 +573,7 @@ func TestNativeGitMissingObjectKeepsPublishedFamily(t *testing.T) {
 			restore := hideLooseGitObject(t, paths.CommonDir, oid)
 			if tc.name == "tree" {
 				stagedDir := t.TempDir()
-				_, stagedErr := indexNativeGitFull(t.Context(), paths.RepoDir, stagedDir, target, 1, nil)
+				_, stagedErr := indexNativeGitFull(t.Context(), paths.RepoDir, stagedDir, target, 1, new([]missingBlob))
 				if stagedErr == nil || !shardsExist(stagedDir) {
 					t.Fatalf("late tree failure: error=%v shards=%t", stagedErr, shardsExist(stagedDir))
 				}
@@ -692,9 +733,10 @@ func TestRun_UnbornRepositoryClearsWarmCommittedIndex(t *testing.T) {
 
 // TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts writes state
 // and HEAD files that match an unborn branch, beside committed shard files that
-// remain from the last commit. In the meta_only case, only .meta files remain.
-// The search must find the new file, not the old commit, and remove the
-// committed files.
+// remain from the last commit. The state comes from the capture route of the
+// search, so it matches the next capture. In the meta_only case, only .meta
+// files remain. The search must find the new file, not the old commit, and
+// remove the committed files.
 func TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -729,7 +771,12 @@ func TestRun_UnbornRepositoryRepairsMatchingStateCommittedArtifacts(t *testing.T
 			); err != nil {
 				t.Fatal(err)
 			}
-			state := mustGitRepoStateIn(t, t.Context(), dir)
+			// The capture of the search: the warm search made .lock, so the
+			// git status runs on the private index copy (gitRepoState).
+			state, err := gitRepoState(t.Context(), paths, plan.cacheDir)
+			if err != nil {
+				t.Fatalf("capture: %v", err)
+			}
 			if state.HeadSHA != gitNoHead {
 				t.Fatalf("HEAD=%q, want no-head", state.HeadSHA)
 			}
@@ -861,16 +908,11 @@ func TestRun_GitRootAndChildOperandsDoNotDuplicateChildResults(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			marker := "root_child_" + tc.name + "_overlap_marker"
-			dir := initGitRepo(t, "seed.go", "package seed\n")
+			dir := initGitRepoFiles(t, map[string]string{
+				"seed.go":          "package seed\n",
+				"generated/out.go": "package generated\n// " + marker + "\n",
+			})
 			childDir := filepath.Join(dir, "generated")
-			if err := os.MkdirAll(childDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(childDir, "out.go"), []byte("package generated\n// "+marker+"\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			gitRunIn(t, dir, "add", ".")
-			gitRunIn(t, dir, "commit", "-m", "add generated file")
 
 			setTestUserCache(t)
 			t.Chdir(t.TempDir())
@@ -966,13 +1008,7 @@ func TestRun_ExternalGitRepoPathUsesGitCorpus(t *testing.T) {
 	requireTools(t)
 
 	externalRepo := initGitRepo(t, "app.go", "package main\n// external_git_folder_marker\n")
-	if err := os.WriteFile(
-		filepath.Join(externalRepo, ".git", "info", "seek-marker.txt"),
-		[]byte("external_git_folder_marker\n"),
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
+	writeFixtureFile(t, filepath.Join(externalRepo, ".git", "info", "seek-marker.txt"), "external_git_folder_marker\n")
 	setTestUserCache(t)
 	t.Chdir(t.TempDir())
 
@@ -1181,16 +1217,11 @@ func TestRun_ExternalGitIgnoredDirectoryOperandSearchesContent(t *testing.T) {
 func TestRun_GitDirectoryOperandTreatsPathspecMetacharactersLiterally(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "seed.go", "package seed\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"seed.go":               "package seed\n",
+		"scope[1]/committed.go": "package scope\n// literal_pathspec_committed_marker\n",
+	})
 	scope := filepath.Join(repo, "scope[1]")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "committed.go"), []byte("package scope\n// literal_pathspec_committed_marker\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, repo, "add", "scope[1]")
-	gitRunIn(t, repo, "commit", "-m", "add literal pathspec scope")
 	if err := os.WriteFile(filepath.Join(scope, "dirty.go"), []byte("package scope\n// literal_pathspec_dirty_marker\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1218,24 +1249,15 @@ func TestRun_GitDirectoryOperandTreatsPathspecMetacharactersLiterally(t *testing
 func TestRun_GitDirectoryOperandDiscoversVisibleNestedGit(t *testing.T) {
 	requireTools(t)
 
-	parent := initGitRepo(t, "app.go", "package main\n// parent_visible_marker\n")
+	parent := initGitRepoFiles(t, map[string]string{
+		"app.go":       "package main\n// parent_visible_marker\n",
+		"scope/app.go": "package scope\n// scope_visible_marker\n",
+	})
 	scope := filepath.Join(parent, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n// scope_visible_marker\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", "scope")
-	gitRunIn(t, parent, "commit", "-m", "add scope")
 
 	nested := filepath.Join(scope, "nested")
+	writeFileAt(t, nested, ".gitignore", ".venv/\n")
 	initGitRepoNoRemoteAt(t, nested, "src.go", "package nested\n// visible_nested_git_marker\n")
-	if err := os.WriteFile(filepath.Join(nested, ".gitignore"), []byte(".venv/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, nested, "add", ".gitignore")
-	gitRunIn(t, nested, "commit", "-m", "add gitignore")
 	venv := filepath.Join(nested, ".venv")
 	if err := os.MkdirAll(venv, 0o755); err != nil {
 		t.Fatal(err)
@@ -1272,27 +1294,26 @@ func TestRun_GitDirectoryOperandDiscoversVisibleNestedGit(t *testing.T) {
 	}
 }
 
+// TestRun_GitDirectoryOperandDiscoversNestedSubmoduleRecursively searches a
+// folder of a Git repository. The folder holds a submodule, and this submodule
+// holds a submodule of its own. The search must print the file of each
+// submodule once.
 func TestRun_GitDirectoryOperandDiscoversNestedSubmoduleRecursively(t *testing.T) {
 	requireTools(t)
+	// The submodule is a clone, so its commit takes the identity from the
+	// global config of the fixture.
+	newGraphFixture(t)
 
 	grandSrc := initGitRepoNoRemote(t, "grand.go", "package grand\n// recursive_submodule_marker\n")
-	nestedSrc := initGitRepoNoRemote(t, "nested.go", "package nested\n")
-	gitRunIn(t, nestedSrc, "-c", "protocol.file.allow=always", "submodule", "add", grandSrc, "grand")
-	gitRunIn(t, nestedSrc, "commit", "-m", "add grand submodule")
-
-	parent := initGitRepo(t, "app.go", "package main\n")
+	nestedSrc := initGitRepoNoRemote(t, "nested.go", "package nested\n// recursive_submodule_marker\n")
+	parent := initGitRepoFiles(t, map[string]string{
+		"app.go":       "package main\n",
+		"scope/app.go": "package scope\n",
+	})
 	scope := filepath.Join(parent, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", "scope")
-	gitRunIn(t, parent, "commit", "-m", "add scope")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", nestedSrc, filepath.Join("scope", "nested"))
-	gitRunIn(t, parent, "commit", "-m", "add nested submodule")
-	gitRunIn(t, filepath.Join(parent, "scope", "nested"), "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+	addTestSubmodule(t, parent, nestedSrc, filepath.Join("scope", "nested"))
+	addTestSubmodule(t, filepath.Join(scope, "nested"), grandSrc, "grand")
+	gitRunIn(t, parent, "commit", "-q", "-a", "-m", "move scope/nested to its new commit")
 
 	setTestUserCache(t)
 	t.Chdir(parent)
@@ -1301,11 +1322,9 @@ func TestRun_GitDirectoryOperandDiscoversNestedSubmoduleRecursively(t *testing.T
 	if err != nil {
 		t.Fatalf("run recursive submodule marker: %v", err)
 	}
-	if !strings.Contains(out, "scope/nested/grand/grand.go") {
-		t.Fatalf("expected recursively discovered submodule content, got:\n%s", out)
-	}
-	if count := strings.Count(out, "recursive_submodule_marker"); count != 1 {
-		t.Fatalf("expected recursive submodule result once, got %d occurrences:\n%s", count, out)
+	want := []string{filepath.Join(scope, "nested", "grand", "grand.go"), filepath.Join(scope, "nested", "nested.go")}
+	if got := headerPaths(out); !slices.Equal(got, want) {
+		t.Fatalf("result paths=%q, want each submodule file once %q, got:\n%s", got, want, out)
 	}
 }
 
@@ -1315,9 +1334,7 @@ func TestRun_FolderOperandDiscoversNestedSubmoduleRecursively(t *testing.T) {
 	grandSrc := initGitRepoNoRemote(t, "grand.go", "package grand\n// folder_recursive_submodule_marker\n")
 	parent := t.TempDir()
 	nested := initGitRepoNoRemoteAt(t, filepath.Join(parent, "nested"), "nested.go", "package nested\n")
-	gitRunIn(t, nested, "-c", "protocol.file.allow=always", "submodule", "add", grandSrc, "grand")
-	gitRunIn(t, nested, "commit", "-m", "add grand submodule")
-	gitRunIn(t, nested, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+	addTestSubmodule(t, nested, grandSrc, "grand")
 
 	setTestUserCache(t)
 	t.Chdir(t.TempDir())
@@ -1384,20 +1401,13 @@ func TestRun_FolderOperandDiscoversLinkedWorktree(t *testing.T) {
 func TestRun_GitDirectoryOperandDiscoversLinkedWorktree(t *testing.T) {
 	requireTools(t)
 
-	parent := initGitRepo(t, "app.go", "package main\n")
+	parent := initGitRepoFiles(t, map[string]string{
+		"app.go":       "package main\n",
+		"scope/app.go": "package scope\n",
+	})
 	scope := filepath.Join(parent, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", "scope")
-	gitRunIn(t, parent, "commit", "-m", "add scope")
-
-	gitRunIn(t, parent, "branch", "linked")
 	linked := filepath.Join(scope, "linked")
-	gitRunIn(t, parent, "worktree", "add", linked, "linked")
+	gitRunIn(t, parent, "worktree", "add", "-b", "linked", linked)
 	if err := os.WriteFile(filepath.Join(linked, ".gitignore"), []byte(".cache/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1437,55 +1447,15 @@ func TestRun_GitDirectoryOperandDiscoversLinkedWorktree(t *testing.T) {
 	}
 }
 
-func TestRun_GitDirectoryOperandDiscoversSubmoduleGitlink(t *testing.T) {
-	requireTools(t)
-
-	parent := initGitRepo(t, "app.go", "package main\n// parent_visible_marker\n")
-	scope := filepath.Join(parent, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n// scope_visible_marker\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", "scope")
-	gitRunIn(t, parent, "commit", "-m", "add scope")
-
-	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n// submodule_scope_marker\n")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, filepath.Join("scope", "sub"))
-	gitRunIn(t, parent, "commit", "-m", "add submodule")
-
-	setTestUserCache(t)
-	t.Chdir(parent)
-
-	out, err := seek(t, "--lexical-only", "submodule_scope_marker", scope)
-	if err != nil {
-		t.Fatalf("run submodule marker: %v", err)
-	}
-	if !strings.Contains(out, "scope/sub/sub.go") {
-		t.Fatalf("expected submodule content under scoped directory, got:\n%s", out)
-	}
-	if count := strings.Count(out, "submodule_scope_marker"); count != 1 {
-		t.Fatalf("expected submodule result once, got %d occurrences:\n%s", count, out)
-	}
-}
-
 func TestRun_GitDirectoryOperandDoesNotDiscoverIgnoredNestedGit(t *testing.T) {
 	requireTools(t)
 
-	parent := initGitRepo(t, "app.go", "package main\n// parent_visible_marker\n")
+	parent := initGitRepoFiles(t, map[string]string{
+		"app.go":       "package main\n// parent_visible_marker\n",
+		"scope/app.go": "package scope\n// scope_visible_marker\n",
+		".gitignore":   "scope/vendor/\n",
+	})
 	scope := filepath.Join(parent, "scope")
-	if err := os.MkdirAll(scope, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scope, "app.go"), []byte("package scope\n// scope_visible_marker\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(parent, ".gitignore"), []byte("scope/vendor/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", ".gitignore", "scope")
-	gitRunIn(t, parent, "commit", "-m", "add scope and ignore")
 
 	nested := filepath.Join(scope, "vendor", "nested")
 	initGitRepoNoRemoteAt(t, nested, "src.go", "package nested\n// parent_ignored_nested_marker\n")
@@ -1573,8 +1543,7 @@ func TestRun_GitRootOperandDiscoversSubmoduleGitlink(t *testing.T) {
 
 	parent := initGitRepo(t, "app.go", "package main\n// parent_visible_marker\n")
 	subSrc := initGitRepoNoRemote(t, "sub.go", "package sub\n// root_submodule_marker\n")
-	gitRunIn(t, parent, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "sub")
-	gitRunIn(t, parent, "commit", "-m", "add submodule")
+	addTestSubmodule(t, parent, subSrc, "sub")
 
 	setTestUserCache(t)
 	t.Chdir(t.TempDir())
@@ -1594,12 +1563,10 @@ func TestRun_GitRootOperandDiscoversSubmoduleGitlink(t *testing.T) {
 func TestRun_CurrentGitDefaultDoesNotDiscoverIgnoredNestedGit(t *testing.T) {
 	requireTools(t)
 
-	parent := initGitRepo(t, "app.go", "package main\n// parent_visible_marker\n")
-	if err := os.WriteFile(filepath.Join(parent, ".gitignore"), []byte("vendor/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", ".gitignore")
-	gitRunIn(t, parent, "commit", "-m", "add gitignore")
+	parent := initGitRepoFiles(t, map[string]string{
+		"app.go":     "package main\n// parent_visible_marker\n",
+		".gitignore": "vendor/\n",
+	})
 	nested := filepath.Join(parent, "vendor", "nested")
 	initGitRepoNoRemoteAt(t, nested, "src.go", "package nested\n// default_ignored_nested_marker\n")
 
@@ -1626,12 +1593,10 @@ func TestRun_CurrentGitDefaultDoesNotDiscoverIgnoredNestedGit(t *testing.T) {
 func TestRun_IgnoredFolderOperandSearchesContentAndDiscoversNestedGit(t *testing.T) {
 	requireTools(t)
 
-	parent := initGitRepo(t, "app.go", "package main\n// visible\n")
-	if err := os.WriteFile(filepath.Join(parent, ".gitignore"), []byte("scratch/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, parent, "add", ".gitignore")
-	gitRunIn(t, parent, "commit", "-m", "add gitignore")
+	parent := initGitRepoFiles(t, map[string]string{
+		"app.go":     "package main\n// visible\n",
+		".gitignore": "scratch/\n",
+	})
 
 	scratch := filepath.Join(parent, "scratch")
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
@@ -1642,12 +1607,8 @@ func TestRun_IgnoredFolderOperandSearchesContentAndDiscoversNestedGit(t *testing
 	}
 
 	nested := filepath.Join(scratch, "nested")
+	writeFileAt(t, nested, ".gitignore", ".venv/\n")
 	initGitRepoNoRemoteAt(t, nested, "src.go", "package nested\n// nested_committed_marker\n")
-	if err := os.WriteFile(filepath.Join(nested, ".gitignore"), []byte(".venv/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, nested, "add", ".gitignore")
-	gitRunIn(t, nested, "commit", "-m", "add gitignore")
 	venv := filepath.Join(nested, ".venv")
 	if err := os.MkdirAll(venv, 0o755); err != nil {
 		t.Fatal(err)
@@ -1738,12 +1699,9 @@ func TestRun_ParentFolderAndNestedGitExactIgnoredFileKeepsFileOwner(t *testing.T
 	requireTools(t)
 
 	parent := t.TempDir()
-	nested := initGitRepoNoRemoteAt(t, filepath.Join(parent, "nested"), "src.go", "package nested\n// visible\n")
-	if err := os.WriteFile(filepath.Join(nested, ".gitignore"), []byte("ignored/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitRunIn(t, nested, "add", ".gitignore")
-	gitRunIn(t, nested, "commit", "-m", "add gitignore")
+	nested := filepath.Join(parent, "nested")
+	writeFileAt(t, nested, ".gitignore", "ignored/\n")
+	initGitRepoNoRemoteAt(t, nested, "src.go", "package nested\n// visible\n")
 	ignoredDir := filepath.Join(nested, "ignored")
 	if err := os.MkdirAll(ignoredDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -2078,9 +2036,8 @@ func TestRun_WarmGitSearchDoesNotRequireCtags(t *testing.T) {
 func initGitlinkOnlyRepo(t *testing.T) string {
 	t.Helper()
 	dir := initEmptyGitRepo(t)
-	gitRunIn(t, dir, "commit", "--allow-empty", "-m", "gitlink target")
-	gitlinkOID := gitOutputIn(t, dir, "rev-parse", "HEAD")
-	gitRunIn(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+gitlinkOID+",submodule")
+	// Git does not check that the commit of a gitlink exists.
+	gitRunIn(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",submodule")
 	gitRunIn(t, dir, "commit", "-m", "gitlink only")
 	return dir
 }
@@ -2109,9 +2066,8 @@ func TestRun_EmptyNativeGitSnapshotsDoNotRequireCtags(t *testing.T) {
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("the installed Git cannot make a SHA-256 repository: %v: %s", err, out)
 				}
-				gitRunIn(t, dir, "config", "user.email", "test@test.com")
-				gitRunIn(t, dir, "config", "user.name", "Test")
-				gitRunIn(t, dir, "commit", "--allow-empty", "-m", "sha256 empty")
+				gitRunIn(t, dir, "-c", "user.email=test@test.com", "-c", "user.name=Test",
+					"commit", "--allow-empty", "-m", "sha256 empty")
 				return dir
 			},
 		},
@@ -2305,7 +2261,7 @@ func TestRun_FirstNativeFailureDoesNotOpenLegacyGeneration(t *testing.T) {
 		t.Fatal("native Git identity did not rotate the cache")
 	}
 	snapshot := captureHeadForTest(t, paths.RepoDir)
-	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, legacyPlan.indexDir, snapshot, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, legacyPlan.indexDir, snapshot, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("build legacy-generation decoy: %v", err)
 	}
 	if matches, err := searchPlannedCorpusForTest(t.Context(), legacyPlan, "LEGACY_GENERATION_DECOY"); err != nil || len(matches) != 1 {
@@ -2336,7 +2292,7 @@ func TestRun_GitColdCacheNoShardFailsWhenIndexingFails(t *testing.T) {
 	if errors.Is(err, errNoMatch) {
 		t.Fatalf("expected hard error, got no-match: %v", err)
 	}
-	if strings.Contains(err.Error(), "open search lock") ||
+	if strings.Contains(err.Error(), string(os.PathSeparator)+lockFile+": ") ||
 		strings.Contains(err.Error(), "no index shards") {
 		t.Fatalf("expected indexing failure, got search fallback error: %v", err)
 	}
@@ -2455,13 +2411,7 @@ func TestRun_GitWarmCacheReportsIndexerFailureOnce(t *testing.T) {
 				t.Fatalf("dirty stale run output=%q error=%v, want no stale committed match", out, err)
 			}
 
-			warningCount := 0
-			for _, record := range logs.Records() {
-				if record.Level == slog.LevelWarn && record.Message == "Index update failed; using the existing index" {
-					warningCount++
-				}
-			}
-			if warningCount != 1 {
+			if warningCount := logs.count("Index update failed; using the existing index"); warningCount != 1 {
 				t.Fatalf("stale-index warning count=%d, want 1", warningCount)
 			}
 		})
@@ -2620,7 +2570,7 @@ func TestRun_ExternalFolderNoUsableShardFailsWhenIndexingFails(t *testing.T) {
 	if errors.Is(err, errNoMatch) {
 		t.Fatalf("expected hard error, got no-match: %v", err)
 	}
-	if strings.Contains(err.Error(), "open search lock") ||
+	if strings.Contains(err.Error(), string(os.PathSeparator)+lockFile+": ") ||
 		strings.Contains(err.Error(), "no index shards") {
 		t.Fatalf("expected indexing failure, got search fallback error: %v", err)
 	}
@@ -2706,45 +2656,6 @@ func discardStdout(tb testing.TB) {
 	})
 }
 
-func TestIntegration_EditThenSearch_SeesFreshContent(t *testing.T) {
-	requireTools(t)
-
-	dir := initGitRepo(t, "app.go", `package main
-
-func original() {
-	// original_marker_abc
-}
-`)
-
-	// The committed content has a result.
-	files, err := runSeekInRepo(t, dir, "original_marker_abc")
-	if err != nil {
-		t.Fatalf("search for original failed: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("expected match for original committed content")
-	}
-
-	// Change the file with no commit.
-	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(`package main
-
-func updated() {
-	// updated_marker_xyz
-}
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// The search after the edit must find the new content.
-	files, err = runSeekInRepo(t, dir, "updated_marker_xyz")
-	if err != nil {
-		t.Fatalf("search for updated content failed: %v", err)
-	}
-	if len(files) == 0 {
-		t.Fatal("FRESHNESS VIOLATION: search after edit did not find updated content")
-	}
-}
-
 func TestIntegration_NewUntrackedFile(t *testing.T) {
 	requireTools(t)
 
@@ -2807,10 +2718,13 @@ func TestIntegration_SecondSearchAfterEdit_AlwaysFresh(t *testing.T) {
 // version_one_aaa
 `)
 
-	// The first search indexes the committed state.
-	_, err := runSeekInRepo(t, dir, "version_one_aaa")
+	// The first search indexes the committed state and finds it.
+	files, err := runSeekInRepo(t, dir, "version_one_aaa")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Fatal("expected match for committed content")
 	}
 
 	// The first edit, with no commit.
@@ -2821,7 +2735,7 @@ func TestIntegration_SecondSearchAfterEdit_AlwaysFresh(t *testing.T) {
 	}
 
 	// The second search must find version_two_bbb.
-	files, err := runSeekInRepo(t, dir, "version_two_bbb")
+	files, err = runSeekInRepo(t, dir, "version_two_bbb")
 	if err != nil {
 		t.Fatalf("search failed: %v", err)
 	}
@@ -2858,19 +2772,10 @@ func TestIntegration_SecondSearchAfterEdit_AlwaysFresh(t *testing.T) {
 func TestIntegration_MultipleFiles_EditOne(t *testing.T) {
 	requireTools(t)
 
-	dir := initGitRepo(t, "stable.go", `package main
-// stable_content_111
-`)
-
-	// Add second file
-	if err := os.WriteFile(filepath.Join(dir, "changing.go"), []byte(`package main
-// changing_content_222
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	gitRunIn(t, dir, "add", ".")
-	gitRunIn(t, dir, "commit", "-m", "add changing")
+	dir := initGitRepoFiles(t, map[string]string{
+		"stable.go":   "package main\n// stable_content_111\n",
+		"changing.go": "package main\n// changing_content_222\n",
+	})
 
 	// Edit only changing.go
 	if err := os.WriteFile(filepath.Join(dir, "changing.go"), []byte(`package main
@@ -3034,8 +2939,11 @@ func TestRun_NestedRepoVenvNotLeakedToParent(t *testing.T) {
 func TestRun_TrackedAndIgnoredFileOperandsBothSearchedOnce(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "tracked.go", "package main\n// splitneedle tracked\n")
-	writeIgnoredFile(t, repo, "secret.txt", "splitneedle ignored\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"tracked.go": "package main\n// splitneedle tracked\n",
+		".gitignore": "secret.txt\n",
+	})
+	writeFileAt(t, repo, "secret.txt", "splitneedle ignored\n")
 	setTestUserCache(t)
 	t.Chdir(repo)
 
@@ -3185,8 +3093,10 @@ func TestRun_CleanScopedSearchUsesTheCombinedIndex(t *testing.T) {
 func TestRun_DirtyScopedSearchReusesCombinedIndex(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "committed.go", "package main\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "x.go"), "package sub\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"committed.go": "package main\n",
+		"sub/x.go":     "package sub\n",
+	})
 	if err := os.WriteFile(filepath.Join(repo, "sub", "x.go"), []byte("package sub\n// DIRTYSCOPE_MARKER\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3211,9 +3121,11 @@ func TestRun_DirtyScopedSearchReusesCombinedIndex(t *testing.T) {
 func TestRun_ScopedSearchesShareCommittedIndex(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "root.go", "package main\n")
-	writeTrackedFile(t, repo, filepath.Join("aaa", "x.go"), "package aaa\n// SHARED_MARKER\n")
-	writeTrackedFile(t, repo, filepath.Join("bbb", "y.go"), "package bbb\n// SHARED_MARKER\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"root.go":  "package main\n",
+		"aaa/x.go": "package aaa\n// SHARED_MARKER\n",
+		"bbb/y.go": "package bbb\n// SHARED_MARKER\n",
+	})
 	setTestUserCache(t)
 	t.Chdir(repo)
 
@@ -3246,14 +3158,16 @@ func TestRun_ScopedSearchesShareCommittedIndex(t *testing.T) {
 func TestScoped_EqualsUnscopedIntersectScope(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "root.go", "package main\n")
-	// committed, in-scope
-	writeTrackedFile(t, repo, filepath.Join("sub", "keep.go"), "package sub\nfunc Foo() {} // QTERM\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "also.go"), "package sub\n// QTERM also\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "gone.go"), "package sub\n// QTERM gone\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "old.go"), "package sub\n// QTERM old\n")
-	// committed, out-of-scope sibling that also matches: it shows a scope leak
-	writeTrackedFile(t, repo, filepath.Join("other", "sib.go"), "package other\n// QTERM sibling\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"root.go": "package main\n",
+		// committed, in-scope
+		"sub/keep.go": "package sub\nfunc Foo() {} // QTERM\n",
+		"sub/also.go": "package sub\n// QTERM also\n",
+		"sub/gone.go": "package sub\n// QTERM gone\n",
+		"sub/old.go":  "package sub\n// QTERM old\n",
+		// committed, out-of-scope sibling that also matches: it shows a scope leak
+		"other/sib.go": "package other\n// QTERM sibling\n",
+	})
 
 	// Working-tree mutations (uncommitted): modify keep.go (still matches),
 	// delete gone.go, rename old.go->renamed.go, add untracked new.go.
@@ -3375,15 +3289,17 @@ func TestScoped_EqualsUnscopedIntersectScope(t *testing.T) {
 func TestScoped_RankingEqualsUnscopedIntersectScope(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "root.go", "package main\n")
-	// The files in the scope differ in term count and length, so their BM25
-	// scores differ.
-	writeTrackedFile(t, repo, filepath.Join("sub", "many.go"), "package sub\n// RANKQ RANKQ RANKQ RANKQ\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "few.go"), "package sub\n"+strings.Repeat("// filler line\n", 40)+"// RANKQ\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "mid.go"), "package sub\n// RANKQ RANKQ\n")
-	// A file out of the scope that also matches: a scope leak adds it to the
-	// scoped order.
-	writeTrackedFile(t, repo, filepath.Join("other", "sib.go"), "package other\n// RANKQ RANKQ RANKQ\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"root.go": "package main\n",
+		// The files in the scope differ in term count and length, so their BM25
+		// scores differ.
+		"sub/many.go": "package sub\n// RANKQ RANKQ RANKQ RANKQ\n",
+		"sub/few.go":  "package sub\n" + strings.Repeat("// filler line\n", 40) + "// RANKQ\n",
+		"sub/mid.go":  "package sub\n// RANKQ RANKQ\n",
+		// A file out of the scope that also matches: a scope leak adds it to the
+		// scoped order.
+		"other/sib.go": "package other\n// RANKQ RANKQ RANKQ\n",
+	})
 
 	setTestUserCache(t)
 	t.Chdir(repo)
@@ -3427,18 +3343,21 @@ func TestScoped_RankingEqualsUnscopedIntersectScope(t *testing.T) {
 func TestScoped_FileOperandRegexpEqualsFileNameSet(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "root.go", "package main\n")
-	writeFileAt(t, repo, filepath.Join("sub", "keep.go"), "package sub\n// FILEQ keep\n")
-	writeFileAt(t, repo, filepath.Join("sub", "other.go"), "package sub\n// FILEQ other\n")
+	files := map[string]string{
+		"root.go":      "package main\n",
+		"sub/keep.go":  "package sub\n// FILEQ keep\n",
+		"sub/other.go": "package sub\n// FILEQ other\n",
+	}
 	// The pad files do not hold FILEQ: as operands, they only raise the count.
 	pads := make([]string, maxRegexpFileOperands)
 	for i := range pads {
-		name := filepath.Join("sub", "pad"+strconv.Itoa(i)+".go")
-		writeFileAt(t, repo, name, "package sub\n")
-		pads[i] = filepath.Join(repo, name)
+		pads[i] = filepath.Join("sub", "pad"+strconv.Itoa(i)+".go")
+		files[pads[i]] = "package sub\n"
 	}
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-m", "add scoped files")
+	repo := initGitRepoFiles(t, files)
+	for i, pad := range pads {
+		pads[i] = filepath.Join(repo, pad)
+	}
 	setTestUserCache(t)
 	t.Chdir(repo)
 
@@ -3467,8 +3386,10 @@ func TestScoped_FileOperandRegexpEqualsFileNameSet(t *testing.T) {
 func TestRace_ConcurrentScopedUnscopedSameRepo(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "root.go", "package main\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "x.go"), "package sub\n// CONCURRENT_MARKER\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"root.go":  "package main\n",
+		"sub/x.go": "package sub\n// CONCURRENT_MARKER\n",
+	})
 	setTestUserCache(t)
 	t.Chdir(repo)
 
@@ -3509,8 +3430,10 @@ func TestRace_ConcurrentScopedUnscopedSameRepo(t *testing.T) {
 func TestRun_SharedCommittedIndexUpdatesOnHeadChange(t *testing.T) {
 	requireTools(t)
 
-	repo := initGitRepo(t, "root.go", "package main\n")
-	writeTrackedFile(t, repo, filepath.Join("sub", "x.go"), "package sub\n// SHARED_V1MARKER\n")
+	repo := initGitRepoFiles(t, map[string]string{
+		"root.go":  "package main\n",
+		"sub/x.go": "package sub\n// SHARED_V1MARKER\n",
+	})
 	setTestUserCache(t)
 	t.Chdir(repo)
 

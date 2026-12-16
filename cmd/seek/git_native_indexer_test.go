@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -133,11 +134,11 @@ func TestNativeGitSHA256FullAndDelta(t *testing.T) {
 		t.Fatalf("prepare SHA-256 delta: eligible=%t error=%v", delta != nil, err)
 	}
 	deltaDir := t.TempDir()
-	if err := indexNativeGitDelta(t.Context(), paths.RepoDir, deltaDir, scan.paths(familyCommitted), delta, indexParallelism()); err != nil {
+	if err := indexNativeGitDelta(t.Context(), paths.RepoDir, deltaDir, scan.paths(familyCommitted), delta, runtime.GOMAXPROCS(0)); err != nil {
 		t.Fatalf("build SHA-256 delta: %v", err)
 	}
 	fullDir := t.TempDir()
-	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, fullDir, target, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), paths.RepoDir, fullDir, target, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("build SHA-256 full: %v", err)
 	}
 	if got, want := nativeVisibleDocuments(t, deltaDir), nativeVisibleDocuments(t, fullDir); !slices.Equal(got, want) {
@@ -169,7 +170,7 @@ func TestNativeGitFullKeepsHeadInEveryShard(t *testing.T) {
 	swapForTest(t, &shardMax, 64)
 
 	indexDir := t.TempDir()
-	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("native full: %v", err)
 	}
 	shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
@@ -196,7 +197,7 @@ func TestReadNativeGitTreeEmptyAndRepeatedBlob(t *testing.T) {
 	gitRunIn(t, repoDir, "commit", "--allow-empty", "-m", "empty")
 	empty := captureHeadForTest(t, repoDir)
 	count := 0
-	if err := readNativeGitTree(t.Context(), repoDir, empty, func(entries []gitTreeEntry) error {
+	if err := readNativeGitTree(t.Context(), repoDir, empty, false, func(entries []gitTreeEntry) error {
 		count += len(entries)
 		return nil
 	}); err != nil || count != 0 {
@@ -217,7 +218,7 @@ func TestReadNativeGitTreeEmptyAndRepeatedBlob(t *testing.T) {
 	gitRunIn(t, repoDir, "commit", "-m", "repeated blob")
 	snapshot := captureHeadForTest(t, repoDir)
 	var entries []gitTreeEntry
-	if err := readNativeGitTree(t.Context(), repoDir, snapshot, func(chunk []gitTreeEntry) error {
+	if err := readNativeGitTree(t.Context(), repoDir, snapshot, false, func(chunk []gitTreeEntry) error {
 		entries = append(entries, chunk...)
 		return nil
 	}); err != nil {
@@ -252,7 +253,7 @@ func TestNativeGitFullIndexesEveryCommittedBlob(t *testing.T) {
 	gitRunIn(t, repoDir, "commit", "-m", "scope")
 	snapshot := captureHeadForTest(t, repoDir)
 	indexDir := t.TempDir()
-	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, nil); err != nil {
+	if _, err := indexNativeGitFull(t.Context(), repoDir, indexDir, snapshot, 1, new([]missingBlob)); err != nil {
 		t.Fatalf("native full: %v", err)
 	}
 	if got, want := zoektIndexedPaths(t, indexDir), []string{".sourcegraph/ignore", "other/out.go", "scope/ignored.go", "scope/keep.go"}; !slices.Equal(got, want) {

@@ -18,7 +18,7 @@ import (
 // after the point where the text passes the default count.
 func highTrigramContent(tb testing.TB, needle string) []byte {
 	tb.Helper()
-	data := randomWordText(1, 96<<10, needle)
+	data := randomWordText(1, 32<<10, needle)
 	var defaults index.Options
 	defaults.SetDefaults()
 	var checker index.DocChecker
@@ -179,17 +179,16 @@ func randomWordText(seed uint64, size int, needle string) []byte {
 }
 
 // TestRun_ShardGuardKeepsOversizedShardsNameOnly lowers the shard limits
-// (swapGuardLimitsForTest) so a 512 KiB document "wraps" while a 128 KiB one
-// fits. The wrapped document must keep only its name, the exact-file warning
-// must report it, and every other document must stay searchable.
+// (guardDocs) so a 32 KiB document "wraps" while an 8 KiB one fits. The wrapped
+// document must keep only its name, the exact-file warning must report it, and
+// every other document must stay searchable.
 func TestRun_ShardGuardKeepsOversizedShardsNameOnly(t *testing.T) {
 	requireTools(t)
 	// The same fitting and wrapping documents as the builder-level guard tests.
 	const fitsNeedle, wrapsNeedle = "guard_fits_needle", "guard_wraps_needle"
-	docs := guardDocs("fits.txt", "wraps.txt")
+	docs := guardDocs(t, "fits.txt", "wraps.txt")
 	fits, wraps := docs[0].content, docs[1].content
 	small := []byte("guard_small_needle_marker\n")
-	swapGuardLimitsForTest(t)
 
 	// headerDir is the text that each header prints before the file name. It
 	// is the folder operand and a slash, or nothing for a search from the

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -18,11 +19,17 @@ func scanFolderForTest(t *testing.T, root string) (string, []gitPaths) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	capture, gitRoots, err := captureFolderNode(t.Context(), plan)
+	var mu sync.Mutex
+	var gitRoots []gitPaths
+	capture, err := captureFolderNode(t.Context(), plan, func(paths gitPaths) {
+		mu.Lock()
+		gitRoots = append(gitRoots, paths)
+		mu.Unlock()
+	})
 	if err != nil {
 		t.Fatalf("captureFolderNode: %v", err)
 	}
-	return capture.stateHash, gitRoots
+	return capture.value.stateHash, gitRoots
 }
 
 // TestFolderWalkerDiscoversNestedGit checks that the walk of a folder with one

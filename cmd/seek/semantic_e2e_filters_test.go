@@ -126,8 +126,8 @@ func e2eFilterExpect(t *testing.T, row e2eFilterRow) e2eFilterRun {
 }
 
 // e2eFilterCheckTable runs each row as a subtest. The first row runs cold: it
-// builds the vectors of every node, and a warm search must print the same and
-// embed nothing.
+// builds on every node the vectors that its filter reads. A warm search must
+// then print the same and embed nothing.
 func e2eFilterCheckTable(t *testing.T, rows []e2eFilterRow) {
 	t.Helper()
 	for index, row := range rows {
@@ -351,14 +351,21 @@ func TestE2EFilterPathFilters(t *testing.T) {
 //   - an unknown prefix;
 //   - a plain OR;
 //   - a token with no letter or digit;
-//   - parentheses.
+//   - parentheses;
+//   - 130 words, which the model reads once, whole and in order.
 //
 // Each query takes the vector route on every node kind. The model reads the
-// hand-written text. With a model that accepts every row, the results are the
-// files that the filters keep.
+// hand-written text, with no filter text. With a model that accepts every row,
+// the results are the files that the filters keep. The test proves nothing
+// about how a long real query ranks files.
 func TestE2EFilterDescriptionAtomsReachTheModel(t *testing.T) {
 	requireTools(t)
 	e2eFilterPathTree(t)
+	words := make([]string, 130)
+	for index := range words {
+		words[index] = fmt.Sprintf("zqw%03d", index)
+	}
+	long := strings.Join(words, " ")
 	cases := []struct {
 		query string
 		model string
@@ -384,9 +391,14 @@ func TestE2EFilterDescriptionAtomsReachTheModel(t *testing.T) {
 		{"zqalpha zqbeta .", "zqalpha zqbeta", e2eFilterPathLive},
 		{`zqalpha zqbeta \.`, "zqalpha zqbeta", e2eFilterPathLive},
 		{"(zqalpha zqbeta) -file:_test", "zqalpha zqbeta", []string{"clean.go", "new.py", "loose.go", "other.go", "zqbare"}},
+		{long + " -file:_test", long, []string{"clean.go", "new.py", "loose.go", "other.go", "zqbare"}},
 	}
 	for index, test := range cases {
-		t.Run(test.query, func(t *testing.T) {
+		name := test.query
+		if test.model == long {
+			name = "130 words"
+		}
+		t.Run(name, func(t *testing.T) {
 			run := e2eFilterSearch(t, test.query, ".")
 			if run.err != nil {
 				t.Fatalf("%v\n%s", run.err, run.output)
@@ -530,38 +542,6 @@ func e2eFilterSemanticDirs(t *testing.T, root string) []string {
 	return dirs
 }
 
-// TestE2EFilterLongQueryKeepsEveryTerm runs a description of 130 words with a
-// -file: filter. The model reads the 130 words once, in order, with no filter
-// text. With a model that accepts every row, the results are the files that
-// the filter keeps, on every node kind. The test proves that a long
-// description reaches the model whole and that its filters stay out. It
-// proves nothing about how a long real query ranks files.
-func TestE2EFilterLongQueryKeepsEveryTerm(t *testing.T) {
-	requireTools(t)
-	e2eFilterPathTree(t)
-	words := make([]string, 130)
-	for index := range words {
-		words[index] = fmt.Sprintf("zqw%03d", index)
-	}
-	description := strings.Join(words, " ")
-	run := e2eFilterSearch(t, description+" -file:_test", ".")
-	if run.err != nil {
-		t.Fatalf("%v\n%s", run.err, run.output)
-	}
-	if got := run.modelQueries(); len(got) != 1 || got[0] != description {
-		t.Fatalf("the model read %q, want the 130 words", got)
-	}
-	want := []string{"clean.go", "loose.go", "new.py", "other.go", "zqbare"}
-	if got := e2eFilterNames(run.output); !slices.Equal(got, want) {
-		t.Fatalf("vector search printed %v, want %v:\n%s", got, want, run.output)
-	}
-	for _, name := range run.scoredNames() {
-		if !slices.Contains(want, name) {
-			t.Fatalf("the model scored %s, which -file:_test drops", name)
-		}
-	}
-}
-
 // TestE2EFilterTypeFilePrintsNamesOnly runs descriptions with type:file and
 // its spellings, alone and with filters. With a model that accepts every row,
 // vector search finds each file that the filters keep. The search prints only
@@ -614,21 +594,35 @@ func TestE2EFilterTypeFilePrintsNamesOnly(t *testing.T) {
 }
 
 // TestE2EFilterUpstreamPanicForms runs descriptions with type:filematch,
-// type:repo, their t: spellings, and a negated -case: in the real process.
-// Zoekt's per-shard searcher panics on these atoms (an upstream bug). Seek
-// recovers the panic at the shard and skips the node with one warning that
-// names the panic. With no other node, the search prints nothing and ends
-// with exit code 1. The type: rows keep strict ranking, so the search writes
-// no vectors.
+// type:repo, their t: spellings, and a negated -case:. Zoekt's per-shard
+// searcher panics on these atoms (an upstream bug). Seek recovers the panic at
+// the shard and skips the node with one warning that names the panic. With no
+// other node, the search prints nothing and finds no match. The type: rows
+// keep strict ranking, so the search writes no vectors. One row runs in the
+// real process, which ends with exit code 1 and writes the warning to stderr.
+// The other rows run in this process with the test model, so no row starts
+// the bundled model.
 func TestE2EFilterUpstreamPanicForms(t *testing.T) {
 	requireTools(t)
 	folder := t.TempDir()
 	writeFileAt(t, folder, "a.go", "package sample\n// zqmark\n")
+	t.Run("process", func(t *testing.T) {
+		cache := t.TempDir()
+		result := runCLIProcessWithCache(t, cache, folder, []string{"zqalpha zqbeta type:filematch", folder}, nil)
+		if result.code != 1 || result.stdout != "" ||
+			strings.Count(result.stderr, "Skipped a search node") != 1 ||
+			!strings.Contains(result.stderr, "shard search panicked") {
+			t.Fatalf("code=%d stdout=%q, want one skipped-node warning for the shard panic:\n%s",
+				result.code, result.stdout, result.stderr)
+		}
+		if dirs := e2eFilterSemanticDirs(t, cache); len(dirs) != 0 {
+			t.Fatalf("the search wrote vector generations: %v", dirs)
+		}
+	})
 	for _, test := range []struct {
 		query  string
 		strict bool
 	}{
-		{"zqalpha zqbeta type:filematch", true},
 		{"zqalpha zqbeta t:filematch", true},
 		{"zqalpha zqbeta type:repo", true},
 		{"zqalpha zqbeta t:repo", true},
@@ -636,20 +630,26 @@ func TestE2EFilterUpstreamPanicForms(t *testing.T) {
 		{"-case:yes zqalpha zqbeta", false},
 	} {
 		t.Run(test.query, func(t *testing.T) {
-			cache := t.TempDir()
-			result := runCLIProcessWithCache(t, cache, folder, []string{test.query, folder}, nil)
-			if result.code != 1 || result.stdout != "" ||
-				strings.Count(result.stderr, "Skipped a search node") != 1 ||
-				!strings.Contains(result.stderr, "shard search panicked") {
-				t.Fatalf("code=%d stdout=%q, want one skipped-node warning for the shard panic:\n%s",
-					result.code, result.stdout, result.stderr)
+			home := setTestUserCache(t)
+			logs := captureTestLogs(t, slog.LevelWarn)
+			run := e2eFilterSearch(t, test.query, folder)
+			skipped := 0
+			for _, record := range logs.Records() {
+				if record.Message == "Skipped a search node; its results are missing" &&
+					strings.Contains(fmt.Sprint(testLogAttrs(record)["cause"]), "shard search panicked") {
+					skipped++
+				}
+			}
+			if !errors.Is(run.err, errNoMatch) || run.output != "" || skipped != 1 {
+				t.Fatalf("err=%v, %d warnings for the shard panic; want no match and one warning:\n%s",
+					run.err, skipped, run.output)
 			}
 			if !test.strict {
 				return
 			}
 			// The model route builds the vectors of a node before it reads the
 			// node, so a panic on that route leaves a vector generation.
-			if dirs := e2eFilterSemanticDirs(t, cache); len(dirs) != 0 {
+			if dirs := e2eFilterSemanticDirs(t, home); len(dirs) != 0 {
 				t.Fatalf("the search wrote vector generations: %v", dirs)
 			}
 		})

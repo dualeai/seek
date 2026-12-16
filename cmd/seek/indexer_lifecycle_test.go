@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -175,7 +176,7 @@ func TestIndexDeltaDocuments_ReleaseAccounting_Success(t *testing.T) {
 		makeFileContent(t, "delta_a.go", []byte("package a\nfunc A() {}\n")),
 		makeFileContent(t, "delta_b.go", []byte("package b\nfunc B() {}\n")),
 	}
-	if _, err := indexDeltaDocuments(indexDir, "delta_repo", source, docs, indexParallelism(), []string{"delta_a.go", "delta_b.go"}); err != nil {
+	if _, err := indexDeltaDocuments(indexDir, "delta_repo", source, docs, runtime.GOMAXPROCS(0), []string{"delta_a.go", "delta_b.go"}); err != nil {
 		t.Fatalf("indexDeltaDocuments: %v", err)
 	}
 }
@@ -196,24 +197,26 @@ func TestIndexDeltaDocuments_BuilderInitFail_ReleasesWeight(t *testing.T) {
 	docs := []fileContent{
 		makeFileContent(t, "x.go", []byte("package x\n")),
 	}
-	_, err := indexDeltaDocuments(bogusFile, "delta_repo", t.TempDir(), docs, indexParallelism(), []string{"x.go"})
+	_, err := indexDeltaDocuments(bogusFile, "delta_repo", t.TempDir(), docs, runtime.GOMAXPROCS(0), []string{"x.go"})
 	if err == nil {
 		t.Fatal("expected NewBuilder failure with regular-file indexDir; precondition lost")
 	}
 }
 
-// TestIndexDocuments_StressNoLeakUnderRace reads 12 MiB of files with the
-// dirty reader into indexDocuments, under a read budget of 4 MiB. The readers
+// TestIndexDocuments_StressNoLeakUnderRace reads 1.5 MiB of files with the
+// dirty reader into indexDocuments, under a read budget of 512 KiB. The readers
 // queue their Acquires, and the whole budget must return at the end.
-// swapReadSemaphoreForTest sets the small budget, so 12 MiB of files fill it
-// 3 times.
+// swapReadSemaphoreForTest sets the small budget, so 1.5 MiB of files fill it
+// 3 times. The content is above the 1.25 MiB shardMax, so the build starts a
+// shard while the readers run.
 func TestIndexDocuments_StressNoLeakUnderRace(t *testing.T) {
 	requireTools(t)
+	swapForTest(t, &shardMax, 1280*1024)
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 4 * 1024 * 1024 // 4 MiB
-	const fileSize = 256 * 1024              // 48 files of 256 KiB: 12 MiB
+	const testBudget int64 = 512 * 1024 // 512 KiB
+	const fileSize = 32 * 1024          // 48 files of 32 KiB: 1.5 MiB
 	const numFiles = 48
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
@@ -440,21 +443,23 @@ func TestReader_BackPressureQueuesAcquires(t *testing.T) {
 //
 // It also sets the build slots to budget and the index window
 // (indexWindowBytes) to half of budget. So the large-document windows, the
-// delta payload limits, and the build slots fit the small budget.
+// delta payload limits, and the build slots fit the small budget. This is not
+// the rule of the process budget, which keeps two maximum-weight documents
+// free: a test budget holds at most one such document.
+// TestProcessBuildBudgetKeepsTheProof checks the process values.
 func swapReadSemaphoreForTest(budget int64) func() {
 	mustHoldTestReadSemMu()
 	old := readSemaphore
-	oldWindows, oldWindowBytes := buildWindows, buildWindowBytes
+	oldSem, oldSize := buildSlot.sem, buildSlot.size
 	readSemaphore = semaphore.NewWeighted(budget)
 	// The build slots share the test budget too: a build takes two windows
 	// of it, so the slots limit the builds of a small budget.
-	buildWindowBytes = budget
-	buildWindows = semaphore.NewWeighted(budget)
+	buildSlot.sem, buildSlot.size = semaphore.NewWeighted(budget), budget
 	restoreWindow := swapIndexWindowBytesForTest(budget / 2)
 	return func() {
 		restoreWindow()
 		readSemaphore = old
-		buildWindows, buildWindowBytes = oldWindows, oldWindowBytes
+		buildSlot.sem, buildSlot.size = oldSem, oldSize
 	}
 }
 
@@ -519,15 +524,15 @@ func TestFolderReader_FileGrew_NoLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, ino, mtime := fileInfoIdentity(info)
+	stamp := fileStampOf(info)
 	c := folderCandidate{
 		name:  "grew.go",
 		path:  path,
 		mode:  info.Mode(),
 		size:  claimedSize, // smaller than the file
-		mtime: mtime,
-		dev:   dev,
-		ino:   ino,
+		mtime: stamp.MtimeNs,
+		dev:   stamp.Device,
+		ino:   stamp.Inode,
 	}
 
 	// The folder build gives streamFolderFilesWithMarkers the cancel of its

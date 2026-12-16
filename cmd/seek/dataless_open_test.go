@@ -44,7 +44,7 @@ func TestDirtyContentBytesSkipsDatalessFiles(t *testing.T) {
 	markDataless(t, dir)
 	writeFixtureFile(t, filepath.Join(dir, "local.txt"), "local\n")
 	for _, probe := range []bool{false, true} {
-		if got := dirtyContentBytes(dir, []string{"cloud.txt", "local.txt"}, probe); got != int64(len("local\n")) {
+		if got := dirtyContentBytes(t.Context(), dir, []string{"cloud.txt", "local.txt"}, probe); got != int64(len("local\n")) {
 			t.Fatalf("probe=%t: bytes=%d, want %d", probe, got, len("local\n"))
 		}
 	}

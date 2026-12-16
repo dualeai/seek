@@ -2,21 +2,29 @@
 
 package main
 
-// Seek scores vectors with the exact batched dot products of NumKong, the
-// kernel library that USearch uses. These kernels use the SIMD instructions of
-// the host CPU, so they are several times faster than scalar Go code. The dot
-// products of the fine MaxSim use binary16 vectors. The dot products of the
-// final model MaxSim use float32 vectors. Seek does not use NumKong's own
-// MaxSim kernel. Its int8 screen selects the best centroid of a token
-// approximately, and on close centroids it selects a worse one. That score is
-// too low, and a row near the radius can be lost.
+// Seek scores vectors with the exact batched dot products of NumKong. These
+// kernels use the SIMD instructions of the host CPU, so they are several times
+// faster than scalar Go code. The dot products of the fine MaxSim use binary16
+// vectors. The dot products of the final model MaxSim and of the centroid
+// selection (selectCentroids) use float32 vectors.
 //
-// Seek loads the NumKong release library at run time, as it loads USearch.
-// The maintainer asset workflow packages the library of each target. Seek
-// installs it in the cache and opens it with dlopen. The release library
-// contains the kernels of many CPU families and reads the CPU features itself.
-// Seek asks it for the kernels of one family at a time
-// (nk_find_kernel_punned), and it uses only these families:
+// Seek does not use NumKong's own MaxSim kernel. Its int8 screen selects the
+// best centroid of a token approximately, and on close centroids it selects a
+// worse one. That score is too low, and a row near the radius can be lost. The
+// kernel also scores one query against one document in each call, and a search
+// scores up to millions of rows. So Seek packs the query once and gets the
+// binary16 dot products of a block of rows in one NumKong call. Its C helper
+// reduces them to MaxSim sums (seek_nk_fine_maxsim_f16).
+// TODO(https://github.com/ashvardanian/NumKong/issues/419): use NumKong's
+// MaxSim of one query against many documents, with exact dot products and a
+// score bound, once a release has it. Then remove the reduction of the helper.
+//
+// Seek loads the NumKong release library at run time. The maintainer asset
+// workflow packages the library of each target. Seek installs it in the cache
+// and opens it with dlopen. The release library contains the kernels of many
+// CPU families and reads the CPU features itself. Seek asks it for the kernels
+// of one family at a time (nk_find_kernel_punned), and it uses only these
+// families:
 //
 //   - serial, on every CPU;
 //   - neon and neonfhm on arm64;
@@ -372,15 +380,25 @@ func semanticNumKongBackendName(backend int) string {
 	return C.GoString(C.seek_nk_backend_name(C.int(backend)))
 }
 
-// semanticNumKongAssetKey is the digest of the bundled library.
-func semanticNumKongAssetKey() string {
-	return semanticRuntimeAssetKey(semanticNumKongCompressedRuntime)
-}
+// semanticNumKongAssetKey is the digest of the bundled library (contentKey),
+// computed once per process.
+var semanticNumKongAssetKey = sync.OnceValue(func() string {
+	return contentKey(semanticNumKongCompressedRuntime)
+})
 
-// extractSemanticNumKongRuntime installs the bundled NumKong library in the
-// cache, as extractSemanticUSearchRuntime installs USearch.
+// extractSemanticNumKongRuntime installs the bundled NumKong library in its
+// cache folder (semanticRuntimeDir, installPrivateAsset) and returns its path.
 func extractSemanticNumKongRuntime() (string, error) {
-	return installSemanticRuntime("NumKong", semanticNumKongCompressedRuntime, semanticNumKongRuntimeFileName)
+	cacheRoot, err := seekUserCacheRoot()
+	if err != nil {
+		return "", err
+	}
+	path, err := installPrivateAsset(semanticRuntimeDir(cacheRoot, semanticNumKongDir, semanticNumKongAssetKey()),
+		semanticNumKongRuntimeFileName, semanticNumKongCompressedRuntime)
+	if err != nil {
+		return "", fmt.Errorf("load NumKong runtime: %w", err)
+	}
+	return path, nil
 }
 
 // semanticNumKongPack holds query tokens in the layout of one kernel family.
@@ -395,14 +413,11 @@ func (pack *semanticNumKongPack) pointer() unsafe.Pointer {
 	return unsafe.Pointer(&pack.words[0])
 }
 
-func newSemanticNumKongPack(backend, tokens int, bytes C.size_t) semanticNumKongPack {
-	return semanticNumKongPack{backend: backend, tokens: tokens, words: make([]uint64, (int(bytes)+7)/8)}
-}
-
 // packSemanticF16Query packs binary16 query tokens of 48 components each for
 // a loaded backend. query must hold at least one token.
 func packSemanticF16Query(backend int, query []semanticF16Vector) semanticNumKongPack {
-	pack := newSemanticNumKongPack(backend, len(query), C.seek_nk_f16_query_bytes(C.int(backend), C.size_t(len(query))))
+	bytes := C.seek_nk_f16_query_bytes(C.int(backend), C.size_t(len(query)))
+	pack := semanticNumKongPack{backend: backend, tokens: len(query), words: make([]uint64, (int(bytes)+7)/8)}
 	C.seek_nk_f16_query_pack(
 		C.int(backend),
 		(*C.uint16_t)(unsafe.Pointer(&query[0][0])),
@@ -412,13 +427,17 @@ func packSemanticF16Query(backend int, query []semanticF16Vector) semanticNumKon
 	return pack
 }
 
-// packSemanticF32Query packs float32 query tokens of 48 components each for a
-// loaded backend. query must hold at least one token.
-func packSemanticF32Query(backend int, query []float32) semanticNumKongPack {
-	tokens := len(query) / semanticEmbeddingDimensions
-	pack := newSemanticNumKongPack(backend, tokens, C.seek_nk_f32_query_bytes(C.int(backend), C.size_t(tokens)))
-	C.seek_nk_f32_query_pack(C.int(backend), (*C.float)(unsafe.Pointer(&query[0])), C.size_t(tokens), pack.pointer())
-	return pack
+// packF32Tokens packs tokens as the query side of the float32 dots kernel of
+// a loaded backend. tokens must hold at least one token. It reuses the buffer
+// of pack when that is large enough: the centroid selection packs the tokens
+// of each row into one buffer.
+func (pack *semanticNumKongPack) packF32Tokens(backend int, tokens []semanticVector) {
+	words := (int(C.seek_nk_f32_query_bytes(C.int(backend), C.size_t(len(tokens)))) + 7) / 8
+	if cap(pack.words) < words {
+		pack.words = make([]uint64, words)
+	}
+	pack.backend, pack.tokens, pack.words = backend, len(tokens), pack.words[:words]
+	C.seek_nk_f32_query_pack(C.int(backend), (*C.float)(unsafe.Pointer(&tokens[0][0])), C.size_t(len(tokens)), pack.pointer())
 }
 
 // semanticFineScratch holds the buffers of one worker. They hold the dot

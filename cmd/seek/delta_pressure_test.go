@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"testing/synctest"
 )
@@ -16,18 +17,19 @@ import (
 // (indexer.go) and changedFolderDocumentsFromManifest (folder_indexer.go)
 // return errDeltaPayloadExceedsWindow, and the caller builds in full.
 //
-// The test indexes 12 documents of 512 KiB with an 8 MiB budget. It checks
-// that the delta completes, that the semaphore has its full budget after
-// Finish, and that no goroutine leaks.
+// The test indexes 12 documents of 64 KiB with a 1 MiB budget, in shards of
+// three documents. It checks that the delta completes, that the semaphore has
+// its full budget after Finish, and that no goroutine leaks.
 func TestIndexDeltaDocuments_LargeBatchHoldsBudget(t *testing.T) {
 	requireTools(t)
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 8 * 1024 * 1024
+	const testBudget int64 = 1024 * 1024
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
 	defer goroutineLeakGuard(t)()
+	swapForTest(t, &shardMax, 192*1024)
 
 	indexDir := t.TempDir()
 	source := t.TempDir()
@@ -42,10 +44,10 @@ func TestIndexDeltaDocuments_LargeBatchHoldsBudget(t *testing.T) {
 		}
 	}
 
-	// The 12 documents of 512 KiB hold 6 MiB, below the 8 MiB budget, so each
+	// The 12 documents of 64 KiB hold 768 KiB, below the 1 MiB budget, so each
 	// Acquire of makeFileContent returns at once.
 	const docCount = 12
-	const docSize int64 = 512 * 1024
+	const docSize int64 = 64 * 1024
 	docs := make([]fileContent, docCount)
 	changed := make([]string, docCount)
 	payload := bytes.Repeat([]byte("a"), int(docSize))
@@ -55,7 +57,7 @@ func TestIndexDeltaDocuments_LargeBatchHoldsBudget(t *testing.T) {
 		changed[i] = name
 	}
 
-	if _, err := indexDeltaDocuments(indexDir, "delta_large_repo", source, docs, indexParallelism(), changed); err != nil {
+	if _, err := indexDeltaDocuments(indexDir, "delta_large_repo", source, docs, runtime.GOMAXPROCS(0), changed); err != nil {
 		t.Fatalf("indexDeltaDocuments: %v", err)
 	}
 	if got := availableWeight(readSemaphore); got != testBudget {
@@ -74,10 +76,12 @@ func TestIndexDeltaDocuments_BlocksConcurrentReader(t *testing.T) {
 	testReadSemMu.Lock()
 	defer testReadSemMu.Unlock()
 
-	const testBudget int64 = 4 * 1024 * 1024 // 4 MiB
+	const testBudget int64 = 256 * 1024
 	restore := swapReadSemaphoreForTest(testBudget)
 	defer restore()
 	defer goroutineLeakGuard(t)()
+	// Each document then fills a shard of its own.
+	swapForTest(t, &shardMax, 64*1024)
 
 	synctest.Test(t, func(t *testing.T) {
 		indexDir := t.TempDir()
@@ -94,9 +98,9 @@ func TestIndexDeltaDocuments_BlocksConcurrentReader(t *testing.T) {
 		}
 		seedShards := repositoryShardCount(indexDir, "delta_pressure_repo")
 
-		// Three documents of 1 MiB take 3 MiB of the 4 MiB budget.
+		// Three documents of 64 KiB take 192 KiB of the 256 KiB budget.
 		const docCount = 3
-		const docSize int64 = 1 * 1024 * 1024
+		const docSize int64 = 64 * 1024
 		docs := make([]fileContent, docCount)
 		changed := make([]string, docCount)
 		payload := bytes.Repeat([]byte("a"), int(docSize))
@@ -106,23 +110,23 @@ func TestIndexDeltaDocuments_BlocksConcurrentReader(t *testing.T) {
 			changed[i] = name
 		}
 
-		// The Acquire of 2 MiB waits, because 1 MiB remains.
+		// The Acquire of 128 KiB waits, because 64 KiB remain.
 		shardsAtAcquire := make(chan int, 1)
 		go func() {
-			if err := readSemaphore.Acquire(t.Context(), 2*1024*1024); err != nil {
+			if err := readSemaphore.Acquire(t.Context(), 2*docSize); err != nil {
 				t.Errorf("concurrent Acquire: %v", err)
 				shardsAtAcquire <- seedShards
 				return
 			}
 			shards := repositoryShardCount(indexDir, "delta_pressure_repo")
-			readSemaphore.Release(2 * 1024 * 1024)
+			readSemaphore.Release(2 * docSize)
 			shardsAtAcquire <- shards
 		}()
 		// In the bubble, synctest.Wait returns when the Acquire waits in the
 		// semaphore queue.
 		synctest.Wait()
 
-		if _, err := indexDeltaDocuments(indexDir, "delta_pressure_repo", source, docs, indexParallelism(), changed); err != nil {
+		if _, err := indexDeltaDocuments(indexDir, "delta_pressure_repo", source, docs, runtime.GOMAXPROCS(0), changed); err != nil {
 			t.Fatalf("indexDeltaDocuments: %v", err)
 		}
 		if shards := <-shardsAtAcquire; shards <= seedShards {
@@ -161,7 +165,7 @@ func TestIndexDeltaDocuments_ReleasesOnBuilderError(t *testing.T) {
 				makeFileContent(t, "ctrl1.go", []byte("package x\n")),
 				makeFileContent(t, "ctrl2.go", []byte("package y\n")),
 			}
-			opened, err := indexDeltaDocuments(tc.indexDir, tc.repoName, t.TempDir(), docs, indexParallelism(), []string{"ctrl1.go", "ctrl2.go"})
+			opened, err := indexDeltaDocuments(tc.indexDir, tc.repoName, t.TempDir(), docs, runtime.GOMAXPROCS(0), []string{"ctrl1.go", "ctrl2.go"})
 			if err == nil || opened != tc.wantOpened {
 				t.Fatalf("indexDeltaDocuments opened=%t error=%v, want opened=%t and an error", opened, err, tc.wantOpened)
 			}

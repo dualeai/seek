@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,24 +36,36 @@ func benchmarkRefreshGit(ctx context.Context, paths gitPaths, plan node) error {
 // --- Microbenchmarks of search-time functions ---
 // These cover functions that run on each search.
 
-func BenchmarkComputeStateHash_Small(b *testing.B) {
+// BenchmarkGitCorpusStateHash_Small times the state hash of a Git node
+// (gitCorpusStateHash) for a clean repository: two path identities and the
+// git status.
+func BenchmarkGitCorpusStateHash_Small(b *testing.B) {
+	dir := b.TempDir()
+	paths := gitPaths{RepoDir: dir, CommonDir: dir}
 	// A clean repository: the two header records only, about 70 bytes.
 	input := "# branch.oid abc123def456789012345678901234567890\x00# branch.head main\x00"
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		computeStateHash(input)
+		gitCorpusStateHash(paths, repoState{RawOutput: input})
 	}
 }
 
-func BenchmarkComputeStateHash_Dirty(b *testing.B) {
+// BenchmarkGitCorpusStateHash_Dirty times gitCorpusStateHash over the git
+// status of 50 dirty files. The state lists no file (Files is nil), so the
+// hash stats only RepoDir and CommonDir, here one folder. The _10Files,
+// _50Files, and _DeletedFiles benchmarks of RepoStateFingerprint time the stats
+// of listed files.
+func BenchmarkGitCorpusStateHash_Dirty(b *testing.B) {
+	dir := b.TempDir()
+	paths := gitPaths{RepoDir: dir, CommonDir: dir}
 	// A repository with 50 dirty files and their stat fields: about 5 KB.
 	var sb strings.Builder
 	sb.WriteString("# branch.oid abc123def456789012345678901234567890\x00# branch.head main\x00")
 	for i := range 50 {
 		fmt.Fprintf(&sb, "1 .M N... 100644 100644 100644 abc123 def456 src/pkg%d/file%d.go\x00", i, i)
 	}
-	// The stat fields of each dirty file, as repoStateFingerprint appends
+	// The stat fields of each dirty file, as the fingerprint once appended
 	// them, with fewer fields.
 	for i := range 50 {
 		fmt.Fprintf(&sb, "\x00src/pkg%d/file%d.go\x001709312345678901234\x0012345\x00", i, i)
@@ -61,7 +74,7 @@ func BenchmarkComputeStateHash_Dirty(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
-		computeStateHash(input)
+		gitCorpusStateHash(paths, repoState{RawOutput: input})
 	}
 }
 
@@ -110,7 +123,7 @@ func BenchmarkRepoStateFingerprint_NoFiles(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint("/tmp/fake", state)
+		repoStateHash("/tmp/fake", state)
 	}
 }
 
@@ -131,7 +144,7 @@ func BenchmarkRepoStateFingerprint_10Files(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint(dir, state)
+		repoStateHash(dir, state)
 	}
 }
 
@@ -156,7 +169,7 @@ func BenchmarkRepoStateFingerprint_50Files(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint(dir, state)
+		repoStateHash(dir, state)
 	}
 }
 
@@ -170,7 +183,7 @@ func BenchmarkRepoStateFingerprint_DeletedFiles(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		repoStateFingerprint("/tmp/nonexistent", state)
+		repoStateHash("/tmp/nonexistent", state)
 	}
 }
 
@@ -1057,17 +1070,17 @@ func BenchmarkMultiCorpus_WarmSearchAndFormat(b *testing.B) {
 			b.Fatal("multi corpus fixture should not be empty")
 		}
 	}
-	userQ, err := parseSearchQuery("multi_corpus_marker")
+	qp, err := planQuery("multi_corpus_marker", lexicalOnlySearch)
 	if err != nil {
 		b.Fatalf("parse query: %v", err)
 	}
 
 	for b.Loop() {
-		resultsA, _, err := prepareAndSearchCorpus(ctx, planA, userQ, defaultSearchConfig())
+		resultsA, _, err := prepareAndSearchCorpus(ctx, planA, qp, defaultSearchConfig())
 		if err != nil {
 			b.Fatalf("search corpus A: %v", err)
 		}
-		resultsB, _, err := prepareAndSearchCorpus(ctx, planB, userQ, defaultSearchConfig())
+		resultsB, _, err := prepareAndSearchCorpus(ctx, planB, qp, defaultSearchConfig())
 		if err != nil {
 			b.Fatalf("search corpus B: %v", err)
 		}
@@ -1176,7 +1189,7 @@ func BenchmarkChangedFolderDocumentsFromManifest_1000Files_1Changed(b *testing.B
 
 	b.ReportAllocs()
 	for b.Loop() {
-		changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(selected, manifest, indexWindowBytes)
+		changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindowBytes)
 		if len(changedDocs) != 1 || len(changedPaths) != 1 {
 			b.Fatalf("changed docs=%d paths=%d, want 1 each", len(changedDocs), len(changedPaths))
 		}
@@ -1310,7 +1323,7 @@ func BenchmarkFolderCorpus_DirtyReindexPhases_1File(b *testing.B) {
 	if err != nil {
 		b.Fatalf("folder state: %v", err)
 	}
-	changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(selected, manifest, indexWindowBytes)
+	changedDocs, changedPaths, _ := changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindowBytes)
 	if len(changedDocs) != 1 || len(changedPaths) != 1 {
 		b.Fatalf("changed docs=%d paths=%d, want 1 each", len(changedDocs), len(changedPaths))
 	}
@@ -1345,7 +1358,7 @@ func BenchmarkFolderCorpus_DirtyReindexPhases_1File(b *testing.B) {
 	b.Run("changedDocumentsFromManifest", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			docs, paths, _ := changedFolderDocumentsFromManifest(selected, manifest, indexWindowBytes)
+			docs, paths, _ := changedFolderDocumentsFromManifest(ctx, selected, manifest, indexWindowBytes)
 			if len(docs) != 1 || len(paths) != 1 {
 				b.Fatalf("changed docs=%d paths=%d, want 1 each", len(docs), len(paths))
 			}
@@ -1364,7 +1377,7 @@ func BenchmarkFolderCorpus_DirtyReindexPhases_1File(b *testing.B) {
 			}
 			copyBenchmarkIndexFiles(b, templatePaths, indexDir)
 			b.StartTimer()
-			if _, err := indexDeltaDocuments(indexDir, repoName, plan.root, changedDocs, indexParallelism(), changedPaths); err != nil {
+			if _, err := indexDeltaDocuments(indexDir, repoName, plan.root, changedDocs, runtime.GOMAXPROCS(0), changedPaths); err != nil {
 				b.Fatalf("index delta documents with base shard: %v", err)
 			}
 			b.StopTimer()
@@ -1778,7 +1791,7 @@ func BenchmarkLargeRepo_Phases(b *testing.B) {
 
 	b.Run("postVerify_restat", func(b *testing.B) {
 		// A check with no git status: gitCorpusStateHash reads the same
-		// state, and repoStateFingerprint calls Lstat on each dirty file
+		// state, and addRepoState calls Lstat on each dirty file
 		// again.
 		if err := os.WriteFile(target, append(original, []byte("\n// dirty_for_restat\n")...), 0o644); err != nil {
 			b.Fatal(err)
@@ -1830,7 +1843,7 @@ func BenchmarkLargeRepo_Phases(b *testing.B) {
 
 	// It times the read lock that each node search takes and releases: a
 	// node read that loads no shard.
-	b.Run("acquireSearchLock_uncontended", func(b *testing.B) {
+	b.Run("corpusLockRead_uncontended", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			read, _, err := openNodeRead(ctx, plan, nil)
@@ -2102,8 +2115,8 @@ func BenchmarkSearchTombstoneCost(b *testing.B) {
 //   - the dry-run table: reportGCPlan with one real corpus and seeded ones.
 //
 // On CodSpeed they show the loss of these fast paths:
-//   - the throttle gate runs before MkdirAll and isOnNFS, so the warm path
-//     makes one system call, not three;
+//   - the throttle gate runs before MkdirAll and the network check
+//     (cacheOnNetworkFS), so the warm path makes one system call, not three;
 //   - touchStamp and touchUsed try Chtimes first;
 //   - pickDisplayShard matches a name prefix (isUncommittedShard), not a
 //     substring.
@@ -2299,8 +2312,9 @@ func BenchmarkGC_DryRun_Render_N20(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	// A dry run records no size (runGCCommandCmd).
-	evict, err := planCorpusEviction(root, entries, false, nil, false)
+	// A dry run plans in the mode of the GC and records no size
+	// (runGCCommandCmd).
+	evict, _, err := planCorpusEviction(root, entries, evictionPlan{mode: gcEvictionMode(false)})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -2584,12 +2598,11 @@ func mustRunBenchmarkSearch(b *testing.B, query string, operands []string) {
 	}
 }
 
-// benchmarkNodeModel is the test model with one vector per file, so USearch's
-// graph has distinct points: equal vectors give a degenerate graph that finds
-// nothing. It runs no inference, so a benchmark with it times Seek's stages;
-// BenchmarkCLIProcess times a warm description search with the bundled model.
-// The files whose path starts with pkg/f00s lie near the query, and the
-// others lie far from it. The model accepts every document that it scores.
+// benchmarkNodeModel is the test model with one vector per file. It runs no
+// inference, so a benchmark with it times Seek's stages; BenchmarkCLIProcess
+// times a warm description search with the bundled model. The files whose
+// path starts with pkg/f00s lie near the query, and the others lie far from
+// it. The model accepts every document that it scores.
 func benchmarkNodeModel(context.Context) (semanticModel, error) {
 	return &hybridTestScorer{mode: payloadAccept, vectorForUnit: func(unit semanticUnit) semanticVector {
 		var vector semanticVector
@@ -2611,15 +2624,15 @@ func benchmarkNodeModel(context.Context) (semanticModel, error) {
 // full stage. It takes no build lock or publish lock, so it times that part
 // alone.
 func indexUncommittedForBench(ctx context.Context, repoDir string, store corpusStore, state repoState, cachedState, preState string) error {
-	// The bench does not write the family manifest (.family-v1) between
+	// The bench does not write the family manifest (.family) between
 	// rounds, and no other process changes the family, so it passes
 	// familyIntact as true.
-	delta, stage, prebuildErr, err := prepareUncommitted(ctx, repoDir, store, cachedState, true, state, indexParallelism())
+	delta, stage, prebuildErr, err := prepareUncommitted(ctx, repoDir, store, cachedState, true, state, runtime.GOMAXPROCS(0))
 	if err := errors.Join(prebuildErr, err); err != nil {
 		return err
 	}
 	if stage != nil {
 		defer stage.discard()
 	}
-	return indexUncommitted(ctx, repoDir, store, state, preState, indexParallelism(), stage, delta)
+	return indexUncommitted(ctx, repoDir, store, state, preState, runtime.GOMAXPROCS(0), stage, delta)
 }

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"sync"
 	"testing"
 )
 
@@ -34,7 +33,7 @@ func TestEnsureFolderCorpusFresh_WarmCallRemainsSearchable(t *testing.T) {
 	}
 	// With every build slot held, only the warm return before the slot can
 	// answer.
-	release := holdEveryBuildSlot(t)
+	release := holdGate(t, buildSlot)
 	state, err := ensureFolderCorpusFresh(ctx, plan)
 	release()
 	if err != nil {
@@ -43,20 +42,6 @@ func TestEnsureFolderCorpusFresh_WarmCallRemainsSearchable(t *testing.T) {
 	if state != corpusSearchable {
 		t.Fatalf("warm call state = %v, want corpusSearchable", state)
 	}
-}
-
-// holdEveryBuildSlot takes all of buildWindowBytes from buildWindows, so a
-// build waits for a slot; release frees it. A slot that another test kept
-// makes it wait until the go test timeout, which prints each goroutine.
-func holdEveryBuildSlot(t *testing.T) (release func()) {
-	t.Helper()
-	if err := buildWindows.Acquire(t.Context(), buildWindowBytes); err != nil {
-		t.Fatal(err)
-	}
-	var once sync.Once
-	release = func() { once.Do(func() { buildWindows.Release(buildWindowBytes) }) }
-	t.Cleanup(release)
-	return release
 }
 
 // TestFolderCorpusState_HighFanout_NoStallNoDrop checks that the parallel
@@ -174,7 +159,7 @@ func TestEnsureFolderCorpusFresh_ColdThenWarm_SearchableBoth(t *testing.T) {
 	}
 	// With every build slot held, only the warm return before the slot can
 	// answer.
-	release := holdEveryBuildSlot(t)
+	release := holdGate(t, buildSlot)
 	warm, err := ensureFolderCorpusFresh(ctx, plan)
 	release()
 	if err != nil {
@@ -192,7 +177,7 @@ func TestEnsureFolderCorpusFresh_ColdThenWarm_SearchableBoth(t *testing.T) {
 // print it. The warm search embeds no unit and prints what the cold search
 // printed, b.go included. A search that waits for a slot never ends. Then go
 // test -timeout stops the process with a dump of each goroutine, which shows
-// the wait in acquireBuildSlot. The process ends there, so no later test
+// the slot wait in lockBuild. The process ends there, so no later test
 // shares os.Stdout with the waiting search.
 func TestWarmFolderVectorSearchTakesNoBuildSlot(t *testing.T) {
 	requireTools(t)
@@ -211,7 +196,7 @@ func TestWarmFolderVectorSearchTakesNoBuildSlot(t *testing.T) {
 		t.Fatalf("the cold search embedded %d calls and printed %v, want b.go from the vectors:\n%s",
 			embeds, headerPaths(cold), cold)
 	}
-	release := holdEveryBuildSlot(t)
+	release := holdGate(t, buildSlot)
 	warm, err := seekWith(t, model, "alpha beta", folder)
 	release()
 	if err != nil {

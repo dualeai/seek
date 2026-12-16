@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
@@ -564,53 +566,125 @@ func stripRune(r rune) bool {
 // also needs a removal goes through the rune path, where invalid bytes decode
 // to U+FFFD.
 //
-// The check decodes the bytes in place. A range over string(b) copies the
-// bytes first, on the heap past 32 bytes, and all the output goes through
-// here.
+// All the output goes through the check for a removal. The check reads 8
+// bytes at a time, in place, with no copy. It skips a word that plainWord or
+// quietWord accepts. A word with no byte of 0x80 or more that plainWord
+// rejects holds a control code, so quietWord does not run for it. The check
+// reads the bytes of another word, and of the tail, one at a time. It steps
+// over each byte that keptByte marks.
+//
+// Each removed rune of 0x80 or more starts with 0xC2, 0xD8, or 0xE2, and no
+// rune holds one of these bytes after its first byte. At such a byte, the
+// check builds the rune from its continuation bytes, with no decode.
+// stripRune checks the rune, and the check steps over it. Without its
+// continuation bytes, the byte decodes to U+FFFD, which stripRune keeps.
+//
+// These times are CPU time from an 18-core Mac at load 24 to 40 (benchstat,
+// n=12). Against a rune check of each byte, a call took 67% to 81% less on
+// lines of Go source, CJK, Cyrillic, or emoji text (p<0.001). On lines with
+// many box-drawing characters, typographic quotes and dashes, or no-break
+// spaces, it took 24% to 43% less (p<0.001). On a tab-indented line of 3
+// bytes, it took 8% less (p=0.003). The plain format of 20 files of such lines
+// took 6% to 12% less on 5 of 8 kinds (p<=0.028). On the other 3 kinds, the
+// run showed no change at this noise (±5% to ±14%). In wall time, the run
+// showed no change on any of the 8 kinds at this noise (±16% to ±41%). With
+// the check in a function of its own, the line of 3 bytes took 14% more time
+// (p<0.001, n=12, load 35 to 39).
 func writeSanitized(sb corpusFormatWriter, b []byte) {
-	clean := true
+	const highs = 0x8080808080808080
 	for index := 0; index < len(b); {
-		r, size := rune(b[index]), 1
-		if r >= utf8.RuneSelf {
-			r, size = utf8.DecodeRune(b[index:])
+		if index+8 <= len(b) {
+			if word := binary.LittleEndian.Uint64(b[index:]); plainWord(word) || word&highs != 0 && quietWord(word) {
+				index += 8
+				continue
+			}
 		}
-		if stripRune(r) {
-			clean = false
-			break
+		for end := min(index+8, len(b)); index < end; index++ {
+			switch c := b[index]; {
+			case keptByte[c]:
+			case c < utf8.RuneSelf:
+				writeStripped(sb, b)
+				return
+			case c != 0xe2:
+				// 0xC2 or 0xD8 starts a rune of 2 bytes.
+				if index+1 < len(b) && b[index+1]&0xc0 == 0x80 {
+					if stripRune(rune(c&0x1f)<<6 | rune(b[index+1]&0x3f)) {
+						writeStripped(sb, b)
+						return
+					}
+					index++
+				}
+			case index+2 < len(b) && b[index+1]&0xc0 == 0x80 && b[index+2]&0xc0 == 0x80:
+				// 0xE2 starts a rune of 3 bytes, from U+2000 to U+2FFF.
+				if stripRune(0x2000 | rune(b[index+1]&0x3f)<<6 | rune(b[index+2]&0x3f)) {
+					writeStripped(sb, b)
+					return
+				}
+				index += 2
+			}
 		}
-		index += size
 	}
-	if clean {
-		sb.writeBytes(b)
-		return
-	}
+	sb.writeBytes(b)
+}
+
+// writeStripped is the rune path of writeSanitized. It writes each rune of b
+// that stripRune keeps.
+func writeStripped(sb corpusFormatWriter, b []byte) {
 	for _, r := range string(b) {
-		if stripRune(r) {
-			continue
+		if !stripRune(r) {
+			sb.writeRune(r)
 		}
-		sb.writeRune(r)
 	}
 }
 
-// writeSanitizedString is writeSanitized for a string.
+// keptByte marks the bytes that the check of writeSanitized steps over. They
+// are printable ASCII, tab, and each byte of 0x80 or more except 0xC2, 0xD8,
+// and 0xE2. The check alone, with this table, took 7% to 13% less CPU time
+// than with the same test as a condition. That held on 4 of 13 kinds of line,
+// with box-drawing, CJK, emoji, and no-break space text (p<=0.005). On a line
+// of 3 bytes, it took 6% more (p=0.022). On the other 8 kinds, the run showed
+// no change at this noise (±4% to ±9%). The runs were on an 18-core Mac at
+// load 28 to 33 (benchstat, n=20).
+var keptByte = func() (kept [256]bool) {
+	for c := range kept {
+		kept[c] = c >= 0x20 && c < 0x7f || c == '\t' || c >= utf8.RuneSelf && c != 0xc2 && c != 0xd8 && c != 0xe2
+	}
+	return kept
+}()
+
+// plainWord reports whether each byte of word is printable ASCII, from 0x20 to
+// 0x7e. A byte gets its high bit set when it is 0x80 or more, below 0x20, or
+// DEL. A borrow reaches only the bytes above such a byte, so the answer stays
+// exact.
+func plainWord(word uint64) bool {
+	const ones, highs = 0x0101010101010101, 0x8080808080808080
+	del := word ^ 0x7f*ones
+	return (word|(word-0x20*ones)&^word|(del-ones)&^del)&highs == 0
+}
+
+// quietWord reports whether word holds no byte below 0x20, no DEL, and no
+// 0xC2, 0xD8, or 0xE2 byte. It accepts most words of CJK, Cyrillic and
+// Greek text. Arabic letters start with 0xD8 to 0xDB, so a word with 0xD8
+// takes the byte loop.
+// Each test stays exact, as in plainWord. The compiler inlines it: its cost of
+// 78 is within the inline budget of 80. With a call for each word, the check
+// of writeSanitized took about a third more time (n=8, two runs, load 27 to
+// 35).
+func quietWord(word uint64) bool {
+	const ones, highs = 0x0101010101010101, 0x8080808080808080
+	zero := func(v uint64) uint64 { return (v - ones) &^ v }
+	return ((word-0x20*ones)&^word|zero(word^0x7f*ones)|zero(word^0xc2*ones)|zero(word^0xd8*ones)|zero(word^0xe2*ones))&highs == 0
+}
+
+// writeSanitizedString is writeSanitized for a string. It gives writeSanitized
+// a view of the bytes of text, with no copy. writeSanitized and the writer
+// only read them. Against a rune check of each byte, a call took 11% to 76%
+// less time on paths and names of 7 to 70 bytes (p<=0.008). On a string of 2
+// bytes, and on one with a control code, the run showed no change at this
+// noise (±6% to ±21%). The times are wall time from an 18-core Mac at load 11
+// to 33 (benchstat, n=28).
 func writeSanitizedString(sb corpusFormatWriter, text string) {
-	clean := true
-	for _, char := range text {
-		if stripRune(char) {
-			clean = false
-			break
-		}
-	}
-	if clean {
-		sb.writeString(text)
-		return
-	}
-	for _, char := range text {
-		if stripRune(char) {
-			continue
-		}
-		sb.writeRune(char)
-	}
+	writeSanitized(sb, unsafe.Slice(unsafe.StringData(text), len(text)))
 }
 
 // containsVisible reports whether b has a rune that stripRune keeps. It

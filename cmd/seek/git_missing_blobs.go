@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,8 +19,8 @@ import (
 // when the store changed. On a Kubernetes checkout, a check of 31,250 missing
 // blobs takes about 1 s, and the fingerprint less than 10 ms.
 const (
-	lexicalMissingBlobsFile  = ".git-missing-lexical-v1"
-	semanticMissingBlobsFile = ".git-missing-semantic-v1"
+	lexicalMissingBlobsFile  = ".git-missing-lexical"
+	semanticMissingBlobsFile = ".git-missing-semantic"
 	missingBlobsVersion      = "v1"
 	// unknownObjectStore never equals a fingerprint, so each search checks a
 	// record that has it. Such records are a damaged record, a store that Seek
@@ -141,29 +139,28 @@ func gitObjectStoreFingerprint(ctx context.Context, repoDir string) (string, err
 // mtime of each fan-out directory (a new loose object). It is also the name,
 // size, and mtime of each pack file.
 func objectDirectoryFingerprint(dir string) (string, error) {
-	hash := sha256.New()
 	info, err := os.Stat(dir)
 	if err != nil {
 		return "", err
 	}
-	_, _ = fmt.Fprintf(hash, "%d\n", info.ModTime().UnixNano())
 	packs, err := os.ReadDir(filepath.Join(dir, "pack"))
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
+	k := newCacheKey("seek-git-object-store-v2").addUint(uint64(info.ModTime().UnixNano()), uint64(len(packs)))
 	for _, pack := range packs {
 		info, err := pack.Info()
 		if err != nil {
 			return "", err
 		}
-		_, _ = fmt.Fprintf(hash, "%s %d %d\n", pack.Name(), info.Size(), info.ModTime().UnixNano())
+		k.add(pack.Name()).addUint(uint64(info.Size()), uint64(info.ModTime().UnixNano()))
 	}
 	for fanOut := range 256 {
 		if info, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%02x", fanOut))); err == nil {
-			_, _ = fmt.Fprintf(hash, "%02x %d\n", fanOut, info.ModTime().UnixNano())
+			k.addUint(uint64(fanOut), uint64(info.ModTime().UnixNano()))
 		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)[:12]), nil
+	return k.hex(12), nil
 }
 
 // buildObjectStoreFingerprint returns the fingerprint that a build records. It
@@ -279,7 +276,7 @@ func recheckMissingBlobs(
 			if err := writeMissingBlobRecord(cacheDir, name, record); err != nil {
 				// The next search checks again; the result is correct, only
 				// slower.
-				slog.Debug("Failed to refresh a missing-blob record", "file", name, "error", err)
+				slog.Debug("Failed to refresh a missing-blob record", "path", name, "error", err)
 			}
 		}
 	}
@@ -331,8 +328,7 @@ func presentGitBlobs(ctx context.Context, repoDir string, oids []gitObjectID) (m
 			}
 		}
 	}
-	batch.missing = 0
-	return present, batch.close()
+	return present, batch.closeQuietly()
 }
 
 // missingBlobsOf returns the files of infos that the read found missing.

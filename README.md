@@ -189,20 +189,21 @@ and replacement output.
 
 Seek stores its indexes in the user cache, never in the searched folders:
 `~/Library/Caches/seek` on macOS, `${XDG_CACHE_HOME:-$HOME/.cache}/seek` on
-Linux. Set `SEEK_CACHE_DIR` to use another folder.
+Linux. Set `SEEK_CACHE_DIR` to use another folder. Seek owns the `corpora`,
+`reranker`, and `semantic` folders there.
 
 The index cache has one budget: 10% of the cache volume, or less, so that 5% of
 the volume stays free. Set `SEEK_CACHE_BUDGET` (for example
 `20G`) to change it. A search that does not fit stops with exit code 2. After
 a search, Seek removes the least recently used indexes until the cache fits.
-Unused compiled model files and the runtimes of other Seek versions go after 14
-days. Cleanup runs at most once per `SEEK_GC_INTERVAL` (default `24h`), and
+Cleanup also deletes the files in those folders that this version of Seek does
+not use. Cleanup runs at most once per `SEEK_GC_INTERVAL` (default `24h`), and
 never on a network filesystem.
 
 ```sh
 seek gc --dry-run --sort=size   # show the plan, largest indexes first
 seek gc --force                 # clean up now
-seek gc --all                   # delete everything that no search uses
+seek gc --all                   # delete every index that no search uses
 ```
 
 Seek has no file-count or size limit. A file that it cannot index by content
@@ -216,6 +217,7 @@ count of such files, other than those under three bytes, that could also match.
 |-----------|--------------|
 | The index is current | All searches run at the same time |
 | Another search updates the index | Searches use the last complete index, can miss its newest changes, and find text matches only |
+| Another search builds the vectors of a folder whose text index is current | Searches of that folder wait for it, then use its vectors |
 | An update fails | Seek warns, uses the last complete index, and finds text matches only |
 | No index yet | The first search builds it; the others wait |
 

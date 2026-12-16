@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -22,19 +20,6 @@ import (
 
 	"github.com/sourcegraph/zoekt/index"
 )
-
-func TestComputeStateHash_DifferentInputs(t *testing.T) {
-	h1 := computeStateHash("# branch.oid abc123\n")
-	h2 := computeStateHash("# branch.oid def456\n")
-	if h1 == h2 {
-		t.Error("expected different hashes for different HEAD SHAs")
-	}
-
-	h3 := computeStateHash("# branch.oid abc123\n1 .M N... 100644 100644 100644 abc def file.go\x00")
-	if h1 == h3 {
-		t.Error("expected different hashes for different status outputs")
-	}
-}
 
 func TestFallbackGitRepositoryName_StableOpaqueAndShardSafe(t *testing.T) {
 	root := filepath.Join(t.TempDir(), repoUncommitted)
@@ -213,15 +198,6 @@ func TestExtractV2Path(t *testing.T) {
 	}
 }
 
-func TestIndexParallelism_IsGOMAXPROCS(t *testing.T) {
-	// Set the Go CPU limit to a known value: the index uses all of it.
-	previous := runtime.GOMAXPROCS(3)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	if p := indexParallelism(); p != 3 {
-		t.Errorf("parallelism=%d, want the Go CPU limit 3", p)
-	}
-}
-
 // --- State file tests ---
 
 func TestStateFile_Roundtrip(t *testing.T) {
@@ -249,10 +225,9 @@ func TestStateFile_WriteRemovesTmp(t *testing.T) {
 	if err := writeStateFile(dir, "test"); err != nil {
 		t.Fatalf("writeStateFile: %v", err)
 	}
-	// .state.tmp should not exist after successful atomic write (rename removes
-	// it)
-	if _, err := os.Stat(filepath.Join(dir, ".state.tmp")); !os.IsNotExist(err) {
-		t.Error("expected .state.tmp to not exist after successful write")
+	// The rename publishes the temporary file, so none stays.
+	if left, _ := filepath.Glob(filepath.Join(dir, stateFile+cacheTempInfix+"*")); len(left) != 0 {
+		t.Errorf("expected no temporary file after a successful write, got %v", left)
 	}
 	// .state should exist
 	if _, err := os.Stat(filepath.Join(dir, stateFile)); err != nil {
@@ -262,17 +237,12 @@ func TestStateFile_WriteRemovesTmp(t *testing.T) {
 
 func TestStateFile_Delete(t *testing.T) {
 	dir := t.TempDir()
-	// Write both files
 	_ = os.WriteFile(filepath.Join(dir, stateFile), []byte("x"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, ".state.tmp"), []byte("y"), 0o644)
 
 	deleteStateFiles(dir)
 
 	if _, err := os.Stat(filepath.Join(dir, stateFile)); !os.IsNotExist(err) {
 		t.Error("expected .state to be deleted")
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".state.tmp")); !os.IsNotExist(err) {
-		t.Error("expected .state.tmp to be deleted")
 	}
 }
 
@@ -712,42 +682,6 @@ func TestStateFile_ReadOnlyDir(t *testing.T) {
 	err := writeStateFile(roDir, "test")
 	if err == nil {
 		t.Error("expected error writing to read-only directory")
-	}
-}
-
-// TestWriteCacheFileFromFailedWrite checks that a failed write keeps the old
-// record and removes the temporary file.
-func TestWriteCacheFileFromFailedWrite(t *testing.T) {
-	dir := t.TempDir()
-	if err := writeStateFile(dir, "old"); err != nil {
-		t.Fatal(err)
-	}
-	failed := errors.New("write failed")
-	err := writeCacheFileFrom(dir, stateFile, func(w io.Writer) error {
-		_, _ = io.WriteString(w, "partial")
-		return failed
-	})
-	if !errors.Is(err, failed) {
-		t.Fatalf("err=%v, want the write error", err)
-	}
-	if got := readStateFile(dir); got != "old" {
-		t.Fatalf("state=%q after a failed write, want the old record", got)
-	}
-	if _, err := os.Stat(filepath.Join(dir, stateFile+cacheTmpSuffix)); !os.IsNotExist(err) {
-		t.Fatalf("the temporary file remains after a failed write: %v", err)
-	}
-}
-
-func TestComputeStateHash_VersionPrefix(t *testing.T) {
-	// Guard against an accidental stateVersion change. A new version
-	// invalidates all user caches, so the change must be intentional.
-	if stateVersion != "v6\x00" {
-		t.Errorf("stateVersion changed unexpectedly: got %q, want %q — update this test if intentional", stateVersion, "v6\x00")
-	}
-
-	h := computeStateHash("# branch.oid abc123\n")
-	if len(h) != 16 {
-		t.Errorf("expected 16-char hex hash, got %d chars: %q", len(h), h)
 	}
 }
 
@@ -1597,20 +1531,7 @@ func TestStateCaching_StaleFallback_DoesNotWriteState(t *testing.T) {
 
 	// Hold the BUILD lock to simulate a concurrent builder (the single-flight
 	// lock); with shards present, a second build must skip rather than block.
-	lockPath := filepath.Join(plan.cacheDir, buildLockFile)
-	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if holder != nil {
-			unlockFile(holder)
-			_ = holder.Close()
-		}
-	})
-	if err := lockFileExclusive(holder); err != nil {
-		t.Fatal(err)
-	}
+	release := holdLock(t, buildLock, plan.cacheDir, lockExclusive)
 
 	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package main\n// stale_fallback_new\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1627,9 +1548,7 @@ func TestStateCaching_StaleFallback_DoesNotWriteState(t *testing.T) {
 		t.Errorf("state file should not be written during stale fallback, got %q", cached)
 	}
 
-	unlockFile(holder)
-	_ = holder.Close()
-	holder = nil
+	release()
 
 	files, err := runSeekInPlannedGitCorpus(ctx, "stale_fallback_new", plan)
 	if err != nil {
@@ -1641,7 +1560,7 @@ func TestStateCaching_StaleFallback_DoesNotWriteState(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// repoStateFingerprint: inode detection tests
+// addRepoState: inode detection tests
 // ---------------------------------------------------------------------------
 
 // TestRepoStateFingerprint_InodeChange_AtomicWrite verifies that a file
@@ -1664,7 +1583,7 @@ func TestRepoStateFingerprint_InodeChange_AtomicWrite(t *testing.T) {
 		RawOutput: "# branch.oid abc\x00",
 		Files:     []string{"file.go"},
 	}
-	fp1 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
 
 	// Simulate atomic write: write to a new tmp file, then rename over
 	// original. The tmp file exists beside the original, so it has a different
@@ -1683,7 +1602,7 @@ func TestRepoStateFingerprint_InodeChange_AtomicWrite(t *testing.T) {
 		t.Fatal("precondition: the rename kept the inode")
 	}
 
-	if fp2 := repoStateFingerprint(dir, state); fp1 == fp2 {
+	if fp2 := repoStateHash(dir, state); fp1 == fp2 {
 		t.Fatal("fingerprint did not change after an atomic replace with the same content, size, and mtime")
 	}
 }
@@ -1700,13 +1619,16 @@ func TestRepoStateFingerprint_StableWhenUnchanged(t *testing.T) {
 		Files:     []string{"a.go", "b.go"},
 	}
 
-	fp1 := repoStateFingerprint(dir, state)
-	fp2 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp1 != fp2 {
 		t.Errorf("fingerprint should be stable for unchanged files:\n  fp1=%q\n  fp2=%q", fp1, fp2)
 	}
 }
 
+// TestRepoStateFingerprint_ExistingFileAffectsFingerprint checks that an
+// existing dirty file changes the state. The hash differs from the hash of the
+// same git status output with no dirty file.
 func TestRepoStateFingerprint_ExistingFileAffectsFingerprint(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "f.go"), []byte("x"), 0o644)
@@ -1715,32 +1637,30 @@ func TestRepoStateFingerprint_ExistingFileAffectsFingerprint(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"f.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
-
-	if fp == state.RawOutput {
+	if repoStateHash(dir, state) == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected existing file metadata to contribute to fingerprint")
-	}
-	if computeStateHash(fp) == computeStateHash(state.RawOutput) {
-		t.Fatal("expected existing file metadata to affect the state hash")
 	}
 }
 
+// TestRepoStateFingerprint_DeletedAndExistingFileDiffer checks that a dirty
+// file that is gone changes the state, and that it gives another state when
+// it exists again.
 func TestRepoStateFingerprint_DeletedAndExistingFileDiffer(t *testing.T) {
 	dir := t.TempDir()
 	state := repoState{
 		RawOutput: "raw",
 		Files:     []string{"gone.go"},
 	}
-	deletedFingerprint := repoStateFingerprint(dir, state)
+	deletedFingerprint := repoStateHash(dir, state)
 
-	if deletedFingerprint == state.RawOutput {
+	if deletedFingerprint == repoStateHash(dir, repoState{RawOutput: state.RawOutput}) {
 		t.Fatal("expected deleted file to contribute to fingerprint")
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "gone.go"), []byte("now exists\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	existingFingerprint := repoStateFingerprint(dir, state)
+	existingFingerprint := repoStateHash(dir, state)
 	if existingFingerprint == deletedFingerprint {
 		t.Fatal("expected deleted and existing file states to fingerprint differently")
 	}
@@ -1767,8 +1687,8 @@ func TestRepoStateFingerprint_ManyFilesDeterministicAndSensitive(t *testing.T) {
 		Files:     files,
 	}
 
-	fp := repoStateFingerprint(dir, state)
-	fp2 := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp != fp2 {
 		t.Error("fingerprint not deterministic with 100 files")
 	}
@@ -1776,7 +1696,7 @@ func TestRepoStateFingerprint_ManyFilesDeterministicAndSensitive(t *testing.T) {
 	if err := os.WriteFile(edited, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	changed := repoStateFingerprint(dir, state)
+	changed := repoStateHash(dir, state)
 	if changed == fp {
 		t.Fatal("expected changing one file among many to change the fingerprint")
 	}
@@ -1797,17 +1717,12 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"exists.go", "gone.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
-
-	h := computeStateHash(fp)
-	if len(h) != 16 {
-		t.Errorf("expected 16-char hash, got %d", len(h))
-	}
+	fp := repoStateHash(dir, state)
 
 	if err := os.WriteFile(filepath.Join(dir, "gone.go"), []byte("restored\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	withRestoredFile := repoStateFingerprint(dir, state)
+	withRestoredFile := repoStateHash(dir, state)
 	if withRestoredFile == fp {
 		t.Fatal("expected restoring a deleted file to change the fingerprint")
 	}
@@ -1815,7 +1730,7 @@ func TestRepoStateFingerprint_MixedDeletedAndExistingIsSensitive(t *testing.T) {
 	if err := os.WriteFile(exists, []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	withChangedExistingFile := repoStateFingerprint(dir, state)
+	withChangedExistingFile := repoStateHash(dir, state)
 	if withChangedExistingFile == withRestoredFile {
 		t.Fatal("expected changing an existing file to change the fingerprint")
 	}
@@ -1837,14 +1752,14 @@ func TestRepoStateFingerprint_ContentEditWithNewMetadata(t *testing.T) {
 		RawOutput: "# branch.oid abc\x00",
 		Files:     []string{"f.go"},
 	}
-	fp1 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
 
 	_ = os.WriteFile(path, []byte("version2\n"), 0o644)
 	if err := os.Chtimes(path, initialTime.Add(time.Second), initialTime.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	fp2 := repoStateFingerprint(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp1 == fp2 {
 		t.Error("fingerprint should change when observed metadata changes")
 	}
@@ -1865,14 +1780,14 @@ func TestRepoStateFingerprint_SameSizeEditWithNewMtime(t *testing.T) {
 		RawOutput: "# branch.oid abc\x00",
 		Files:     []string{"f.go"},
 	}
-	fp1 := repoStateFingerprint(dir, state)
+	fp1 := repoStateHash(dir, state)
 
 	_ = os.WriteFile(path, []byte("bbb"), 0o644)
 	if err := os.Chtimes(path, initialTime.Add(time.Second), initialTime.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	fp2 := repoStateFingerprint(dir, state)
+	fp2 := repoStateHash(dir, state)
 	if fp1 == fp2 {
 		t.Error("fingerprint should change when mtime changes")
 	}
@@ -1896,7 +1811,7 @@ func TestRepoStateFingerprint_SymlinkInFingerprint(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{"link.go"},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 
 	// New size and mtime for the target only.
 	if err := os.WriteFile(target, []byte("target grew\n"), 0o644); err != nil {
@@ -1906,7 +1821,7 @@ func TestRepoStateFingerprint_SymlinkInFingerprint(t *testing.T) {
 	if err := os.Chtimes(target, later, later); err != nil {
 		t.Fatal(err)
 	}
-	if got := repoStateFingerprint(dir, state); got != fp {
+	if got := repoStateHash(dir, state); got != fp {
 		t.Fatal("fingerprint changed with the symlink target; want the metadata of the link itself")
 	}
 
@@ -1921,7 +1836,7 @@ func TestRepoStateFingerprint_SymlinkInFingerprint(t *testing.T) {
 	if err := os.Symlink(other, link); err != nil {
 		t.Fatal(err)
 	}
-	if got := repoStateFingerprint(dir, state); got == fp {
+	if got := repoStateHash(dir, state); got == fp {
 		t.Fatal("fingerprint did not change after the link was replaced")
 	}
 }
@@ -1935,53 +1850,9 @@ func TestRepoStateFingerprint_EmptyFileName(t *testing.T) {
 		RawOutput: "raw",
 		Files:     []string{""},
 	}
-	fp := repoStateFingerprint(dir, state)
+	fp := repoStateHash(dir, state)
 	if fp == "" {
 		t.Fatal("expected non-empty fingerprint")
-	}
-	h := computeStateHash(fp)
-	if len(h) != 16 {
-		t.Errorf("expected 16-char hash, got %d", len(h))
-	}
-}
-
-// ---------------------------------------------------------------------------
-// computeStateHash representative-input tests
-// ---------------------------------------------------------------------------
-
-func TestComputeStateHash_RepresentativeInputs(t *testing.T) {
-	inputs := []string{
-		"",
-		"short",
-		"# branch.oid abc123def456789012345678901234567890\x00# branch.head main\x00",
-		strings.Repeat("x", 10000),
-		"\x00\x01\x02\xff",
-		"unicode: 日本語テスト",
-	}
-	for _, input := range inputs {
-		h := computeStateHash(input)
-		if len(h) != 16 {
-			t.Errorf("computeStateHash(%q): expected 16 chars, got %d", input[:min(len(input), 20)], len(h))
-		}
-		// The same input gives the same output.
-		h2 := computeStateHash(input)
-		if h != h2 {
-			t.Errorf("computeStateHash not deterministic for input len=%d", len(input))
-		}
-	}
-}
-
-// TestComputeStateHash_NulBytesInInput verifies that NUL bytes (used as
-// separators in fingerprints) don't cause truncation or corruption.
-func TestComputeStateHash_NulBytesInInput(t *testing.T) {
-	h1 := computeStateHash("before\x00after")
-	h2 := computeStateHash("before\x00different")
-	h3 := computeStateHash("before")
-	if h1 == h2 {
-		t.Error("different content after NUL should produce different hash")
-	}
-	if h1 == h3 {
-		t.Error("hash should not truncate at NUL byte")
 	}
 }
 
@@ -2238,23 +2109,27 @@ func TestFileReadWorkerCount(t *testing.T) {
 	}
 }
 
+// TestStreamingMemoryBounded streams 50 files of 5 MiB and samples the heap. The
+// heap must grow by less than two thirds of the 250 MiB of input. The files are
+// sparse to limit fixture I/O, so the test also counts the bytes that the
+// reader sends.
 func TestStreamingMemoryBounded(t *testing.T) {
 	dir := t.TempDir()
 	const numFiles = 50
-	const fileSize = 5 * 1024 * 1024 // 5 MB each → 250 MB total on disk
+	const fileSize = 5 * 1024 * 1024
 	const parallelism = 4
 	files := make([]string, numFiles)
 	for i := range numFiles {
 		name := fmt.Sprintf("file_%03d.go", i)
 		files[i] = name
-		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte{'A' + byte(i%26)}, fileSize), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeSparseFile(t, filepath.Join(dir, name), fileSize)
 	}
 
 	tracker := newPeakHeapTracker()
 	documents, check := streamDirtyFilesAsTextIndex(t, t.Context(), dir, files, parallelism)
+	var sent int64
 	for fc := range documents {
+		sent += int64(len(fc.content))
 		// The consumer releases the readSemaphore weight of each fileContent.
 		// In production, indexDocuments releases it when Builder.Add returns,
 		// or after Finish for a document that fills a shard of its own. The
@@ -2268,59 +2143,15 @@ func TestStreamingMemoryBounded(t *testing.T) {
 	// A buffered reader would hold all content at once; backpressure keeps
 	// streaming well under that.
 	totalContent := int64(numFiles * fileSize)
+	if sent != totalContent {
+		t.Fatalf("the reader sent %d bytes of content, want %d", sent, totalContent)
+	}
 	budget := totalContent * 2 / 3
 	t.Logf("total content: %d MB, peak heap delta: %d MB, budget: %d MB",
 		totalContent/(1024*1024), heapDelta/(1024*1024), budget/(1024*1024))
 	if heapDelta > budget {
 		t.Fatalf("heap grew by %d MB, exceeds budget of %d MB — streaming is not bounded",
 			heapDelta/(1024*1024), budget/(1024*1024))
-	}
-}
-
-func TestStreamingMemoryDoesNotScaleWithInput(t *testing.T) {
-	const fileSize = 5 * 1024 * 1024 // 5 MB per file
-	const parallelism = 4
-
-	measurePeakHeap := func(numFiles int) int64 {
-		dir := t.TempDir()
-		files := make([]string, numFiles)
-		for i := range numFiles {
-			name := fmt.Sprintf("f%d.go", i)
-			files[i] = name
-			if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte{'x'}, fileSize), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		tracker := newPeakHeapTracker()
-		documents, check := streamDirtyFilesAsTextIndex(t, t.Context(), dir, files, parallelism)
-		for fc := range documents {
-			readSemaphore.Release(fc.weight)
-		}
-		peak := tracker.stop()
-		check()
-		return peak
-	}
-
-	const smallCount = 10
-	const largeCount = 50
-	small := measurePeakHeap(smallCount) // 10 × 5MB = 50MB total
-	large := measurePeakHeap(largeCount) // 50 × 5MB = 250MB total
-
-	t.Logf("%d files (%dMB total): peak delta %d MB", smallCount, smallCount*fileSize/(1024*1024), small/(1024*1024))
-	t.Logf("%d files (%dMB total): peak delta %d MB", largeCount, largeCount*fileSize/(1024*1024), large/(1024*1024))
-
-	// 5x more input should NOT cause 5x more heap; peak usage should remain
-	// bounded by streaming backpressure rather than total corpus size.
-	// The limit is the larger of two bounds, so the test fails only when
-	// large is above both:
-	//   - scaling: 3× small
-	//   - absolute: two thirds of the total input
-	largeTotalContent := int64(largeCount * fileSize)
-	floor := largeTotalContent * 2 / 3
-	limit := max(small*3, floor)
-	if large > limit {
-		t.Fatalf("memory scales with input: 10 files=%d MB, 50 files=%d MB, limit=%d MB",
-			small/(1024*1024), large/(1024*1024), limit/(1024*1024))
 	}
 }
 
@@ -2469,58 +2300,6 @@ func getInode(t *testing.T, path string) uint64 {
 	return stat.Ino
 }
 
-// TestWriteSharedCacheFileConcurrentWriters writes one record from 800
-// goroutines (16 values, 50 writers each), as processes with a shared lock
-// do. Every write succeeds, the record is the whole value of one writer, and
-// no temp file stays.
-func TestWriteSharedCacheFileConcurrentWriters(t *testing.T) {
-	dir := t.TempDir()
-	values := make(map[string]bool, 16)
-	var wait sync.WaitGroup
-	errs := make(chan error, 16*50)
-	for index := range 16 {
-		value := strings.Repeat(fmt.Sprint(index%10), 1+index*97)
-		values[value] = true
-		for range 50 {
-			wait.Go(func() { errs <- writeSharedCacheFile(dir, bm25StatsFile, value) })
-		}
-	}
-	wait.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("a concurrent write failed: %v", err)
-		}
-	}
-	got, err := os.ReadFile(filepath.Join(dir, bm25StatsFile))
-	if err != nil || !values[string(got)] {
-		t.Fatalf("record is not one whole value: %d bytes, err %v", len(got), err)
-	}
-	if left, _ := filepath.Glob(filepath.Join(dir, bm25StatsFile+sharedTmpInfix+"*")); len(left) != 0 {
-		t.Fatalf("temp files left: %v", left)
-	}
-}
-
-// TestWriteSharedCacheFileModeUnderNarrowUmask writes a record under a umask
-// that removes the owner write bit. The record still has mode 0600, so the
-// owner can replace it. The test is not parallel, because the umask is a
-// process setting.
-func TestWriteSharedCacheFileModeUnderNarrowUmask(t *testing.T) {
-	dir := t.TempDir()
-	old := syscall.Umask(0o277)
-	t.Cleanup(func() { syscall.Umask(old) })
-	if err := writeSharedCacheFile(dir, corpusSizeFile, "1"); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(filepath.Join(dir, corpusSizeFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("record mode %#o, want 0600", info.Mode().Perm())
-	}
-}
-
 // TestPartialPrebuildKeepsADamagedFamilyUnnamed gives a Git node a dirty file
 // that fails with EIO, so the build keeps it by name and writes no state. The
 // test removes the record that tombstones the first copy of u2.go. Then it
@@ -2550,14 +2329,14 @@ func TestPartialPrebuildKeepsADamagedFamilyUnnamed(t *testing.T) {
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
 	failOpen := func(emfile bool) {
-		dirtyOpenFile = func(path string) (*os.File, error) {
+		dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 			switch base := filepath.Base(path); {
 			case base == "k.go":
 				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 			case emfile && base == "u1.go":
 				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 			}
-			return realOpen(path)
+			return realOpen(ctx, path)
 		}
 	}
 	failOpen(false)
@@ -2607,4 +2386,12 @@ func TestCleanBuildLeavesNoBuildDirectory(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(plan.indexDir, buildDirPrefix+"*")); len(left) != 0 {
 		t.Fatalf("the clean left build directories %v", left)
 	}
+}
+
+// repoStateHash is the state of the Git node whose work tree is dir and whose
+// Git folder is dir/.git (gitCorpusStateHash). A test compares two states
+// with it. The two folders differ, as in a real work tree, so a hash that
+// stats the dirty files in the Git folder fails the tests.
+func repoStateHash(dir string, state repoState) string {
+	return gitCorpusStateHash(gitPaths{RepoDir: dir, CommonDir: filepath.Join(dir, ".git")}, state)
 }

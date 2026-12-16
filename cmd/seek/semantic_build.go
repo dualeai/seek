@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -63,7 +62,7 @@ func (owner *semanticBuildOwner) done() {
 
 type semanticEncodedBatch struct {
 	units      []semanticUnit
-	embeddings []semanticUnitEmbedding
+	embeddings []semanticFineVectors
 	err        error
 }
 
@@ -77,13 +76,7 @@ type semanticCopiedRow struct {
 type semanticBuildOutput struct {
 	rows            uint64
 	vectorsArtifact semanticSizedArtifact
-	coarseArtifact  semanticSizedArtifact
 	err             error
-}
-
-type semanticCoarseBatch struct {
-	sequence int
-	coarse   []semanticCoarseVectors
 }
 
 // semanticDocumentSource streams the files of a build. The folder source sends
@@ -98,14 +91,11 @@ type semanticDocumentSource func(context.Context) (<-chan fileContent, func() er
 // *folderReadError ends the read context, the finish function returns it.
 func folderReadSource(stream func(context.Context, context.CancelCauseFunc) <-chan fileContent) semanticDocumentSource {
 	return func(streamCtx context.Context) (<-chan fileContent, func() error) {
-		readCtx, cancel := context.WithCancelCause(streamCtx)
-		documents := stream(readCtx, cancel)
+		read := newReadStop(streamCtx)
+		documents := stream(read.ctx, read.stop)
 		return documents, func() error {
-			defer cancel(nil)
-			if readErr, ok := errors.AsType[*folderReadError](context.Cause(readCtx)); ok {
-				return readErr
-			}
-			return nil
+			defer read.stop(nil)
+			return read.err()
 		}
 	}
 }
@@ -214,9 +204,9 @@ func (controller *semanticConcurrencyController) noteInputClosed() {
 	controller.invalidateWindow()
 }
 
-// noteCompletion counts one finished call of rows rows in the window. It
-// reports true when the window holds enough calls to evaluate: the width in
-// calls for the warm-up, and twice the width after it.
+// noteCompletion counts one finished call in the window, with its row count
+// (rows). It reports true when the window holds enough calls to evaluate: the
+// width in calls for the warm-up, and twice the width after it.
 func (controller *semanticConcurrencyController) noteCompletion(rows int) bool {
 	if !controller.windowSaturated || controller.windowLimit != controller.limit {
 		return false
@@ -361,11 +351,13 @@ func buildSemanticGitGeneration(
 }
 
 // buildSemanticFolderGeneration embeds the selected files of a folder node
-// whose model path base is base. indexDir holds the node's previous
-// generations, whose rows the build copies. A node with none copies the rows
-// of the corpora of its lineage (the folders that hold it or that it holds).
-// A read error that can be temporary fails the build, so the next search reads
-// the file again.
+// whose model path base is base. These are every walk file, or (partial) the
+// files that a search can select (semanticDemand.vectorFiles). The partial
+// files include those of the partial generation that the build replaces.
+// indexDir holds the node's previous generations, whose rows the build copies.
+// A node with none copies the rows of the corpora of its lineage (the folders
+// that hold it or that it holds). A read error that can be temporary fails the
+// build, so the next search reads the file again.
 func buildSemanticFolderGeneration(
 	ctx context.Context,
 	selected []folderCandidate,
@@ -376,12 +368,16 @@ func buildSemanticFolderGeneration(
 	source string,
 	embedder semanticModel,
 	resources searchResources,
+	partial bool,
 ) error {
 	names := make([]string, len(selected))
 	for index, candidate := range selected {
 		names[index] = candidate.name
 	}
 	reuse := loadSemanticReuse(indexDir, lineage, base, names, "")
+	if partial {
+		reuse.partial = names
+	}
 	defer reuse.Close()
 	return buildSemanticGeneration(
 		ctx,
@@ -406,32 +402,13 @@ func buildSemanticGeneration(
 	reuse *semanticReuseIndex,
 ) error {
 	started := time.Now()
-	if err := prepareSemanticGenerationDirectory(dir); err != nil {
-		return err
+	if err := mkdirCache(dir); err != nil {
+		return fmt.Errorf("create semantic staging directory: %w", err)
 	}
 	if err := checkCtagsCached(); err != nil {
 		return err
 	}
 	workerCount := resources.cpuLimit()
-	parsers, err := startSemanticCtagsParsers(workerCount)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		for _, parser := range parsers {
-			parser.Close()
-		}
-	}()
-	tokenizers, err := takeSemanticWindowTokenizers(ctx, workerCount)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		for _, tokenizer := range tokenizers {
-			lateOnTokenizers.release(tokenizer)
-		}
-	}()
-
 	buildCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	documents, finishSource := documentSource(buildCtx)
@@ -441,9 +418,11 @@ func buildSemanticGeneration(
 	go dispatchSemanticDocuments(buildCtx, documents, jobs, dispatchDone)
 
 	var extractWait sync.WaitGroup
-	for worker, parser := range parsers {
+	for range workerCount {
 		extractWait.Go(func() {
-			extractSemanticDocuments(buildCtx, parser, tokenizers[worker], reuse, resources, jobs, extracted)
+			var tools semanticExtractTools
+			defer tools.close()
+			extractSemanticDocuments(buildCtx, &tools, reuse, resources, jobs, extracted)
 		})
 	}
 	go func() {
@@ -453,41 +432,18 @@ func buildSemanticGeneration(
 
 	batches := make(chan semanticBuildBatch)
 	encoded := make(chan semanticEncodedBatch)
-	go encodeSemanticBatches(
-		buildCtx,
-		embedder,
-		batches,
-		encoded,
-		cancel,
-		resources.withModelCallCost(embedder.SemanticCallCPUs(buildCtx)),
-	)
-	// An overlay gets no USearch graph. Its search scores every row with the
-	// exact fine vectors, and the graph would be half the cost of a save.
-	// The planner cuts the rows into graph shards as the files come in order.
-	var coarseReady chan semanticCoarseBatch
-	var shardPlans chan semanticUSearchShardPlan
-	var planner *semanticUSearchShardPlanner
-	usearchBuilt := make(chan semanticUSearchBuildResult, 1)
-	if semanticSourceHasGraph(source) {
-		coarseReady = make(chan semanticCoarseBatch)
-		shardPlans = make(chan semanticUSearchShardPlan)
-		planner = newSemanticUSearchShardPlanner(resources.cpuLimit())
-		go buildSemanticUSearchStream(
-			buildCtx, dir, coarseReady, shardPlans, reuse.shards, cancel, resources, usearchBuilt,
-		)
-	} else {
-		usearchBuilt <- semanticUSearchBuildResult{}
-	}
+	// SemanticCallCPUs waits for the model's encoder. It runs in the model
+	// goroutine, so the build reads, parses, and copies the files while the
+	// encoder builds. A test encoder took 300 ms. A build that copied the rows
+	// of 3,000 files then took 453 ms with the wait first, and 342 ms in this
+	// order.
+	go func() {
+		callCPUs := embedder.SemanticCallCPUs(buildCtx)
+		encodeSemanticBatches(buildCtx, embedder, batches, encoded, cancel, resources.withModelCallCost(callCPUs))
+	}()
 	copied := make(chan []semanticCopiedRow)
 	collected := make(chan semanticBuildOutput, 1)
-	go collectSemanticBatches(
-		encoded,
-		copied,
-		dir,
-		coarseReady,
-		cancel,
-		collected,
-	)
+	go collectSemanticBatches(encoded, copied, dir, cancel, collected)
 
 	nextFile := 0
 	pending := make(map[int]semanticExtractedFile, workerCount)
@@ -520,24 +476,6 @@ func buildSemanticGeneration(
 			failed = true
 		}
 		pendingCopy = nil
-	}
-	sendPlans := func(plans []semanticUSearchShardPlan, err error) {
-		if err != nil {
-			failed = true
-			if extractionErr == nil {
-				extractionErr = err
-				cancel()
-			}
-			return
-		}
-		for _, plan := range plans {
-			select {
-			case shardPlans <- plan:
-			case <-buildCtx.Done():
-				failed = true
-				return
-			}
-		}
 	}
 
 	for result := range extracted {
@@ -573,9 +511,6 @@ func buildSemanticGeneration(
 				stored.text, stored.modelInput, stored.reuse = nil, nil, nil
 				rows = append(rows, stored)
 			}
-			if planner != nil && !failed {
-				sendPlans(planner.addFile(rows[len(rows)-len(ready.units):]))
-			}
 			if len(ready.units) == 0 {
 				if ready.weight > 0 {
 					readSemaphore.Release(ready.weight)
@@ -609,8 +544,8 @@ func buildSemanticGeneration(
 				}
 			}
 			owner.done()
-			// Copied rows of a file go now, so the USearch stream gets full
-			// blocks while the model runs.
+			// Copied rows of a file go now, so the collector writes them while
+			// the model runs.
 			sendCopy()
 			if failed {
 				break
@@ -624,8 +559,7 @@ func buildSemanticGeneration(
 	}
 	// These values are times since started. Extraction can wait for the model,
 	// so the first value is not the CPU time of extraction alone. The second
-	// includes extraction, inference, vector collection, and USearch
-	// construction.
+	// includes extraction, inference, and vector collection.
 	elapsedToExtractionDrain := time.Since(started)
 	if !failed {
 		sendBatch()
@@ -633,17 +567,10 @@ func buildSemanticGeneration(
 	} else {
 		releaseSemanticBuildBatch(pendingBatch)
 	}
-	if planner != nil {
-		if !failed {
-			sendPlans(planner.finish(), nil)
-		}
-		close(shardPlans)
-	}
 	close(batches)
 	close(copied)
 	output := <-collected
-	usearchOutput := <-usearchBuilt
-	elapsedToModelAndUSearch := time.Since(started)
+	elapsedToModel := time.Since(started)
 	dispatched := <-dispatchDone
 	streamErr := finishSource()
 	if err := ctx.Err(); err != nil {
@@ -652,7 +579,7 @@ func buildSemanticGeneration(
 	// A failed stage cancels the build, and the other stages can then return
 	// that cancellation: the Git source and an extractor do. So an error that
 	// is not a cancellation comes first, in this order.
-	stageErrs := []error{streamErr, extractionErr, output.err, usearchOutput.err}
+	stageErrs := []error{streamErr, extractionErr, output.err}
 	for _, err := range stageErrs {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
@@ -671,32 +598,15 @@ func buildSemanticGeneration(
 	if failed || nextFile != dispatched {
 		return fmt.Errorf("semantic extraction stopped before all files completed")
 	}
-	var shardRows uint64
-	if planner != nil && len(rows) > 0 {
-		shardRows = planner.shardRows()
-	}
 	writeStarted := time.Now()
-	err = writeSemanticGenerationFromParts(
-		ctx,
-		dir,
-		source,
-		reuse.base,
-		rows,
-		output.vectorsArtifact,
-		output.coarseArtifact,
-		shardRows,
-		usearchOutput.shards,
-	)
+	err := writeSemanticGenerationFromParts(ctx, dir, source, reuse.base, rows, output.vectorsArtifact, reuse.partial)
 	if err == nil {
 		slog.Debug(
 			"Built semantic index",
 			"files", dispatched,
 			"rows", len(rows),
-			"graph_shards_built", usearchOutput.built,
-			"graph_shards_reused", usearchOutput.reused,
-			"graph_shard_rows", shardRows,
 			"elapsed_to_extraction_drain", elapsedToExtractionDrain,
-			"elapsed_to_model_and_usearch", elapsedToModelAndUSearch,
+			"elapsed_to_model", elapsedToModel,
 			"write", time.Since(writeStarted),
 			"total", time.Since(started),
 		)
@@ -704,56 +614,64 @@ func buildSemanticGeneration(
 	return err
 }
 
-// startSemanticCtagsParsers starts one ctags parser per extraction worker, all
-// at the same time. Each start waits for the first reply of its process: 18
-// starts in series took 170 ms, and at the same time 37 ms. A failed start
-// closes the parsers that started and returns the error of the first worker.
-func startSemanticCtagsParsers(count int) ([]ctags.Parser, error) {
-	parsers := make([]ctags.Parser, count)
-	errs := make([]error, count)
-	var wait sync.WaitGroup
-	for index := range parsers {
-		wait.Go(func() {
+// semanticExtractTools are the ctags parser and the window tokenizer of one
+// extraction worker. A worker starts them at the first file that it parses. A
+// file whose rows a live generation holds needs neither, so a build of a few
+// changed files starts few tools. The workers that get files at the same time
+// start their tools at the same time.
+//
+// A timer in a new process measured the vector build with a stub model, on a
+// host with 18 CPUs. There, the start of 18 ctags parsers and 17 new
+// tokenizers took 240 to 324 ms. The build of one file took 645 ms when each
+// worker started its tools first, and 51 ms with this rule. These are medians
+// of 8 interleaved runs, at a host load of 78 to 80 (p<0.001). A search
+// after an edit of one file (256-file Git fixture) showed no change at its
+// noise: 2.0 s against 2.1 s, ±30 %. These are medians of 12 interleaved
+// runs, at a load of 89 to 94 (p=0.59). There, the build of the edited file
+// also waits for the encoder of the query.
+type semanticExtractTools struct {
+	parser    ctags.Parser
+	tokenizer *lateOnTokenizer
+}
+
+// start starts the tools that are not started yet. The ctags start waits for
+// the first reply of its process, so it runs beside the tokenizer take.
+func (tools *semanticExtractTools) start(ctx context.Context) error {
+	var parserErr error
+	var started sync.WaitGroup
+	if tools.parser == nil {
+		started.Go(func() {
 			// TODO(https://github.com/sourcegraph/go-ctags/issues/27): go-ctags
 			// drops a tag whose reply line has 4,096 bytes or more, with no
 			// error. Such a symbol then gets no unit of its own.
-			parsers[index], errs[index] = ctags.New(ctags.Options{Bin: os.Getenv(envCtagsCommand)})
+			parser, err := ctags.New(ctags.Options{Bin: os.Getenv(envCtagsCommand)})
+			if err != nil {
+				parserErr = err
+				return
+			}
+			tools.parser = parser
 		})
 	}
-	wait.Wait()
-	for _, err := range errs {
-		if err == nil {
-			continue
-		}
-		for _, parser := range parsers {
-			if parser != nil {
-				parser.Close()
-			}
-		}
-		return nil, fmt.Errorf("start semantic ctags worker: %w", err)
+	var tokenizerErr error
+	if tools.tokenizer == nil {
+		tools.tokenizer, tokenizerErr = lateOnTokenizers.take(ctx)
 	}
-	return parsers, nil
+	started.Wait()
+	if parserErr != nil {
+		return fmt.Errorf("start semantic ctags worker: %w", parserErr)
+	}
+	if tokenizerErr != nil {
+		return fmt.Errorf("start semantic window tokenizer: %w", tokenizerErr)
+	}
+	return nil
 }
 
-// takeSemanticWindowTokenizers takes one tokenizer per extraction worker for
-// the window split, building the missing ones at the same time.
-func takeSemanticWindowTokenizers(ctx context.Context, count int) ([]*lateOnTokenizer, error) {
-	tokenizers := make([]*lateOnTokenizer, count)
-	errs := make([]error, count)
-	var wait sync.WaitGroup
-	for index := range tokenizers {
-		wait.Go(func() {
-			tokenizers[index], errs[index] = lateOnTokenizers.take(ctx)
-		})
+// close stops the parser and returns the tokenizer to the pool.
+func (tools *semanticExtractTools) close() {
+	if tools.parser != nil {
+		tools.parser.Close()
 	}
-	wait.Wait()
-	if err := errors.Join(errs...); err != nil {
-		for _, tokenizer := range tokenizers {
-			lateOnTokenizers.release(tokenizer)
-		}
-		return nil, fmt.Errorf("start semantic window tokenizer: %w", err)
-	}
-	return tokenizers, nil
+	lateOnTokenizers.release(tools.tokenizer)
 }
 
 // dispatchSemanticDocuments numbers the documents in source order and sends
@@ -788,14 +706,14 @@ func dispatchSemanticDocuments(
 	done <- sequence
 }
 
-// extractSemanticDocuments parses and windows the files of jobs and sends
-// each to results. It does not cancel ctx on an error: the build loop gets
-// the error first and cancels the build. A cancel here would race the send,
-// and the build would lose its first error.
+// extractSemanticDocuments parses and windows the files of jobs with tools and
+// sends each to results. It starts tools at the first file that it parses. It
+// does not cancel ctx on an error: the build loop gets the error first and
+// cancels the build. A cancel here would race the send, and the build would
+// lose its first error.
 func extractSemanticDocuments(
 	ctx context.Context,
-	parser ctags.Parser,
-	tokenizer *lateOnTokenizer,
+	tools *semanticExtractTools,
 	reuse *semanticReuseIndex,
 	resources searchResources,
 	jobs <-chan semanticSourceDocument,
@@ -818,10 +736,12 @@ func extractSemanticDocuments(
 			// A file that a live generation holds under the same path tail
 			// and content copies its rows with no parse and no tokenization.
 			if units, reused = reuse.fileRows(document.name, contentID); !reused {
-				entries, parseErr := parser.Parse(document.name, document.content)
-				units = extractSemanticUnitsWithID(document.name, document.content, contentID, entries, parseErr)
-				if len(units) > 0 {
-					units, packErr = windowSemanticUnits(ctx, tokenizer, units, reuse.base)
+				if packErr = tools.start(ctx); packErr == nil {
+					entries, parseErr := tools.parser.Parse(document.name, document.content)
+					units = extractSemanticUnitsWithID(document.name, document.content, contentID, entries, parseErr)
+				}
+				if packErr == nil && len(units) > 0 {
+					units, packErr = windowSemanticUnits(ctx, tools.tokenizer, units, reuse.base)
 				}
 				if packErr == nil {
 					reuse.markReused(units)
@@ -986,25 +906,18 @@ func encodeSemanticBatches(
 	)
 }
 
-// collectSemanticBatches writes each row's fine and coarse vectors at the
-// row's offset. The rows are those that the model embedded, out of order, and
-// those copied from a live generation or the unit store. It sends the coarse
-// vectors of each complete 128-row block to the USearch stream after its
-// writes succeed. Both paths store the coarse vectors as SNORM16 and send
-// their decoded values, so a copied row gives the same bytes as an embedded
-// one. On the first collector error, it keeps that error, cancels shared build
-// work, and drains both inputs until their producers close them.
+// collectSemanticBatches writes each row's fine vectors at the row's offset.
+// The rows are those that the model embedded, out of order, and those copied
+// from a live generation or the unit store. On the first collector error, it
+// keeps that error, cancels shared build work, and drains both inputs until
+// their producers close them.
 func collectSemanticBatches(
 	encoded <-chan semanticEncodedBatch,
 	copied <-chan []semanticCopiedRow,
 	dir string,
-	coarseReady chan<- semanticCoarseBatch,
 	cancel context.CancelFunc,
 	done chan<- semanticBuildOutput,
 ) {
-	if coarseReady != nil {
-		defer close(coarseReady)
-	}
 	var output semanticBuildOutput
 	fail := func(err error) {
 		if err != nil && output.err == nil {
@@ -1012,7 +925,7 @@ func collectSemanticBatches(
 			cancel()
 		}
 	}
-	writer, err := newSemanticRowWriter(dir, coarseReady)
+	writer, err := newSemanticRowWriter(dir)
 	fail(err)
 	for encoded != nil || copied != nil {
 		select {
@@ -1047,62 +960,38 @@ func collectSemanticBatches(
 	}
 	if writer != nil {
 		var err error
-		output.rows, output.vectorsArtifact, output.coarseArtifact, err = writer.finish(output.err == nil)
+		output.rows, output.vectorsArtifact, err = writer.finish(output.err == nil)
 		fail(err)
 	}
 	done <- output
 }
 
-// semanticRowWriter places vectors at row offsets and tracks which rows and
-// 128-row coarse blocks are complete. It sends each complete block to
-// coarseReady, the USearch stream; nil sends none.
+// semanticRowWriter places the fine vectors of each row at its offset and
+// checks that each row comes once.
 type semanticRowWriter struct {
-	fine        *os.File
-	coarse      *os.File
-	coarseReady chan<- semanticCoarseBatch
-	seen        []bool
-	rows        uint64
-	blocks      map[uint64]*semanticCoarseBlock
-	buffer      []byte
+	fine   *os.File
+	seen   []bool
+	rows   uint64
+	buffer []byte
 }
 
-type semanticCoarseBlock struct {
-	count  int
-	coarse [semanticModelBatchRows]semanticCoarseVectors
-}
-
-// newSemanticRowWriter creates the fine and coarse vector files of a new
-// generation in dir. It fails when either file exists.
-func newSemanticRowWriter(dir string, coarseReady chan<- semanticCoarseBatch) (*semanticRowWriter, error) {
+// newSemanticRowWriter creates the vector file of a new generation in dir. It
+// fails when the file exists.
+func newSemanticRowWriter(dir string) (*semanticRowWriter, error) {
 	fine, err := os.OpenFile(filepath.Join(dir, semanticVectorsFile), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	coarse, err := os.OpenFile(filepath.Join(dir, semanticCoarseFile), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		_ = fine.Close()
-		return nil, err
-	}
-	return &semanticRowWriter{
-		fine: fine, coarse: coarse, coarseReady: coarseReady, blocks: make(map[uint64]*semanticCoarseBlock),
-	}, nil
+	return &semanticRowWriter{fine: fine}, nil
 }
 
 // writeEmbedded encodes and writes the vectors that the model gave units.
-func (w *semanticRowWriter) writeEmbedded(units []semanticUnit, embeddings []semanticUnitEmbedding) error {
-	return w.writeRuns(len(units), func(i int) uint64 { return units[i].row }, func(i int, fine, coarse []byte) (semanticCoarseSNORM16Vectors, error) {
-		err := encodeSemanticFineVectors(fine, &embeddings[i].fine, units[i].row)
-		if err != nil {
-			return semanticCoarseSNORM16Vectors{}, errors.Join(err, fmt.Errorf("semantic row %d fine vectors", units[i].row))
+func (w *semanticRowWriter) writeEmbedded(units []semanticUnit, embeddings []semanticFineVectors) error {
+	return w.writeRuns(len(units), func(i int) uint64 { return units[i].row }, func(i int, fine []byte) error {
+		if err := encodeSemanticFineVectors(fine, &embeddings[i], units[i].row); err != nil {
+			return errors.Join(err, fmt.Errorf("semantic row %d fine vectors", units[i].row))
 		}
-		var stored semanticCoarseSNORM16Vectors
-		for centroid := range embeddings[i].coarse {
-			if stored[centroid], err = encodeSemanticSNORM16Vector(&embeddings[i].coarse[centroid]); err != nil {
-				return stored, fmt.Errorf("semantic row %d coarse centroid %d: %w", units[i].row, centroid, err)
-			}
-		}
-		putSemanticCoarse(coarse, &stored)
-		return stored, nil
+		return nil
 	})
 }
 
@@ -1110,34 +999,24 @@ func (w *semanticRowWriter) writeEmbedded(units []semanticUnit, embeddings []sem
 // reuse index made each reference only for a row in range with valid codes
 // (semanticRowVectorsValid, semanticVectorsValid).
 func (w *semanticRowWriter) writeCopied(rows []semanticCopiedRow) error {
-	return w.writeRuns(len(rows), func(i int) uint64 { return rows[i].row }, func(i int, fine, coarse []byte) (semanticCoarseSNORM16Vectors, error) {
+	return w.writeRuns(len(rows), func(i int) uint64 { return rows[i].row }, func(i int, fine []byte) error {
 		// The mapped rows and store records are little-endian bytes
 		// (mapSemanticRows): copy them as they are.
-		sourceFine, sourceCoarse := rows[i].ref.vectors()
-		copy(fine, unsafe.Slice((*byte)(unsafe.Pointer(sourceFine)), semanticFineVectorBytesPerUnit))
-		stored := *sourceCoarse
-		copy(coarse, unsafe.Slice((*byte)(unsafe.Pointer(&stored)), semanticCoarseVectorBytesPerUnit))
-		return stored, nil
+		copy(fine, unsafe.Slice((*byte)(unsafe.Pointer(rows[i].ref.vectors())), semanticFineVectorBytesPerUnit))
+		return nil
 	})
 }
 
 // writeRuns encodes count rows and writes each run of consecutive rows with
-// one write per file.
-func (w *semanticRowWriter) writeRuns(
-	count int,
-	rowOf func(int) uint64,
-	encode func(i int, fine, coarse []byte) (semanticCoarseSNORM16Vectors, error),
-) error {
-	const fineBytes, coarseBytes = semanticFineVectorBytesPerUnit, semanticCoarseVectorBytesPerUnit
-	if need := count * (fineBytes + coarseBytes); cap(w.buffer) < need {
+// one write.
+func (w *semanticRowWriter) writeRuns(count int, rowOf func(int) uint64, encode func(i int, fine []byte) error) error {
+	const fineBytes = semanticFineVectorBytesPerUnit
+	if need := count * fineBytes; cap(w.buffer) < need {
 		w.buffer = make([]byte, need)
 	}
 	fine := w.buffer[:count*fineBytes]
-	coarse := w.buffer[count*fineBytes : count*(fineBytes+coarseBytes)]
-	stored := make([]semanticCoarseSNORM16Vectors, count)
 	for i := range count {
-		var err error
-		if stored[i], err = encode(i, fine[i*fineBytes:(i+1)*fineBytes], coarse[i*coarseBytes:(i+1)*coarseBytes]); err != nil {
+		if err := encode(i, fine[i*fineBytes:(i+1)*fineBytes]); err != nil {
 			return err
 		}
 	}
@@ -1146,17 +1025,13 @@ func (w *semanticRowWriter) writeRuns(
 		for last < count && rowOf(last) == rowOf(last-1)+1 {
 			last++
 		}
-		row := rowOf(first)
-		if err := writeSemanticAt(w.fine, fine[first*fineBytes:last*fineBytes], row*fineBytes); err != nil {
-			return err
-		}
-		if err := writeSemanticAt(w.coarse, coarse[first*coarseBytes:last*coarseBytes], row*coarseBytes); err != nil {
+		if err := writeSemanticAt(w.fine, fine[first*fineBytes:last*fineBytes], rowOf(first)*fineBytes); err != nil {
 			return err
 		}
 		first = last
 	}
 	for i := range count {
-		if err := w.complete(rowOf(i), &stored[i]); err != nil {
+		if err := w.complete(rowOf(i)); err != nil {
 			return err
 		}
 	}
@@ -1171,19 +1046,8 @@ func writeSemanticAt(file *os.File, data []byte, offset uint64) error {
 	return err
 }
 
-func putSemanticCoarse(dst []byte, stored *semanticCoarseSNORM16Vectors) {
-	at := 0
-	for centroid := range stored {
-		for dimension := range stored[centroid] {
-			binary.LittleEndian.PutUint16(dst[at:at+2], uint16(stored[centroid][dimension]))
-			at += 2
-		}
-	}
-}
-
-// complete records one written row and sends its 128-row block to the
-// USearch stream when the block is full.
-func (w *semanticRowWriter) complete(row uint64, stored *semanticCoarseSNORM16Vectors) error {
+// complete records one written row.
+func (w *semanticRowWriter) complete(row uint64) error {
 	for uint64(len(w.seen)) <= row {
 		w.seen = append(w.seen, false)
 	}
@@ -1192,51 +1056,33 @@ func (w *semanticRowWriter) complete(row uint64, stored *semanticCoarseSNORM16Ve
 	}
 	w.seen[row] = true
 	w.rows++
-	sequence := row / semanticModelBatchRows
-	block := w.blocks[sequence]
-	if block == nil {
-		block = &semanticCoarseBlock{}
-		w.blocks[sequence] = block
-	}
-	for centroid := range stored {
-		block.coarse[row%semanticModelBatchRows][centroid] = decodeSemanticSNORM16Vector(stored[centroid])
-	}
-	block.count++
-	if block.count == semanticModelBatchRows {
-		delete(w.blocks, sequence)
-		if w.coarseReady != nil {
-			w.coarseReady <- semanticCoarseBatch{sequence: int(sequence), coarse: block.coarse[:]}
-		}
-	}
 	return nil
 }
 
-// finish checks that the writer wrote every row from 0, sends the last short
-// block, sizes both files, and closes them.
-func (w *semanticRowWriter) finish(ok bool) (uint64, semanticSizedArtifact, semanticSizedArtifact, error) {
+// finish checks that the writer wrote every row from 0, sizes the file, makes
+// its data durable, and closes it.
+func (w *semanticRowWriter) finish(ok bool) (uint64, semanticSizedArtifact, error) {
 	var err error
-	if ok {
-		if uint64(len(w.seen)) != w.rows {
-			err = fmt.Errorf("semantic build wrote %d of %d rows", w.rows, len(w.seen))
-		}
-		// When the writer wrote every row from 0 once, it sent every full
-		// block. Only the last block can remain, and it is short.
-		for sequence, block := range w.blocks {
-			if err == nil && w.coarseReady != nil {
-				w.coarseReady <- semanticCoarseBatch{sequence: int(sequence), coarse: block.coarse[:block.count]}
-			}
-		}
+	if ok && uint64(len(w.seen)) != w.rows {
+		err = fmt.Errorf("semantic build wrote %d of %d rows", w.rows, len(w.seen))
 	}
 	fineBytes, fineOK := checkedSemanticVectorBytes(w.rows)
-	coarseBytes, coarseOK := checkedSemanticCoarseBytes(w.rows)
-	if ok && err == nil && (!fineOK || !coarseOK) {
+	if ok && err == nil && !fineOK {
 		err = fmt.Errorf("semantic vector size is invalid")
 	}
 	if ok && err == nil {
-		err = errors.Join(w.fine.Truncate(int64(fineBytes)), w.coarse.Truncate(int64(coarseBytes)))
+		err = w.fine.Truncate(int64(fineBytes))
 	}
-	err = errors.Join(err, w.fine.Close(), w.coarse.Close())
-	return w.rows, semanticSizedArtifact{Bytes: fineBytes}, semanticSizedArtifact{Bytes: coarseBytes}, err
+	if ok && err == nil {
+		// The vector file is trusted by its length only
+		// (semanticSizedArtifact). After a power cut, a published generation
+		// could keep a file whose data the disk lost. Searches would then trust
+		// it and drop semantic results with no error. So the data reaches the
+		// disk before the folder is published.
+		err = syncFileBarrier(w.fine)
+	}
+	err = errors.Join(err, w.fine.Close())
+	return w.rows, semanticSizedArtifact{Bytes: fineBytes}, err
 }
 
 func releaseSemanticBuildBatch(batch semanticBuildBatch) {
@@ -1262,9 +1108,8 @@ func buildSemanticOverlayGeneration(
 	resources searchResources,
 	base string,
 ) error {
-	// base is the staged base generation of the same build, or "": the
-	// overlay reuses its windows, so a modified file embeds only its changed
-	// windows.
+	// base is the staged base generation of the same build, or "". The overlay
+	// reuses its windows, so a modified file embeds only its changed windows.
 	reuse := loadSemanticReuse(indexDir, lineage, "", nil, base)
 	defer reuse.Close()
 	return buildSemanticGeneration(

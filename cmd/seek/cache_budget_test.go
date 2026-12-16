@@ -69,6 +69,13 @@ func TestParseByteSize(t *testing.T) {
 			t.Errorf("parseByteSize(%q) succeeded", value)
 		}
 	}
+	// The error of a bad SEEK_CACHE_BUDGET names the variable and its value
+	// once.
+	t.Setenv(envCacheBudget, "5Q")
+	_, _, err := cacheBudget(t.TempDir(), func() int64 { return 0 })
+	if want := `SEEK_CACHE_BUDGET="5Q": invalid byte size (examples: 500M, 20G)`; err == nil || err.Error() != want {
+		t.Fatalf("cacheBudget with a bad value: %v, want %q", err, want)
+	}
 }
 
 // TestCacheBudgetStopsBeforeBuild sets a tiny budget: the search exits 2
@@ -153,6 +160,88 @@ func TestCacheBudgetEvictsLRU(t *testing.T) {
 	}
 }
 
+// TestCacheBudgetEvictsAfterAPeerRecordsTheLedger publishes a corpus, then
+// records its ledger as a command that runs beside this one would. The
+// eviction step of the publishing command must still evict: else neither
+// command evicts, and the cache stays over the budget until the GC runs.
+func TestCacheBudgetEvictsAfterAPeerRecordsTheLedger(t *testing.T) {
+	requireTools(t)
+	f := newGraphFixture(t)
+	f.graphFile("folder/a.txt", "zqpeerledgermarker")
+	setTestUserCache(t)
+	root, err := seekUserCacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envCacheBudget, "1G")
+	since := publishCount()
+	if got := graphSearch(t, "zqpeerledgermarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("found %v, want 1 file", got)
+	}
+	plans, err := planCorpora(context.Background(), []string{f.path("folder")})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	recordCorpusSize(plans[0].cacheDir)
+	older := seedCorpus(t, root, fakeCorpusHash(101), time.Now().Add(-48*time.Hour))
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes/2))
+	enforceCacheBudget(plans, since)
+	if _, err := os.Stat(older); !os.IsNotExist(err) {
+		t.Fatalf("the least recently used corpus survived a publish over the budget: %v", err)
+	}
+}
+
+// TestCacheBudgetSkipsAWarmSearchAfterAPeerPublish publishes a corpus in a
+// CLI process. Then this process runs a warm search of the corpus, over the
+// budget. The warm search published nothing, so its eviction step plans
+// nothing, and the old corpus stays.
+func TestCacheBudgetSkipsAWarmSearchAfterAPeerPublish(t *testing.T) {
+	requireTools(t)
+	f := newGraphFixture(t)
+	f.graphFile("folder/a.txt", "zqpeerpublishmarker")
+	root := t.TempDir()
+	t.Setenv(envCacheDir, root)
+	args := []string{"--lexical-only", "zqpeerpublishmarker", f.path("folder")}
+	if peer := runCLIProcessWithCache(t, root, f.path("folder"), args, []string{envCacheBudget + "=1G"}); peer.code != 0 {
+		t.Fatalf("peer search: code=%d stderr=%q", peer.code, peer.stderr)
+	}
+	older := seedCorpus(t, root, fakeCorpusHash(101), time.Now().Add(-48*time.Hour))
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes/2))
+	if got := graphSearch(t, "zqpeerpublishmarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("found %v, want 1 file", got)
+	}
+	if _, err := os.Stat(older); err != nil {
+		t.Fatalf("a warm search evicted a corpus after the publish of another command: %v", err)
+	}
+}
+
+// TestCacheBudgetSkipsASecondCommandThatPublishedNothing runs two searches
+// in this process. The first publishes the corpus. The second is a warm
+// search over the budget. It published nothing, so its eviction step plans
+// nothing, and the old corpus stays. A benchmark loop runs such commands.
+func TestCacheBudgetSkipsASecondCommandThatPublishedNothing(t *testing.T) {
+	requireTools(t)
+	f := newGraphFixture(t)
+	f.graphFile("folder/a.txt", "zqsecondcommandmarker")
+	setTestUserCache(t)
+	root, err := seekUserCacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envCacheBudget, "1G")
+	if got := graphSearch(t, "zqsecondcommandmarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("first search: found %v, want 1 file", got)
+	}
+	older := seedCorpus(t, root, fakeCorpusHash(101), time.Now().Add(-48*time.Hour))
+	t.Setenv(envCacheBudget, strconv.Itoa(seededCorpusBytes/2))
+	if got := graphSearch(t, "zqsecondcommandmarker", f.path("folder")); len(got) != 1 {
+		t.Fatalf("second search: found %v, want 1 file", got)
+	}
+	if _, err := os.Stat(older); err != nil {
+		t.Fatalf("a warm command evicted a corpus after the publish of an earlier command: %v", err)
+	}
+}
+
 // TestBytecapFixtureSearchesToTheEnd puts 3 sparse 3.9 GiB files next to a
 // text file: no byte or file count stops the search. The sparse files hold
 // zeros, so the index keeps them by name only. Under a 1G budget, only the
@@ -180,11 +269,14 @@ func TestBytecapFixtureSearchesToTheEnd(t *testing.T) {
 	}
 }
 
-// budgetFolder writes 41 Go files with 109,749 bytes of text into dir.
-func budgetFolder(t *testing.T, dir string) {
+// budgetFolder writes strict.go and docs more Go files into dir. With 1 doc the
+// folder has 2,472 bytes of text, and with 40 docs it has 109,749 bytes. A test
+// whose expected values do not depend on that size uses 1 doc, so the stub model
+// embeds far fewer rows.
+func budgetFolder(t *testing.T, dir string, docs int) {
 	t.Helper()
 	writeFileAt(t, dir, "strict.go", "package sample\n// alpha beta\n")
-	for i := range 40 {
+	for i := range docs {
 		writeFileAt(t, dir, fmt.Sprintf("f%02d.go", i),
 			"package sample\n// alpha lexical candidate "+strings.Repeat(fmt.Sprintf("word%d ", i), 400)+"\n")
 	}
@@ -213,14 +305,14 @@ func budgetGitKind(t *testing.T, dir, kind string) {
 // the budget just above the node's size. The first search by meaning would
 // add vectors, so it stops before any build, as a cold search does. A dirty
 // Git node adds the vectors of the commit and of the overlay; a node with no
-// commit adds the overlay only.
+// commit adds the overlay only. The stopped search starts no model.
 func TestCacheBudgetCountsVectorBuild(t *testing.T) {
 	requireTools(t)
 	for _, kind := range []string{"folder", "git", "dirty", "no-head"} {
 		t.Run(kind, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
-			budgetFolder(t, root)
+			budgetFolder(t, root, 1)
 			budgetGitKind(t, root, kind)
 			t.Chdir(t.TempDir())
 			if _, err := seek(t, "--lexical-only", "alpha beta", root); err != nil {
@@ -230,11 +322,14 @@ func TestCacheBudgetCountsVectorBuild(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+1<<10, 10))
-			_, _, err = stubSearch(t, payloadFar, "alpha beta", root)
+			t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+1<<10, 10))
+			_, model, err := stubSearch(t, payloadFar, "alpha beta", root)
 			budgetErr, ok := errors.AsType[*cacheBudgetError](err)
 			if !ok {
 				t.Fatalf("err=%v, want a cache budget error", err)
+			}
+			if n := model.starts.Load() + model.prepares.Load() + model.closes.Load(); n != 0 {
+				t.Fatalf("the stopped search made %d model calls, want 0", n)
 			}
 			// Only the vectors are new: the growth is above 0 and below the
 			// planned size.
@@ -254,7 +349,7 @@ func TestCacheLedgerMatchesDirAfterVectorBind(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	folder := t.TempDir()
-	budgetFolder(t, folder)
+	budgetFolder(t, folder, 1)
 	t.Chdir(t.TempDir())
 	if _, err := seek(t, "--lexical-only", "alpha beta", folder); err != nil {
 		t.Fatal(err)
@@ -287,7 +382,7 @@ func TestCacheLedgerMatchesDirAfterVectorBind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no ledger entry: %v", err)
 	}
-	if got, want := string(data), strconv.FormatInt(corpusDirSize(plans[0].cacheDir), 10); got != want {
+	if got, want := string(data), strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir), 10); got != want {
 		t.Fatalf("ledger=%s, corpus=%s", got, want)
 	}
 }
@@ -314,13 +409,13 @@ func TestOpportunisticGCKeepsCorporaOfTheCommand(t *testing.T) {
 }
 
 // TestCacheBudgetCountsCommittedChangeAfterHeadMove moves HEAD to a commit
-// with 2 MB of new text: the estimate counts it.
+// with 152 KB of new text: the estimate counts it.
 func TestCacheBudgetCountsCommittedChangeAfterHeadMove(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	repo := initGitRepo(t, "seed.go", "package sample\n// zqheadmovemarker\n")
 	gitRunIn(t, repo, "checkout", "-q", "-b", "big")
-	writeFileAt(t, repo, "big.txt", strings.Repeat("zqheadmovemarker some committed text\n", 56<<10))
+	writeFileAt(t, repo, "big.txt", strings.Repeat("zqheadmovemarker some committed text\n", 4<<10))
 	gitRunIn(t, repo, "add", ".")
 	gitRunIn(t, repo, "commit", "-q", "-m", "big")
 	gitRunIn(t, repo, "checkout", "-q", "-")
@@ -332,7 +427,7 @@ func TestCacheBudgetCountsCommittedChangeAfterHeadMove(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+64<<10, 10))
+	t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+64<<10, 10))
 	gitRunIn(t, repo, "checkout", "-q", "big")
 	err = seekRoot(context.Background(), t, nil, "--lexical-only", "zqheadmovemarker", repo)
 	if _, ok := errors.AsType[*cacheBudgetError](err); !ok {
@@ -377,7 +472,7 @@ func TestCacheBudgetBinaryCountsZeroEverywhere(t *testing.T) {
 // TestCacheBudgetCountsColdVectorBytes checks the cold estimate of one node,
 // with and without vectors, against hand-worked byte counts. budgetFolder
 // holds 109,749 bytes, and the dirty strict.go holds 35. The estimate counts
-// 2.76 index bytes and 14.4 vector bytes per content byte, rounded down. A
+// 2.76 index bytes and 10.5 vector bytes per content byte, rounded down. A
 // dirty Git node adds the vectors of the commit and of the overlay; a node
 // with no commit adds the overlay only.
 func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
@@ -386,29 +481,29 @@ func TestCacheBudgetCountsColdVectorBytes(t *testing.T) {
 		kind             string
 		lexical, vectors int64
 	}{
-		// 109,749 × 2.76 index bytes; 109,749 × (2.76 + 14.4) with vectors.
-		{kind: "folder", lexical: 302_907, vectors: 1_883_292},
-		// (109,749 + 35) × 2.76 index bytes; with vectors, add 109,749 × 14.4
-		// for the commit and 35 × 14.4 for the overlay.
-		{kind: "dirty", lexical: 303_003, vectors: 303_003 + 1_580_385 + 504},
-		// 109,749 × 2.76 index bytes; with vectors, add 109,749 × 14.4 for the
+		// 109,749 × 2.76 index bytes; 109,749 × (2.76 + 10.5) with vectors.
+		{kind: "folder", lexical: 302_907, vectors: 1_455_271},
+		// (109,749 + 35) × 2.76 index bytes; with vectors, add 109,749 × 10.5
+		// for the commit and 35 × 10.5 for the overlay.
+		{kind: "dirty", lexical: 303_003, vectors: 303_003 + 1_152_364 + 367},
+		// 109,749 × 2.76 index bytes; with vectors, add 109,749 × 10.5 for the
 		// overlay.
-		{kind: "no-head", lexical: 302_907, vectors: 302_907 + 1_580_385},
+		{kind: "no-head", lexical: 302_907, vectors: 302_907 + 1_152_364},
 	} {
 		t.Run(row.kind, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
-			budgetFolder(t, root)
+			budgetFolder(t, root, 40)
 			budgetGitKind(t, root, row.kind)
 			plans, err := planCorpora(context.Background(), []string{root})
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			lexical, _, err := plans[0].behavior.estimate(t.Context(), plans[0], false, false)
+			lexical, _, err := plans[0].behavior.estimate(t.Context(), plans[0], nil, false, func() {})
 			if err != nil || lexical != row.lexical {
 				t.Fatalf("lexical estimate %d (err=%v), want %d", lexical, err, row.lexical)
 			}
-			vectors, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+			vectors, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 			if err != nil || !rebuild || vectors != row.vectors {
 				t.Fatalf("estimate with vectors %d (rebuild=%t err=%v), want %d", vectors, rebuild, err, row.vectors)
 			}
@@ -443,7 +538,7 @@ func TestCacheBudgetStopNamesTextSearchWhenItFits(t *testing.T) {
 	setTestUserCache(t)
 	folder := t.TempDir()
 	// 8,390 bytes of content: its text index is about 23 KB, and with vectors
-	// about 144 KB (zoektIndexRatio, semanticBytesPerContentByte).
+	// about 111 KB (zoektIndexRatio, semanticBytesPerContentByte).
 	for index := range 40 {
 		writeFileAt(t, folder, fmt.Sprintf("f%02d.go", index),
 			fmt.Sprintf("package p\n// Foo%d alpha beta\n%s", index, strings.Repeat("// filler text line\n", 9)))
@@ -555,11 +650,11 @@ func TestFolderReaderTransientErrorDoesNotPublish(t *testing.T) {
 	f.graphFile("folder/a.txt", "zqtransientmarker")
 	setTestUserCache(t)
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "a.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	err := seekRoot(context.Background(), t, nil, "--lexical-only", "zqtransientmarker", f.path("folder"))
 	folderOpenFile = realOpen
@@ -577,15 +672,6 @@ func TestFolderReaderTransientErrorDoesNotPublish(t *testing.T) {
 	if got := graphSearch(t, "zqtransientmarker", f.path("folder")); len(got) != 1 {
 		t.Fatalf("the next search found %v, want the content", got)
 	}
-}
-
-// gitInitCommitAll makes dir a Git repository with all its files in one
-// commit.
-func gitInitCommitAll(t *testing.T, dir string) {
-	t.Helper()
-	initEmptyGitRepoNoRemoteAt(t, dir)
-	gitRunIn(t, dir, "add", ".")
-	gitRunIn(t, dir, "commit", "-q", "-m", "initial")
 }
 
 // budgetSearchFiles runs a search and counts the files that it prints.
@@ -606,7 +692,7 @@ func TestCacheBudgetCleanAgainAfterDirtyBuildFits(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	gitInitCommitAll(t, root)
 	t.Chdir(t.TempDir())
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
@@ -621,7 +707,7 @@ func TestCacheBudgetCleanAgainAfterDirtyBuildFits(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+1<<10, 10))
+	t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+1<<10, 10))
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 		t.Fatalf("the clean search stopped: %v", err)
 	}
@@ -649,7 +735,7 @@ func TestCacheBudgetCountsDirtyAndFolderDelta(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			t.Setenv(envCacheBudget, strconv.FormatInt(corpusDirSize(plans[0].cacheDir)+64<<10, 10))
+			t.Setenv(envCacheBudget, strconv.FormatInt(walkedCorpusBytes(t, plans[0].cacheDir)+64<<10, 10))
 			writeFileAt(t, root, "big.txt", text)
 			err = seekRoot(context.Background(), t, nil, "--lexical-only", "zqdeltamarker", root)
 			if _, ok := errors.AsType[*cacheBudgetError](err); !ok {
@@ -701,7 +787,7 @@ func TestFolderReaderTransientErrorOnWarmFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	folder := t.TempDir()
-	budgetFolder(t, folder)
+	budgetFolder(t, folder, 1)
 	t.Chdir(t.TempDir())
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", folder); err != nil {
 		t.Fatal(err)
@@ -711,13 +797,13 @@ func TestFolderReaderTransientErrorOnWarmFolder(t *testing.T) {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
 	before := readStateFile(plans[0].cacheDir)
-	writeFileAt(t, folder, "f07.go", "package sample\n// alpha beta zqwarmtransient\n")
+	writeFileAt(t, folder, "f00.go", "package sample\n// alpha beta zqwarmtransient\n")
 	realOpen := folderOpenFile
-	folderOpenFile = func(path string) (*os.File, error) {
-		if filepath.Base(path) == "f07.go" {
+	folderOpenFile = func(ctx context.Context, path string) (*os.File, error) {
+		if filepath.Base(path) == "f00.go" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	// A warm folder whose update fails serves its old index with a warning.
 	_, _, _ = stubSearch(t, payloadFar, "alpha beta", folder)
@@ -747,11 +833,11 @@ func TestDirtyReaderTransientErrorDoesNotPublish(t *testing.T) {
 	setTestUserCache(t)
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "d.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	err := seekRoot(context.Background(), t, nil, "--lexical-only", "zqdirtytransient", repo)
 	dirtyOpenFile = realOpen
@@ -786,9 +872,11 @@ func TestDirtyFileReadAgainAfterChmod(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
-	// The fingerprint of d.txt must change with its mode alone, for any user.
+	// The state hash of the node (gitCorpusStateHash) must change with the
+	// mode of d.txt alone, for any user.
+	paths := gitPaths{RepoDir: repo, CommonDir: filepath.Join(repo, ".git")}
 	dirty := repoState{Files: []string{"d.txt"}}
-	unreadable := repoStateFingerprint(repo, dirty)
+	unreadable := gitCorpusStateHash(paths, dirty)
 	unreadableHeaders := 0
 	if file, err := os.Open(path); err == nil {
 		_ = file.Close()
@@ -801,7 +889,7 @@ func TestDirtyFileReadAgainAfterChmod(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if repoStateFingerprint(repo, dirty) == unreadable {
+	if gitCorpusStateHash(paths, dirty) == unreadable {
 		t.Fatal("the chmod did not change the fingerprint of d.txt, so a search would not read it again")
 	}
 	if _, headers := searchHeaders(t, "zqdirtychmod", repo); len(headers) != 1 {
@@ -880,11 +968,11 @@ func TestDirtyReadErrorKeepsTheLiveFamily(t *testing.T) {
 	}
 	writeFixtureFile(t, filepath.Join(repo, "b.txt"), "zqlive alpha beta dirty b changed\n")
 	realOpen := dirtyOpenFile
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if filepath.Base(path) == "b.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	out, got := strict()
 	if !slices.Equal(got, []string{"a.txt", "c.txt", "u.txt"}) || !strings.Contains(out, oneNameOnlyNotice) {
@@ -941,11 +1029,11 @@ func TestDirtyReadErrorPrintsNoStaleText(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(repo, "b.txt"), "plain b changed\n")
 	writeFixtureFile(t, filepath.Join(repo, "c.txt"), "zqnewdirty edited\n")
 	realOpen := dirtyOpenFile
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if base := filepath.Base(path); base == "b.txt" || base == "c.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	defer func() { dirtyOpenFile = realOpen }()
 	if out, headers := searchHeaders(t, "zqgonetext", "."); len(headers) != 0 {
@@ -1010,7 +1098,7 @@ func TestUncommittedStageIsSwept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-2 * buildTmpMaxAge)
+	old := time.Now().Add(-2 * cacheTempMaxAge)
 	if err := os.Chtimes(stage.dir, old, old); err != nil {
 		t.Fatal(err)
 	}
@@ -1025,8 +1113,7 @@ func TestUncommittedStageIsSwept(t *testing.T) {
 
 // TestKeptFileReadAloneNextTime makes the read of one dirty file fail with
 // EIO. The build publishes the rest with a pending manifest. So the next
-// search opens only that file (a delta) and does not build the committed
-// family again.
+// search opens only that file (a delta).
 func TestKeptFileReadAloneNextTime(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -1040,7 +1127,7 @@ func TestKeptFileReadAloneNextTime(t *testing.T) {
 	var opened []string
 	var mu sync.Mutex
 	fail := true
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		mu.Lock()
 		opened = append(opened, filepath.Base(path))
 		failing := fail && filepath.Base(path) == "b.txt"
@@ -1048,7 +1135,7 @@ func TestKeptFileReadAloneNextTime(t *testing.T) {
 		if failing {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	if _, headers := searchHeaders(t, "zqkept", repo); len(headers) != 3 {
 		t.Fatalf("during the error: %v, want a.txt, c.txt, d.txt", headers)
@@ -1107,11 +1194,11 @@ func TestEMFILEInAFullRebuildKeepsTheLiveFamily(t *testing.T) {
 	}
 	realOpen := dirtyOpenFile
 	t.Cleanup(func() { dirtyOpenFile = realOpen })
-	dirtyOpenFile = func(path string) (*os.File, error) {
+	dirtyOpenFile = func(ctx context.Context, path string) (*os.File, error) {
 		if base := filepath.Base(path); base == "b.txt" || base == "d.txt" || base == "e.txt" {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
 		}
-		return realOpen(path)
+		return realOpen(ctx, path)
 	}
 	// The update fails, and the search serves the live family.
 	got := search()
@@ -1131,7 +1218,7 @@ func TestCacheBudgetEstimatesAnOrphanBranch(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	gitInitCommitAll(t, root)
 	if _, err := seek(t, "--lexical-only", "alpha beta", root); err != nil {
 		t.Fatal(err)
@@ -1141,9 +1228,9 @@ func TestCacheBudgetEstimatesAnOrphanBranch(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	for _, vectors := range []bool{false, true} {
-		if _, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], vectors, false); err != nil || !rebuild {
-			t.Fatalf("vectors=%t: rebuild=%t err=%v, want a rebuild with no error", vectors, rebuild, err)
+	for _, q := range []*budgetQuery{nil, {}} {
+		if _, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], q, false, func() {}); err != nil || !rebuild {
+			t.Fatalf("vectors=%t: rebuild=%t err=%v, want a rebuild with no error", q != nil, rebuild, err)
 		}
 	}
 }
@@ -1156,7 +1243,7 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 40)
 	gitInitCommitAll(t, root)
 	writeFileAt(t, root, "strict.go", "package sample\n// alpha beta dirty\n")
 	if _, err := seek(t, "--lexical-only", "alpha beta", root); err != nil {
@@ -1166,16 +1253,18 @@ func TestCacheBudgetCountsOnlyVectorsForACurrentTextIndex(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// The commit holds the 109,749 bytes of budgetFolder: strict.go (29),
 	// f00.go to f09.go (2,443 each), f10.go to f39.go (2,843 each). The dirty
-	// strict.go holds 35 bytes. At 14.4 vector bytes per content byte, their
-	// vectors are 1,580,385 and 504 bytes.
-	const want = 1_580_385 + 504
-	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
+	// strict.go holds 35 bytes. At 10.5 vector bytes per content byte, their
+	// vectors are 1,152,364 and 367 bytes.
+	const want = 1_152_364 + 367
+	// The estimate adds to the ledger size; a private index copy that the
+	// capture made after the last publish is not in it yet.
+	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (vectors of the commit and of the dirty file only)", got, want)
 	}
 }
@@ -1191,7 +1280,7 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			setTestUserCache(t)
 			root := t.TempDir()
-			budgetFolder(t, root)
+			budgetFolder(t, root, 1)
 			budgetGitKind(t, root, kind)
 			if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 				t.Fatal(err)
@@ -1209,14 +1298,16 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 			if err != nil || len(plans) != 1 {
 				t.Fatalf("plans=%d err=%v", len(plans), err)
 			}
-			bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+			bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 			if err != nil || !rebuild {
 				t.Fatalf("rebuild=%t err=%v", rebuild, err)
 			}
-			// added.go holds 153,025 bytes. At 14.4 vector bytes per content
-			// byte, its vectors are 2,203,560 bytes.
-			const want = 2_203_560
-			got := bytes - corpusDirSize(plans[0].cacheDir)
+			// added.go holds 153,025 bytes. At 10.5 vector bytes per content
+			// byte, its vectors are 1,606,762 bytes.
+			const want = 1_606_762
+			// The estimate adds to the ledger size; a private index copy that the
+			// capture made after the last publish is not in it yet.
+			got := bytes - publishedCorpusBytes(plans[0].cacheDir)
 			// Git counts the commit range from the vectors' commit: the new
 			// file alone. The folder counts all content (its vectors hold an
 			// older state).
@@ -1230,6 +1321,91 @@ func TestCacheBudgetCountsVectorsBehindTheTextIndex(t *testing.T) {
 	}
 }
 
+// TestCacheBudgetCountsEveryFileOfAPartialFolder builds the vectors of the
+// files that one filtered search selects. The probe pass of the next estimate
+// of a search with no filter counts the vectors of every other file. A partial
+// generation does not count as present (semanticManifestPresent), and the
+// build embeds the files that it lacks. The temporary folder of one CI runner
+// holds "f0", so an absolute operand made file:f0 match every file. So the
+// test searches "." from the fixture folder.
+func TestCacheBudgetCountsEveryFileOfAPartialFolder(t *testing.T) {
+	requireTools(t)
+	setTestUserCache(t)
+	root := t.TempDir()
+	budgetFolder(t, root, 40)
+	t.Chdir(root)
+	if _, _, err := stubSearch(t, payloadFar, "zqalpha file:f0", "."); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatal(err)
+	}
+	plans, err := planCorpora(t.Context(), []string{"."})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, true, func() {})
+	if err != nil || !rebuild {
+		t.Fatalf("rebuild=%t err=%v", rebuild, err)
+	}
+	// strict.go (29 bytes) and f10.go to f39.go (2,843 bytes each) hold
+	// 85,319 bytes. At 10.5 vector bytes per content byte, their vectors are
+	// 895,849 bytes.
+	const want = 895_849
+	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
+		t.Fatalf("added bytes %d, want %d (the vectors of every other file)", got, want)
+	}
+}
+
+// TestCacheBudgetCountsNoFileThatAPartialFolderHolds runs one filtered search,
+// then estimates and runs the same search again. Its partial generation holds
+// every file that the query selects. The first pass counts the vectors of
+// every file, and the probe pass adds nothing. So the search passes a budget
+// below the vectors of every file, and also a budget below its published size.
+// The temporary folder of one CI runner holds "f0", so an absolute operand
+// made file:f0 match every file. So the test searches "." from the fixture
+// folder.
+func TestCacheBudgetCountsNoFileThatAPartialFolderHolds(t *testing.T) {
+	requireTools(t)
+	setTestUserCache(t)
+	root := t.TempDir()
+	budgetFolder(t, root, 40)
+	t.Chdir(root)
+	const search = "zqalpha file:f0"
+	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatal(err)
+	}
+	plans, err := planCorpora(t.Context(), []string{"."})
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	qp, err := planQuery(search, semanticSearch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := publishedCorpusBytes(plans[0].cacheDir)
+	// budgetFolder holds 109,749 bytes of content. At 10.5 vector bytes per
+	// content byte, their vectors are 1,152,364 bytes.
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, false, func() {})
+	if err != nil || !rebuild || bytes != published+1_152_364 {
+		t.Fatalf("first pass: bytes=%d rebuild=%t err=%v, want the published %d and the vectors of every file", bytes, rebuild, err, published)
+	}
+	// A node that does not rebuild gives 0 bytes: the caller counts its
+	// ledger size.
+	bytes, rebuild, err = plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{query: qp}, true, func() {})
+	if err != nil || rebuild || bytes != 0 {
+		t.Fatalf("probe pass: bytes=%d rebuild=%t err=%v, want 0 bytes and no rebuild", bytes, rebuild, err)
+	}
+	// The budget adds half of the vectors of every file, so the first pass
+	// alone would stop this search.
+	t.Setenv(envCacheBudget, strconv.FormatInt(published+576_182, 10))
+	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatalf("second search under the budget: %v", err)
+	}
+	// The search builds nothing, so the cache cannot grow.
+	t.Setenv(envCacheBudget, strconv.FormatInt(published/2, 10))
+	if _, _, err := stubSearch(t, payloadFar, search, "."); err != nil && !errors.Is(err, errNoMatch) {
+		t.Fatalf("third search under a budget below the published size: %v", err)
+	}
+}
+
 // TestCacheBudgetCountsTheChangedFilesOfABoundFolder builds a folder's vectors,
 // edits one file, and estimates the next search with vectors. The vectors hold
 // the published state, so the build adds the text and vectors of the edited
@@ -1238,7 +1414,7 @@ func TestCacheBudgetCountsTheChangedFilesOfABoundFolder(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 		t.Fatal(err)
 	}
@@ -1248,14 +1424,14 @@ func TestCacheBudgetCountsTheChangedFilesOfABoundFolder(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// The edit holds 36 bytes: 99 text index bytes at 2.76 per content byte,
-	// and 518 vector bytes at 14.4 per content byte.
-	const want = 99 + 518
-	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
+	// and 378 vector bytes at 10.5 per content byte.
+	const want = 99 + 378
+	if got := bytes - walkedCorpusBytes(t, plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the text and vectors of the edited file)", got, want)
 	}
 }
@@ -1269,7 +1445,7 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	root := t.TempDir()
-	budgetFolder(t, root)
+	budgetFolder(t, root, 1)
 	gitInitCommitAll(t, root)
 	if _, _, err := stubSearch(t, payloadFar, "alpha beta", root); err != nil {
 		t.Fatal(err)
@@ -1282,14 +1458,16 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("plans=%d err=%v", len(plans), err)
 	}
-	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false)
+	bytes, rebuild, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {})
 	if err != nil || !rebuild {
 		t.Fatalf("rebuild=%t err=%v", rebuild, err)
 	}
 	// added.go holds 14,425 bytes: 39,813 text index bytes at 2.76 per
-	// content byte, and 207,720 vector bytes at 14.4 per content byte.
-	const want = 39_813 + 207_720
-	if got := bytes - corpusDirSize(plans[0].cacheDir); got != want {
+	// content byte, and 151,462 vector bytes at 10.5 per content byte.
+	const want = 39_813 + 151_462
+	// The estimate adds to the ledger size; a private index copy that the
+	// capture made after the last publish is not in it yet.
+	if got := bytes - publishedCorpusBytes(plans[0].cacheDir); got != want {
 		t.Fatalf("added bytes %d, want %d (the text and vectors of the new file)", got, want)
 	}
 	// The vectors hold the text index's commit, so the estimate reuses the
@@ -1299,7 +1477,7 @@ func TestCacheBudgetCountsACommitAfterTheVectors(t *testing.T) {
 exec "$SEEK_TEST_REAL_GIT" "$@"
 `)
 	t.Setenv("SEEK_TEST_GIT_CALLS", calls)
-	if _, _, err := plans[0].behavior.estimate(t.Context(), plans[0], true, false); err != nil {
+	if _, _, err := plans[0].behavior.estimate(t.Context(), plans[0], &budgetQuery{}, false, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	logged, _ := os.ReadFile(calls)
@@ -1328,5 +1506,99 @@ func TestChangedFolderCandidatesSkipsRemovedFiles(t *testing.T) {
 	}
 	if !slices.Equal(changed, []string{"d", "f"}) {
 		t.Fatalf("changed files %v, want [d f]", changed)
+	}
+}
+
+// TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes adds a symbolic link in
+// a commit. The index reads a link blob (its target), so the estimate of the
+// commit range counts its 37 bytes, with and without the probe. The estimate
+// of the whole commit counts the link and the file the same way. Without the
+// probe it reads the sizes of git ls-tree -l, and with it the blobs.
+func TestCommittedDeltaBytesCountsASymlinkAsTheBuildDoes(t *testing.T) {
+	requireGit(t)
+	const content = "package main\n"
+	dir := initGitRepoNoRemote(t, "a.go", content)
+	from := gitOutputIn(t, dir, "rev-parse", "HEAD")
+	target := strings.Repeat("t", 37)
+	if err := os.Symlink(target, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	gitRunIn(t, dir, "add", "link")
+	gitRunIn(t, dir, "commit", "-q", "-m", "add a link")
+	to := gitOutputIn(t, dir, "rev-parse", "HEAD")
+	paths := gitPaths{RepoDir: dir}
+	for _, probe := range []bool{false, true} {
+		if got, err := committedDeltaBytes(t.Context(), paths, from, to, probe); err != nil || got != int64(len(target)) {
+			t.Errorf("committedDeltaBytes(probe=%t) = %d, %v; want %d", probe, got, err, len(target))
+		}
+		want := int64(len(content) + len(target))
+		if got, err := committedContentBytes(t.Context(), paths, to, probe); err != nil || got != want {
+			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
+		}
+	}
+}
+
+// budgetTestNode is a node kind whose estimate gives fixed values, so a test
+// can plan many nodes with no index.
+type budgetTestNode struct {
+	bytes   int64
+	rebuild bool
+}
+
+func (budgetTestNode) prepare(context.Context, node, searchExecution) (openedNode, error) {
+	return openedNode{}, nil
+}
+
+func (n budgetTestNode) estimate(_ context.Context, _ node, _ *budgetQuery, _ bool, rebuilding func()) (int64, bool, error) {
+	if n.rebuild {
+		rebuilding()
+	}
+	return n.bytes, n.rebuild, nil
+}
+
+// TestPlannedCacheBytesCountsTheLedgersOfReusedNodes plans three nodes: one
+// rebuilds, and two keep their index. The total is the new bytes of the
+// first and the ledger sizes of the other two. With no rebuild the total is
+// 0, because the caller reads no total then.
+func TestPlannedCacheBytesCountsTheLedgersOfReusedNodes(t *testing.T) {
+	ledger := func(size int64) string {
+		dir := t.TempDir()
+		if err := writeCacheFile(dir, corpusSizeFile, strconv.FormatInt(size, 10)); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	plans := []node{
+		{cacheDir: t.TempDir(), behavior: budgetTestNode{bytes: 100, rebuild: true}},
+		{cacheDir: ledger(20), behavior: budgetTestNode{}},
+		{cacheDir: ledger(3), behavior: budgetTestNode{}},
+	}
+	if got, rebuilds, err := plannedCacheBytes(t.Context(), plans, nil, false); err != nil || !rebuilds || got != 123 {
+		t.Fatalf("planned=%d rebuilds=%v err=%v, want 123 bytes and a rebuild", got, rebuilds, err)
+	}
+	if got, rebuilds, err := plannedCacheBytes(t.Context(), plans[1:], nil, false); err != nil || rebuilds || got != 0 {
+		t.Fatalf("planned=%d rebuilds=%v err=%v, want 0 bytes and no rebuild", got, rebuilds, err)
+	}
+}
+
+// TestPlannedCacheBytesReadsNoLedgerAfterACancel cancels the check before it
+// starts. One node rebuilds, and the other has a stale ledger: its read would
+// walk the corpus. The check returns the cancel and writes no ledger.
+func TestPlannedCacheBytesReadsNoLedgerAfterACancel(t *testing.T) {
+	stale := t.TempDir()
+	if err := writeStateFile(stale, "state"); err != nil {
+		t.Fatal(err)
+	}
+	plans := []node{
+		{cacheDir: t.TempDir(), behavior: budgetTestNode{bytes: 100, rebuild: true}},
+		{cacheDir: stale, behavior: budgetTestNode{}},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := plannedCacheBytes(ctx, plans, nil, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v, want the cancel", err)
+	}
+	if _, err := os.Stat(filepath.Join(stale, corpusSizeFile)); !os.IsNotExist(err) {
+		t.Fatalf("a canceled check read the stale ledger: %v", err)
 	}
 }

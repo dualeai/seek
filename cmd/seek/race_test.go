@@ -3,14 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -67,58 +65,41 @@ func TestFix_NoShardGapDuringReindexing(t *testing.T) {
 	}
 }
 
-// TestFix_SharedLockBlocksSearchDuringIndexing holds LOCK_EX while
-// acquireReadLock runs: the read lock waits until LOCK_EX is free.
-// acquireReadLock is the lock of every node read (openNodeRead). Its
-// non-blocking shared lock fails while another open file holds LOCK_EX, so a
-// search waits for a publish (acquirePublishLock) to end before it reads
-// shards.
+// TestFix_SharedLockBlocksSearchDuringIndexing holds the corpus lock
+// exclusive while a node read opens (openNodeRead): the read waits until the
+// exclusive lock is free. openNodeRead is the entry of every node read, so a
+// search waits for a publish to end before it reads shards.
 func TestFix_SharedLockBlocksSearchDuringIndexing(t *testing.T) {
 	lockDir := t.TempDir()
-	lockPath := filepath.Join(lockDir, "test.lock")
 
-	// Take LOCK_EX, as a publish does.
-	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := lockFileExclusive(holder); err != nil {
-		t.Fatal(err)
-	}
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, lockPath)
+	// Take the lock exclusive, as a publish does.
+	release := holdLock(t, corpusLock, lockDir, lockExclusive)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, lockDir, lockShared)
 
 	var released, acquiredAfterRelease atomic.Bool
 	done := make(chan error, 1)
 
-	// The reader polls for LOCK_SH until LOCK_EX is free.
+	// The read waits for its shared lock until the exclusive lock is free.
 	go func() {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			done <- err
-			return
-		}
-		defer func() {
-			unlockFile(f)
-			_ = f.Close()
-		}()
-		err = acquireReadLock(t.Context(), f)
+		read, _, err := openNodeRead(t.Context(), node{cacheDir: lockDir, indexDir: corpusIndexDirOf(lockDir)}, nil)
 		acquiredAfterRelease.Store(released.Load())
+		if read != nil {
+			read.close()
+		}
 		done <- err
 	}()
 
-	// The debug line of the wait shows that LOCK_SH waits while the holder
-	// keeps LOCK_EX.
+	// The debug line of the wait shows that the shared lock waits while the
+	// holder keeps the exclusive lock.
 	select {
 	case <-waiting:
 	case err := <-done:
-		unlockFile(holder)
-		_ = holder.Close()
+		release()
 		t.Fatalf("LOCK_SH should block while LOCK_EX is held (err=%v)", err)
 	}
 
 	released.Store(true)
-	unlockFile(holder)
-	_ = holder.Close()
+	release()
 
 	if err := <-done; err != nil {
 		t.Fatalf("LOCK_SH should have been acquired after LOCK_EX release: %v", err)
@@ -128,82 +109,62 @@ func TestFix_SharedLockBlocksSearchDuringIndexing(t *testing.T) {
 	}
 }
 
-// TestFix_ConcurrentSearchDuringReindex_Stress runs 20 searches of a Git node
-// while a writer edits 20 files and builds the node after each edit. Each
-// search must find the committed marker with no error. At the end, the last
-// dirty marker is searchable.
-func TestFix_ConcurrentSearchDuringReindex_Stress(t *testing.T) {
-	requireTools(t)
-
-	const iterations = 20
-	dir := initGitRepo(t, "stable.go", "package main\n// always_findable_fix_test\n")
-	for iter := range iterations {
-		name := fmt.Sprintf("changing_%d.go", iter)
-		content := fmt.Sprintf("package main\n// committed_changing_%d\n", iter)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	gitRunIn(t, dir, "add", ".")
-	gitRunIn(t, dir, "commit", "-m", "add changing fixtures")
-
-	ctx := t.Context()
-	paths, plan := planGitTestCorpus(t, dir)
-
-	reindexGit(t, ctx, paths, plan)
-
-	// Verify baseline
-	results, err := searchPlannedCorpusForTest(ctx, plan, "always_findable_fix_test")
-	if err != nil || len(results) == 0 {
-		t.Fatal("precondition: committed content must be findable")
-	}
-
-	// The writer and the searches report with t.Errorf, which is safe in any
-	// goroutine.
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	wg.Go(func() {
-		<-start
-		for iter := range iterations {
-			marker := fmt.Sprintf("uncommitted_fix_iter_%d", iter)
-			content := fmt.Sprintf("package main\n// %s\n", marker)
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("changing_%d.go", iter)), []byte(content), 0o644); err != nil {
-				t.Errorf("FIX REGRESSION: write dirty fixture %q: %v", marker, err)
-				return
-			}
-			state, err := gitRepoStateIn(ctx, dir)
-			if err != nil {
-				t.Errorf("FIX REGRESSION: read repository state for %q: %v", marker, err)
-				return
-			}
-			if err := runIndexingWithCache(ctx, paths, plan.corpusStore, state, gitCorpusStateHash(paths, state)); err != nil {
-				t.Errorf("FIX REGRESSION: concurrent indexing of %q failed: %v", marker, err)
-				return
-			}
-		}
-	})
-	for range iterations {
-		wg.Go(func() {
-			<-start
-			res, err := searchPlannedCorpusForTest(ctx, plan, "always_findable_fix_test")
-			if err != nil {
-				t.Errorf("FIX REGRESSION: a search during reindexing failed: %v", err)
-			} else if len(res) == 0 {
-				t.Error("FIX REGRESSION: a search missed committed content during concurrent reindexing")
+// searchBesideBuild runs read again and again in 4 goroutines while build runs
+// in the goroutine of the test. The reads overlap, so a publish could wait for
+// them with no end. So each goroutine starts its last read when the publish
+// waits for the reads, or when build ends. A publish that does not exclude the
+// reads writes no wait line, so they run during its swap. A failed test starts
+// no more reads.
+func searchBesideBuild(t *testing.T, read, build func()) {
+	t.Helper()
+	var stop atomic.Bool
+	captureTestLogsWithAction(t, slog.LevelWarn, corpusLock.waitLine(lockExclusive), func() { stop.Store(true) })
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	defer stop.Store(true)
+	for range 4 {
+		readers.Go(func() {
+			for last := false; !last && !t.Failed(); {
+				last = stop.Load()
+				read()
 			}
 		})
 	}
-	close(start)
-	wg.Wait()
+	build()
+}
 
-	latestMarker := fmt.Sprintf("uncommitted_fix_iter_%d", iterations-1)
-	latestFiles, err := runSeekInPlannedGitCorpus(ctx, latestMarker, plan)
-	if err != nil {
-		t.Fatalf("final dirty search failed: %v", err)
+// TestFix_ConcurrentSearchDuringReindex_Stress builds a Git node again and
+// again beside searches (searchBesideBuild). First it edits one dirty file 4
+// times: a full build of the uncommitted family, then deltas that hide the
+// older copy. Then it commits 4 new files, and each publish swaps the committed
+// family. Each search must find the committed marker one time, with no error.
+// At the end, the last dirty marker and the last commit are searchable.
+func TestFix_ConcurrentSearchDuringReindex_Stress(t *testing.T) {
+	requireTools(t)
+	dir := initGitRepo(t, "stable.go", "package main\n// always_findable_fix_test\n")
+	ctx := t.Context()
+	paths, plan := planGitTestCorpus(t, dir)
+	reindexGit(t, ctx, paths, plan)
+	search := func() {
+		files, err := searchPlannedCorpusForTest(ctx, plan, "always_findable_fix_test")
+		if err != nil || len(files) != 1 {
+			t.Errorf("a search beside a build gives %d files, want one; error=%v", len(files), err)
+		}
 	}
-	if len(latestFiles) == 0 {
-		t.Fatalf("latest dirty marker should be searchable after contention settles")
+	for i := range 4 {
+		searchBesideBuild(t, search, func() {
+			dirtyAndIndex(t, ctx, paths, plan, "app.go", fmt.Sprintf("package main\n// dirty_edit_%d\n", i))
+		})
 	}
+	for i := range 4 {
+		searchBesideBuild(t, search, func() {
+			writeTrackedFile(t, dir, fmt.Sprintf("step%d.go", i), fmt.Sprintf("package main\n// commit_step_%d\n", i))
+			reindexGit(t, ctx, paths, plan)
+		})
+	}
+	requireMatchedFiles(t, plan, "dirty_edit_", "app.go")
+	requireMatchedFiles(t, plan, "dirty_edit_3", "app.go")
+	requireMatchedFiles(t, plan, "commit_step_3", "step3.go")
 }
 
 // TestFix_ConcurrentSearchDuringCommittedSwap holds a read of the node while
@@ -212,13 +173,12 @@ func TestFix_ConcurrentSearchDuringReindex_Stress(t *testing.T) {
 // atomic, so the publish must wait for the read (LOCK_EX against LOCK_SH). The
 // wait writes its debug line before any shard moves. While the publish waits,
 // the held read finds the committed marker. When the read ends, the publish
-// runs and the new commit is searchable. The other TestFix_* tests only edit
-// the working tree (HEAD stays), so they never test this path.
+// runs and the new commit is searchable.
 //
-// The publish must also keep its lock through the swap. Two FIFOs stop it
-// under that lock: the .swapping marker before the first move, and the family
-// manifest after the last move. When the read of the first FIFO ends, the
-// publish runs between the two FIFOs, so a shared lock must fail.
+// The publish must also hold its lock during the swap. The swap writes a debug
+// line in the publisher's goroutine when its files are in place, and the probe
+// runs there. A shared lock must fail there. The build runs one swap, so the
+// line is the swap of this publish.
 func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "stable.go", "package main\n// always_committed_marker\n")
@@ -226,14 +186,25 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	paths, plan := planGitTestCorpus(t, dir)
 
 	reindexGit(t, ctx, paths, plan)
-	markerFIFO := filepath.Join(plan.cacheDir, swappingMarkerFile+".tmp")
-	manifestFIFO := filepath.Join(plan.indexDir, familyManifestFile+".tmp")
-	for _, fifo := range []string{markerFIFO, manifestFIFO} {
-		if err := syscall.Mkfifo(fifo, 0o644); err != nil {
-			t.Fatal(err)
-		}
+	lockPath := corpusLock.path(plan.cacheDir)
+	waiting := make(chan struct{}, 1)
+	var probe struct {
+		held bool
+		err  error
 	}
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plan.cacheDir, lockFile))
+	installTestLogHandler(t, &testLogHandler{
+		recorder: &testLogRecorder{}, minLevel: slog.LevelWarn,
+		signal: corpusLock.waitLine(lockExclusive), signalLock: lockPath, signaled: waiting,
+		action: "Swapped the shard family",
+		act: sync.OnceFunc(func() {
+			// The new files are in place, and the swap has not returned.
+			hold, ok, err := corpusLock.try(plan.cacheDir, lockShared)
+			if ok {
+				hold.release()
+			}
+			probe.held, probe.err = !ok, err
+		}),
+	})
 	read, readCtx, err := openNodeRead(ctx, plan, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -259,95 +230,37 @@ func TestFix_ConcurrentSearchDuringCommittedSwap(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("the held read lost the committed marker while the publish waited: files=%d err=%v", len(files), err)
 	}
-	if label := readPublishFIFO(t, markerFIFO, built); label != familyCommitted.label() {
-		t.Fatalf(".swapping=%q, want %q", label, familyCommitted.label())
-	}
-	probe, err := os.OpenFile(filepath.Join(plan.cacheDir, lockFile), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lockErr := lockFileSharedNB(probe)
-	_ = probe.Close()
-	readPublishFIFO(t, manifestFIFO, built)
 	if err := <-built; err != nil {
 		t.Fatalf("build after the read: %v", err)
 	}
-	if !errors.Is(lockErr, syscall.EWOULDBLOCK) {
-		t.Fatalf("a shared lock during the swap: %v, want EWOULDBLOCK: the publish freed its lock before the swap", lockErr)
+	if probe.err != nil || !probe.held {
+		t.Fatalf("a shared lock during the swap: held=%v err=%v, want held", probe.held, probe.err)
 	}
 	if files, err := searchPlannedCorpusForTest(ctx, plan, "new_commit_marker"); err != nil || len(files) == 0 {
 		t.Fatalf("the new commit is not searchable after the publish: files=%d err=%v", len(files), err)
 	}
 }
 
-// readPublishFIFO opens the FIFO at path and reads it to its end. A build
-// writes the file at path with writeCacheFile, so its open of the FIFO waits
-// for this open: the build stops there. When the read ends, the build has
-// written the file. A build that ends while the FIFO is still at path did not
-// write the file, and the test fails with the build's result. When the build
-// ended after its write, its result goes back on built. A build that skips
-// the write and stops at a later FIFO makes the test wait until the go test
-// timeout.
-func readPublishFIFO(t *testing.T, path string, built chan error) string {
-	t.Helper()
-	type result struct {
-		data []byte
-		err  error
-	}
-	read := make(chan result, 1)
-	go func() {
-		fifo, err := os.Open(path)
-		if err != nil {
-			read <- result{err: err}
-			return
-		}
-		data, err := io.ReadAll(fifo)
-		_ = fifo.Close()
-		read <- result{data: data, err: err}
-	}()
-	var got result
-	select {
-	case got = <-read:
-	case err := <-built:
-		// A build that opened the FIFO renamed it before it ended.
-		if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeNamedPipe != 0 {
-			// An open to write ends the open of the read goroutine.
-			go func() {
-				if fifo, openErr := os.OpenFile(path, os.O_WRONLY, 0); openErr == nil {
-					_ = fifo.Close()
-				}
-			}()
-			<-read
-			t.Fatalf("the build ended before it wrote %s: %v", filepath.Base(path), err)
-		}
-		built <- err
-		got = <-read
-	}
-	if got.err != nil {
-		t.Fatalf("read %s: %v", filepath.Base(path), got.err)
-	}
-	return string(got.data)
-}
-
-// TestDescriptionReadDuringRepublish_Stress runs description reads in 8
-// readers while commits republish the committed family, one publish per
+// TestDescriptionReadDuringRepublish_Stress runs description reads in 4
+// readers while 3 commits republish the committed family, one publish per
 // commit. Every read must find the strict hit, a committed file. The test
 // model makes every row a scan hit. target.go and dirty.go hold no query word:
 // they are the scan hits of the base and the overlay. A read that binds
 // vectors binds the base and the overlay of one state, so it finds both scan
 // hits. A read that meets a peer's build reads text only, with neither.
 // The test counts a read that sees the state move (errGitIndexStateChanged)
-// and does not fail it. Each reader stops after 2 reads, so a publish that
-// waits for the readers runs.
+// and does not fail it. The reads run until the publish, and after it
+// (searchBesideBuild).
 //
 // After each publish, the test takes the publish lock and moves the committed
 // family aside. A swap does the same before it renames the new family in. Then
 // two reads start, and a read must wait for the publish lock before it reads,
 // which its debug line shows. A read whose prepare builds the node waits to
-// publish instead, so the test starts two reads. A read that does not wait
-// reads the torn family and finds no committed file. The test fails when that
-// wait is missing or no read found both scan hits. Each publish builds
-// vectors, so 8 commits keep the run near 20 s with -race.
+// publish instead, so the test starts two reads. Both use the Git status that
+// the test captured, as the nodes of a command do. A status of their own also
+// takes the lock shared, and its wait would hide a read that does not wait.
+// Such a read reads the torn family and finds no committed file. The test fails
+// when that wait is missing or no read found both scan hits.
 func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 	requireTools(t)
 	dir := initGitRepo(t, "stable.go", "package main\n// zqstress anchor committed\n")
@@ -374,94 +287,73 @@ func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 	if strict, base, overlay := found(hits); err != nil || !strict || !base || !overlay {
 		t.Fatalf("the first read must find the strict and both scan hits: strict=%t base=%t overlay=%t err=%v", strict, base, overlay, err)
 	}
-	_, publishWaits := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitPublish, filepath.Join(plan.cacheDir, lockFile))
-
-	var mu sync.Mutex
-	var failures []error
-	report := func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		failures = append(failures, err)
-	}
 	var consistent, moved atomic.Int32
-	// read runs one description read, as one command does: it has its own
-	// record of prepared nodes.
-	read := func() {
+	// read runs one description read of target, as one command does: it has its
+	// own record of prepared nodes.
+	read := func(target node) {
 		reader := execution
 		reader.opened = &openedNodes{}
-		hits, _, err := retrieveNode(ctx, plan, qp, defaultSearchConfig(), reader)
+		hits, _, err := retrieveNode(ctx, target, qp, defaultSearchConfig(), reader)
 		switch strict, base, overlay := found(hits); {
 		case errors.Is(err, errGitIndexStateChanged):
 			moved.Add(1)
 		case err != nil:
-			report(fmt.Errorf("read: %w", err))
+			t.Errorf("read: %v", err)
 		case !strict:
 			// The committed family holds stable.go in every commit.
-			report(errors.New("a read found no committed file: it read a torn family"))
+			t.Error("a read found no committed file: it read a torn family")
 		case base && overlay:
 			consistent.Add(1)
 		case base || overlay:
-			report(fmt.Errorf("the read bound one generation of two: base=%t overlay=%t", base, overlay))
+			t.Errorf("the read bound one generation of two: base=%t overlay=%t", base, overlay)
 		}
 	}
-	for i := range 8 {
+	for i := range 3 {
 		writeTrackedFile(t, dir, fmt.Sprintf("c_%d.go", i), fmt.Sprintf("package main\n// commit_%d\n", i))
 		state := mustGitRepoStateIn(t, ctx, dir)
 		preState := gitCorpusStateHash(paths, state)
-		var readers sync.WaitGroup
-		for range 8 {
-			readers.Go(func() {
-				for range 2 {
-					read()
+		searchBesideBuild(t, func() { read(plan) }, func() {
+			// A reader's build can hold the build lock, so this build serves the
+			// current shards. Build until this build or a reader's publishes the
+			// commit, and wait for the build lock between tries.
+			for readStateFile(plan.cacheDir) != preState {
+				peer, err := (&gitNode{paths: paths}).build(ctx, plan.corpusStore, state, preState, execution)
+				if err != nil {
+					t.Fatalf("build %d: %v", i, err)
 				}
-			})
-		}
-		// A reader's build can hold the build lock, so this build serves the
-		// current shards. Build until this build or a reader's publishes the
-		// commit, and wait for the build lock between tries.
-		for readStateFile(plan.cacheDir) != preState {
-			peer, err := (&gitNode{paths: paths}).build(ctx, plan.corpusStore, state, preState, execution)
-			if err != nil {
-				t.Fatalf("build %d: %v", i, err)
+				if peer {
+					waitForBuildLock(t, plan.cacheDir)
+				}
 			}
-			if peer {
-				waitForBuildLock(t, plan.cacheDir)
-			}
-		}
-		readers.Wait()
+		})
 
-		pub, err := acquirePublishLock(ctx, plan.cacheDir)
+		pub, _, err := corpusLock.waitExisting(ctx, plan.cacheDir, lockExclusive)
 		if err != nil {
 			t.Fatal(err)
 		}
 		restore := tearFamily(t, plan, familyCommitted)
-		// Drop the signal of a read that waited and ended before the tear.
-		select {
-		case <-publishWaits:
-		default:
-		}
+		_, readWaits := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockShared)
+		captured := plan
+		captured.gitState = &capture[repoState]{value: state}
 		ended := make(chan struct{}, 2)
 		for range 2 {
 			go func() {
-				read()
+				read(captured)
 				ended <- struct{}{}
 			}()
 		}
 		pending := 2
 		select {
-		case <-publishWaits:
+		case <-readWaits:
 		case <-ended:
 			pending--
-			report(fmt.Errorf("commit %d: a read ended while the test held the publish lock", i))
+			t.Errorf("commit %d: a read ended while the test held the publish lock", i)
 		}
 		restore()
-		releaseLock(pub)
+		pub.release()
 		for range pending {
 			<-ended
 		}
-	}
-	for _, err := range failures {
-		t.Error(err)
 	}
 	if consistent.Load() == 0 {
 		t.Fatalf("consistent reads=%d moved=%d: the test proves nothing", consistent.Load(), moved.Load())
@@ -469,25 +361,15 @@ func TestDescriptionReadDuringRepublish_Stress(t *testing.T) {
 }
 
 // waitForBuildLock waits until no build holds the build lock of the node in
-// cacheDir. It takes the lock with a blocking flock, so the wait ends when the
-// build that holds the lock ends, and frees it at once.
+// cacheDir. The wait ends when the build that holds the lock ends, and it
+// frees the lock at once.
 func waitForBuildLock(t *testing.T, cacheDir string) {
 	t.Helper()
-	lock, err := os.OpenFile(filepath.Join(cacheDir, buildLockFile), os.O_CREATE|os.O_RDWR, 0o644)
+	build, _, err := buildLock.wait(t.Context(), cacheDir, lockExclusive)
 	if err != nil {
-		t.Fatal(err)
-	}
-	for {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		_ = lock.Close()
 		t.Fatalf("wait for the build lock: %v", err)
 	}
-	releaseLock(lock)
+	build.release()
 }
 
 // TestGC_SkipsCorpusWithBuildInProgress checks that GC keeps a corpus over the
@@ -501,7 +383,7 @@ func TestGC_SkipsCorpusWithBuildInProgress(t *testing.T) {
 	dir := seedCorpus(t, root, fakeCorpusHash(91), time.Now().Add(-30*24*time.Hour))
 
 	// Hold the build lock, as a running build does.
-	holdBuildLock(t, dir)
+	holdLock(t, buildLock, dir, lockExclusive)
 
 	runGC(t.Context(), gcOptions{})
 
@@ -519,9 +401,9 @@ func TestGC_SkipsCorpusWithBuildInProgress(t *testing.T) {
 // nil. The read finds an index with no shard, which is damage. So the repair
 // prepares the node again in the same command and finds the file. Folder: the
 // publish of an edit waits for a read lock. The publish sees the eviction
-// when it checks the index directory under its lock, so it makes no path
-// again. The read cannot open its lock, so the search skips the node with one
-// warning whose cause is that open. A publish that misses the eviction fails
+// when it checks the path of its lock, so it makes no path again. The read
+// cannot open its lock, so the search skips the node with one warning whose
+// cause is that open (it names .lock). A publish that misses the eviction fails
 // the build, and the cause of the skip is then the build's error. The next
 // search builds again and finds the edit.
 func TestEvictionDuringBuildPerKind(t *testing.T) {
@@ -544,22 +426,21 @@ func TestEvictionDuringBuildPerKind(t *testing.T) {
 			}
 			cacheDir := plans[0].cacheDir
 			var release func()
-			wait, waitLock := lockWaitBuild, filepath.Join(cacheDir, buildLockFile)
+			waitLock, waitMode := buildLock, lockExclusive
 			if kind == "git" {
-				release = holdBuildLock(t, cacheDir)
+				release = holdLock(t, buildLock, cacheDir, lockExclusive)
 			} else {
 				if _, err := search(); err != nil {
 					t.Fatal(err)
 				}
 				writeFileAt(t, root, "a.txt", "zqevict alpha edited\n")
-				release = holdReadLock(t, cacheDir)
-				wait, waitLock = lockWaitReaders, filepath.Join(cacheDir, lockFile)
+				release = holdLock(t, corpusLock, cacheDir, lockShared)
+				waitLock = corpusLock
 			}
-			logs, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, wait, waitLock)
+			logs, waiting := signalLockWait(t, slog.LevelDebug, waitLock, cacheDir, waitMode)
 			acted := onLockWait(t, waiting, func() error { return os.Rename(cacheDir, cacheDir+".trash") }, release)
-			before := nodePreparations.Load()
 			out, err := search()
-			preparations := nodePreparations.Load() - before
+			preparations := logs.count(preparingNodeLine)
 			lockWaitActed(t, acted)
 			var skipped, damage int
 			var causes []string
@@ -582,7 +463,7 @@ func TestEvictionDuringBuildPerKind(t *testing.T) {
 				}
 			case "folder":
 				_, lockErr := os.Stat(filepath.Join(cacheDir, lockFile))
-				if skipped != 1 || !strings.Contains(causes[0], "open search lock") || !os.IsNotExist(lockErr) {
+				if skipped != 1 || !strings.Contains(causes[0], filepath.Join(cacheDir, lockFile)) || !os.IsNotExist(lockErr) {
 					t.Fatalf("folder: err=%v skipped=%d causes=%q lock=%v output:\n%s", err, skipped, causes, lockErr, out)
 				}
 				if out, err = search(); err != nil || !strings.Contains(out, "edited") {

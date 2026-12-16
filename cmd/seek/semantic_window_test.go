@@ -40,11 +40,11 @@ func TestLongUnitEmbedsEveryWindow(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var embedded []semanticUnit
-	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
+	embedder := semanticBuildTestEmbedder{embed: func(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
 		mu.Lock()
 		embedded = append(embedded, units...)
 		mu.Unlock()
-		embeddings := make([]semanticUnitEmbedding, len(units))
+		embeddings := make([]semanticFineVectors, len(units))
 		for index := range embeddings {
 			embeddings[index] = testSemanticUnitEmbedding(semanticVector{0: 1})
 		}
@@ -55,7 +55,7 @@ func TestLongUnitEmbedsEveryWindow(t *testing.T) {
 	close(documents)
 	dir := filepath.Join(t.TempDir(), "semantic")
 	if err := buildSemanticGeneration(
-		t.Context(), dir, "source-long", embedder, searchResources{},
+		t.Context(), dir, "source-long", embedder, liveSearchResources(),
 		func(context.Context) (<-chan fileContent, func() error) {
 			return documents, func() error { return nil }
 		},

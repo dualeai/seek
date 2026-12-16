@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -64,5 +66,62 @@ func TestGitCommandMissingGitIsTyped(t *testing.T) {
 	_, err := resolveGitPaths(t.Context(), t.TempDir())
 	if _, ok := errors.AsType[*gitUnavailableError](err); !ok {
 		t.Fatalf("error %v is not gitUnavailableError", err)
+	}
+}
+
+// TestRepoGitConfigRunsOnceForConcurrentFirstCalls holds the first git config
+// of a repository in a Git shim (shimGate). A second read of the same
+// repository starts while the first one runs. Both share the one Git child
+// (commandMemo), so the shim sees one config call, and both reads get the same
+// config.
+func TestRepoGitConfigRunsOnceForConcurrentFirstCalls(t *testing.T) {
+	requireGit(t)
+	repo := initGitRepoNoRemote(t, "a.go", "package main\n")
+	state := t.TempDir()
+	installGitShim(t, `if [ "$subcommand" = config ]; then
+  echo config >> "$SEEK_TEST_STATE/log"
+  if mkdir "$SEEK_TEST_STATE/started" 2>/dev/null; then
+    read -r line < "$SEEK_TEST_STATE/go"
+  fi
+fi
+exec "$SEEK_TEST_REAL_GIT" "$@"
+`)
+	t.Setenv("SEEK_TEST_STATE", state)
+	release := shimGate(t, filepath.Join(state, "go"))
+	type read struct {
+		config repoGitConfig
+		err    error
+	}
+	reads := make(chan read, 2)
+	readConfig := func() {
+		config, err := readRepoGitConfig(t.Context(), repo)
+		reads <- read{config: config, err: err}
+	}
+	go readConfig()
+	waitForFile(t, filepath.Join(state, "started"))
+	// The gate opens when the second read starts. The first one still needs
+	// its Git child, so in practice the second one joins its run. A later
+	// second read gets the stored value, which is also one run of Git.
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		readConfig()
+	}()
+	<-started
+	release()
+	first, second := <-reads, <-reads
+	if first.err != nil || second.err != nil {
+		t.Fatalf("reads failed: %v, %v", first.err, second.err)
+	}
+	if !slices.Equal(first.config.filterDrivers, second.config.filterDrivers) ||
+		first.config.partialClone != second.config.partialClone {
+		t.Fatalf("configs differ: %+v and %+v", first.config, second.config)
+	}
+	logged, err := os.ReadFile(filepath.Join(state, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := strings.Count(string(logged), "config\n"); calls != 1 {
+		t.Fatalf("git config ran %d times for two concurrent first reads, want 1", calls)
 	}
 }

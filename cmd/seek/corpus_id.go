@@ -1,14 +1,10 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"path/filepath"
-	"strconv"
-	"strings"
 )
 
-// corpusHashBytes is the byte length of a corpus ID hash (hashParts), and
+// corpusHashBytes is the byte length of a corpus ID hash (newCorpusID), and
 // corpusHashHexLen is its length in hex. The GC enumerator keeps only the
 // entries of the corpora directory with that hex shape (isCorpusHashName).
 const (
@@ -16,61 +12,64 @@ const (
 	corpusHashHexLen = corpusHashBytes * 2
 )
 
-// hashParts returns the hex of the first corpusHashBytes bytes of the SHA-256
-// of parts. It ends each part with a 0x00 byte. So two different part lists
-// give different input bytes only while no part holds 0x00; an empty part is
-// safe. No current input holds 0x00: a POSIX path cannot, a file identity is
-// "dev:ino" in digits, and labels, numbers and versions are fixed text. A part
-// that can hold 0x00 would let a caller make two part lists with one hash.
-func hashParts(parts ...string) string {
-	h := sha256.New()
-	for _, part := range parts {
-		_, _ = h.Write([]byte(part))
-		_, _ = h.Write([]byte{0})
+// corpusLayoutKeyBytes is the byte length of the layout key at the start of a
+// corpus ID (corpusLayoutKey); corpusLayoutKeyHexLen is its length in hex.
+const (
+	corpusLayoutKeyBytes  = 4
+	corpusLayoutKeyHexLen = corpusLayoutKeyBytes * 2
+)
+
+// corpusLayoutKey hashes the parts of a corpus ID that every corpus of one kind
+// shares in this binary. These are the format versions and the build options
+// (corpusFormatParts) and, for a Git node, the reader of committed content. A
+// corpus that another committed reader built has another key, so a native delta
+// never extends a shard family that another reader made. A change of one part
+// gives every corpus of the kind a new name, which a new build fills. The GC
+// evicts the corpora of another key (evictForGC), and the budget counts
+// them until then. It is computed per call: tests change the build options and
+// the Zoekt version, and one key takes 0.5 to 0.8 µs.
+func corpusLayoutKey(kind corpusKind) string {
+	k := newCacheKey("seek-corpus-layout-v1").add("kind", string(kind)).add(corpusFormatParts()...)
+	if kind == corpusKindGit {
+		k.add("git_committed_backend", "native-v1")
 	}
-	sum := h.Sum(nil)
-	return hex.EncodeToString(sum[:corpusHashBytes])
+	return k.hex(corpusLayoutKeyBytes)
 }
 
-func newCorpusID(parts ...string) corpusID {
-	return corpusID(hashParts(parts...))
+// corpusLayouts returns a test that reports a corpus ID of this binary: its
+// first corpusLayoutKeyHexLen characters are the layout key of a corpus kind.
+// It computes the keys once, for the loop of its caller.
+func corpusLayouts() func(id corpusID) bool {
+	folder, git := corpusLayoutKey(corpusKindFolder), corpusLayoutKey(corpusKindGit)
+	return func(id corpusID) bool {
+		if len(id) < corpusLayoutKeyHexLen {
+			return false
+		}
+		key := string(id[:corpusLayoutKeyHexLen])
+		return key == folder || key == git
+	}
 }
 
-// indexOptionsHash hashes the build options and the format versions that
-// decide the shard content. A change of one gives a new corpus ID and a new
-// Git state hash.
-func indexOptionsHash() string {
-	return hashParts(
-		"ctags_must_succeed", "true",
-		// TrigramMax always equals SizeMax (indexBuildOptions), so size_max
-		// covers both.
-		"size_max", strconv.FormatInt(documentContentLimit, 10),
-		"shard_max", strconv.Itoa(shardMax),
-		"document_naming", seekDocumentNamingVersion,
-		"zoekt_compatibility", zoektCompatibilityVersion,
-	)
+// newCorpusID names a corpus of kind: its layout key, then a hash of the parts
+// that name its root. The ID keeps the corpusHashHexLen hex form that the GC
+// enumerator reads (isCorpusHashName).
+func newCorpusID(kind corpusKind, parts ...string) corpusID {
+	root := newCacheKey("seek-corpus-root-v1").add(parts...).hex(corpusHashBytes - corpusLayoutKeyBytes)
+	return corpusID(corpusLayoutKey(kind) + root)
 }
 
-// gitCorpusFingerprint is the input of a Git node's state hash. It joins its
-// parts with a 0x00 separator, with no 0x00 after the last part. hashParts
-// ends every part with 0x00. The two forms are not interchangeable: a change
-// of form changes every state key.
-func gitCorpusFingerprint(paths gitPaths, state repoState) string {
-	return strings.Join([]string{
-		"git-state-v2",
-		"index_generation", seekIndexGeneration,
-		"cache_layout", seekCacheLayoutVersion,
-		"document_naming", seekDocumentNamingVersion,
-		"zoekt_compatibility", zoektCompatibilityVersion,
-		"index_options", indexOptionsHash(),
-		"worktree", pathIdentityOrClean(paths.RepoDir),
-		"common_dir", pathIdentityOrClean(paths.CommonDir),
-		"repo_state", repoStateFingerprint(paths.RepoDir, state),
-	}, "\x00")
-}
-
+// gitCorpusStateHash is the state of a Git node: the file identities of its
+// work tree and Git common folder, and its repository state (addRepoState). The
+// format versions and build options are in the corpus ID (corpusFormatParts). A
+// state file is read only in its own corpus folder, so the state does not
+// repeat them.
 func gitCorpusStateHash(paths gitPaths, state repoState) string {
-	return computeStateHash(gitCorpusFingerprint(paths, state))
+	h := newStateHash("seek-git-state-v4").add(
+		pathIdentityOrClean(paths.RepoDir),
+		pathIdentityOrClean(paths.CommonDir),
+	)
+	addRepoState(h, paths.RepoDir, state)
+	return h.hex(8)
 }
 
 // pathIdentityOrClean returns the file identity (dev:ino) of path, so a state

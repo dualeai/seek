@@ -3,103 +3,117 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"github.com/klauspost/compress/zstd"
 )
 
-// installPrivateAsset installs fileName in directory, unless the file there
-// already has wantBytes bytes and the SHA-256 wantSHA256 (validFileDigest).
-// The install writes a temporary file and renames it, and gives the directory
-// and the file mode 0700. It returns the path.
-func installPrivateAsset(
-	directory string,
-	fileName string,
-	temporaryPattern string,
-	wantBytes int64,
-	wantSHA256 string,
-	write func(io.Writer) error,
-) (string, error) {
+// installPrivateAsset installs the asset in the zstd frame compressed as
+// fileName in directory, and returns its path. The frame holds the decoded
+// size and an XXH64 checksum, and the decoder fails on a mismatch of either. So
+// the install checks what it writes and needs no expected digest. The decoded
+// count must equal the size: a second frame after the first would give more
+// bytes.
+//
+// The install trusts a regular file of that size whose marker exists
+// (installedFileTrusted). That check is two lstat calls and no read. Before,
+// each start read and hashed the installed file. For ONNX Runtime on
+// darwin/arm64 that was 43.9 MB, 15 to 22 ms of CPU in each model process. The
+// marker name holds the stamp of the file (installedFileMarker, fileStampName).
+// A write, a truncate, a chmod, or a link sets a new ctime, which a user
+// process cannot set back. A rename over the path gives a new inode. So a
+// change through the file system makes the next start install the file again. A
+// storage fault that keeps the stat values is not found, as for rows.bin.
+//
+// The install decodes into a temporary file, syncs it with a barrier, and
+// renames it over the path (writeCacheFileAtomic). So after a crash or a power
+// loss the path holds the old file, no file, or the whole new file. Then it
+// makes the marker of the file that it finds at the path. A later rename by a
+// peer gives a file with another marker name, so a marker never trusts a file
+// that it does not name. Processes install with no lock: each writes the same
+// bytes, and the last rename wins. The folder and the file get mode 0700.
+//
+// The GC of another seek version removes the folders of this version at once.
+// They are not in its allow-list, and an install takes no lock. A folder make,
+// a temporary file, or a rename then fails with ENOENT. After such a failure
+// the install makes the folder and writes the file once more.
+func installPrivateAsset(directory, fileName string, compressed []byte) (string, error) {
+	return installPrivateAssetWith(directory, fileName, compressed, writePrivateAsset)
+}
+
+// installPrivateAssetWith is installPrivateAsset with write as the step that
+// decodes the frame into the temporary file. A test gives a write that removes
+// the install folder, as the GC of another seek version does. No file-system
+// event marks that time, so only this step can make the fault.
+func installPrivateAssetWith(directory, fileName string, compressed []byte, write func(f *os.File, compressed []byte, size int64) error) (string, error) {
+	var frame zstd.Header
+	if err := frame.Decode(compressed); err != nil {
+		return "", fmt.Errorf("read the embedded frame of %s: %w", fileName, err)
+	}
+	if !frame.HasFCS || !frame.HasCheckSum {
+		return "", fmt.Errorf("the embedded frame of %s has no content size or no checksum", fileName)
+	}
+	size := int64(frame.FrameContentSize)
 	path := filepath.Join(directory, fileName)
-	if validFileDigest(path, wantBytes, wantSHA256) {
+	if installedFileTrusted(path, size) {
 		return path, nil
 	}
-	// A collection can remove an empty parent (reranker/<version>) between
-	// the steps of MkdirAll, and a second call makes it again. macOS reports
-	// that race as EINVAL, so any error gets the second call.
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		if err := os.MkdirAll(directory, 0o700); err != nil {
-			return "", err
+	install := func() error {
+		if err := mkdirCache(directory); err != nil {
+			return err
 		}
+		return writeCacheFileAtomic(directory, fileName, 0o700, publishReplace, func(f *os.File) error {
+			return write(f, compressed, size)
+		})
 	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		return "", err
+	err := install()
+	if errors.Is(err, fs.ErrNotExist) {
+		err = install()
 	}
-	temporary, err := os.CreateTemp(directory, temporaryPattern)
 	if err != nil {
-		return "", err
-	}
-	temporaryPath := temporary.Name()
-	defer func() { _ = os.Remove(temporaryPath) }()
-	if err := temporary.Chmod(0o700); err != nil {
-		_ = temporary.Close()
-		return "", err
-	}
-	if err := write(temporary); err != nil {
-		_ = temporary.Close()
-		return "", err
-	}
-	if err := temporary.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
-		if validFileDigest(path, wantBytes, wantSHA256) {
+		// A peer process can install the same file at the same time.
+		if installedFileTrusted(path, size) {
 			return path, nil
 		}
 		return "", fmt.Errorf("install private asset: %w", err)
 	}
+	if info, ok := lstatRegular(path); ok {
+		_ = touchCacheMarker(filepath.Join(directory, installedFileMarker(fileName, info)))
+	}
 	return path, nil
 }
 
-// installSemanticRuntime installs the bundled library of a vector engine in
-// semantic/<engine>/<asset key> of the cache, unless a file with its digest is
-// there. It returns the path of the file. engine names the library in
-// errors (USearch, NumKong), and in lowercase it names the folder. It marks
-// the folder as used for GC (touchRuntimeUse).
-func installSemanticRuntime(engine string, compressed []byte, fileName string) (string, error) {
-	runtimeBytes, err := decodeLateOnAsset(compressed)
+// writePrivateAsset decodes the zstd frame compressed into f, checks that it
+// gave size bytes, and syncs f with a barrier (installPrivateAsset).
+func writePrivateAsset(f *os.File, compressed []byte, size int64) error {
+	decoder, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
 	if err != nil {
-		return "", fmt.Errorf("load %s runtime: %w", engine, err)
+		return err
 	}
-	cacheRoot, err := seekUserCacheRoot()
+	defer decoder.Close()
+	written, err := io.Copy(f, decoder)
+	if err == nil && written != size {
+		err = fmt.Errorf("decoded %d bytes, want %d", written, size)
+	}
 	if err != nil {
-		return "", err
+		return err
 	}
-	folder := strings.ToLower(engine)
-	dir := filepath.Join(cacheRoot, "semantic", folder, semanticRuntimeAssetKey(compressed))
-	digest := sha256.Sum256(runtimeBytes)
-	wantSHA256 := hex.EncodeToString(digest[:])
-	defer touchRuntimeUse(dir)
-	return installPrivateAsset(
-		dir,
-		fileName,
-		"."+folder+"-*.tmp",
-		int64(len(runtimeBytes)),
-		wantSHA256,
-		func(writer io.Writer) error {
-			_, err := writer.Write(runtimeBytes)
-			return err
-		},
-	)
+	return syncFileBarrier(f)
 }
 
-// semanticRuntimeAssetKey names the cache folder of a bundled library by a
-// hash of its compressed bytes, so a new library gets a new folder.
-func semanticRuntimeAssetKey(compressed []byte) string {
-	digest := sha256.Sum256(compressed)
-	return hex.EncodeToString(digest[:16])
+// installedFileTrusted reports whether path is a regular file of size bytes
+// whose marker exists (installedFileMarker).
+func installedFileTrusted(path string, size int64) bool {
+	info, ok := lstatRegular(path)
+	if !ok || info.Size() != size {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(filepath.Dir(path), installedFileMarker(filepath.Base(path), info)))
+	return err == nil
 }

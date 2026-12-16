@@ -8,11 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A builder creates a shard generation in a temporary directory, validates its
@@ -72,11 +75,11 @@ func isUncommittedShard(base string) bool {
 // non-directory .zoekt files and their .zoekt.meta sidecars. It also records
 // the data needed for presence, numbering, family, path, and manifest checks.
 //
-// This scan uses os.ReadDir because it reports directory read errors. A partial
-// list could cause publication of an incomplete family.
+// This scan reports directory read errors. A partial list could cause
+// publication of an incomplete family.
 type familyScan struct {
 	dir string
-	// members are sorted by name, because os.ReadDir sorts its entries.
+	// members holds the files of the family in name order (scanFamily).
 	members []familyMember
 }
 
@@ -90,12 +93,23 @@ type familyMember struct {
 	numbered    bool
 }
 
-// scanFamily reads dir once and reports a read failure to the caller.
+// scanFamily reads dir once, reports a read failure to the caller, and sorts
+// the members by name. It records the Lstat size of each member: a symlink
+// reports its link length, and a member that is gone gets -1. The stat names
+// the member in the open folder (fstatat), so the kernel looks up one name,
+// not each folder of the path. On 64 shards and their sidecars, the scan took
+// 735 µs, against 887 µs with an Lstat of each path.
 func scanFamily(dir string) (familyScan, error) {
-	entries, err := os.ReadDir(dir)
+	f, err := os.Open(dir)
 	if err != nil {
 		return familyScan{}, fmt.Errorf("read shard dir %s: %w", dir, err)
 	}
+	defer func() { _ = f.Close() }()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return familyScan{}, fmt.Errorf("read shard dir %s: %w", dir, err)
+	}
+	fd := int(f.Fd())
 	sc := familyScan{dir: dir, members: make([]familyMember, 0, len(entries))}
 	for _, ent := range entries {
 		if ent.IsDir() {
@@ -110,15 +124,14 @@ func scanFamily(dir string) (familyScan, error) {
 		if isShard {
 			m.prefix, m.num, m.numbered = parseShardName(name)
 		}
-		// DirEntry.Info has Lstat semantics, so a symlink reports its link
-		// length instead of the size of the target file.
-		if fi, ierr := ent.Info(); ierr == nil {
-			m.size = fi.Size()
-		} else {
-			m.size = -1
+		var st unix.Stat_t
+		m.size = -1
+		if unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			m.size = st.Size
 		}
 		sc.members = append(sc.members, m)
 	}
+	slices.SortFunc(sc.members, func(a, b familyMember) int { return strings.Compare(a.name, b.name) })
 	return sc, nil
 }
 
@@ -282,7 +295,7 @@ func (s familyScan) familyComplete() bool {
 // familyManifestFile records the name and size of each published shard and
 // sidecar. It stays in indexDir so removing the index also removes its
 // manifest.
-const familyManifestFile = ".family-v1"
+const familyManifestFile = ".family"
 
 // writeFamilyManifest records the intended published set. The caller supplies
 // this set because a scan after publication could include an unrelated file
@@ -412,8 +425,8 @@ func newBuildDir(indexDir string) (string, error) {
 }
 
 // discardBuildDir removes a build directory after a failure, or after a
-// publish, when it holds the old live files. Best effort; the gc orphan sweep
-// (sweepOrphanBuildDirs) removes what is left.
+// publish, when it holds the old live files. Best effort; the GC removes what
+// is left (indexNameAllowed).
 func discardBuildDir(buildDir string) {
 	_ = os.RemoveAll(buildDir)
 }
@@ -424,23 +437,17 @@ func discardBuildDir(buildDir string) {
 // writes. This multi-file swap is not one filesystem transaction. A failed
 // step moves the live family back. .swapping records an interrupted swap, or a
 // failed move back, for repair on the next build. If GC removed the corpus
-// during the build, it returns errCorpusEvicted, and the caller discards the
-// build.
+// during the build, it returns an error that wraps errCorpusEvicted, and the
+// caller discards the build.
 func (store corpusStore) publishGeneration(ctx context.Context, buildDir string, writeState func() error) error {
-	pub, err := acquirePublishLock(ctx, store.cacheDir)
-	if err != nil {
-		return err // includes errCorpusEvicted
-	}
-	defer releaseLock(pub)
-
 	// GC can evict the corpus (rename it to trash) while the build runs outside
-	// the publish lock, also while the build holds its build lock.
-	if _, err := os.Stat(store.indexDir); err != nil {
-		if os.IsNotExist(err) {
-			return errCorpusEvicted
-		}
-		return fmt.Errorf("stat index dir before swap: %w", err)
+	// the publish lock, also while the build holds its build lock. The lock
+	// then returns an error that wraps errCorpusEvicted.
+	pub, _, err := corpusLock.waitExisting(ctx, store.cacheDir, lockExclusive)
+	if err != nil {
+		return err
 	}
+	defer pub.release()
 	published, err := store.publishShardFamilyLocked(buildDir, familyAll)
 	if err != nil {
 		return err
@@ -456,7 +463,8 @@ func (store corpusStore) publishGeneration(ctx context.Context, buildDir string,
 // the publish lock, confirm that the corpus directory exists, and discard
 // buildDir, which then holds the old files. .swapping marks the swap from its
 // first move: a crash, or a failed move back, leaves it, and the next build
-// repairs the family.
+// repairs the family. A debug line marks the end of the moves, before the
+// marker goes. So --verbose shows the time of each swap.
 func (store corpusStore) publishShardFamilyLocked(buildDir string, fam shardFamily) ([]string, error) {
 	// Enumerate both sides before touching anything: a read failure must abort
 	// the swap, never move the live family and rename a partial set in.
@@ -478,6 +486,7 @@ func (store corpusStore) publishShardFamilyLocked(buildDir string, fam shardFami
 		}
 		return nil, err
 	}
+	slog.Debug("Swapped the shard family", "path", store.indexDir, "family", fam.label())
 	removeCacheFile(store.cacheDir, swappingMarkerFile)
 	return published, nil
 }
@@ -490,6 +499,9 @@ func (store corpusStore) publishShardFamilyLocked(buildDir string, fam shardFami
 // A delete of the live files first would then leave a family that lost
 // content. An incoming file that is the live file of its name stays in place
 // (keptLiveFiles).
+//
+// Each step tries all of its renames (renameEach), and a failed step rolls back
+// each rename that worked. Readers wait while the swap holds the publish lock.
 func swapFiles(indexDir, buildDir string, live, incoming []string) (published []string, restored bool, err error) {
 	aside, err := os.MkdirTemp(buildDir, liveAsidePrefix)
 	if err != nil {
@@ -511,39 +523,89 @@ func swapFiles(indexDir, buildDir string, live, incoming []string) (published []
 		}
 		return nil, restored, err
 	}
-	for _, f := range live {
-		if _, ok := kept[filepath.Base(f)]; ok {
-			continue
-		}
-		if err := os.Rename(f, filepath.Join(aside, filepath.Base(f))); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return rollBack(fmt.Errorf("move live shard %s aside: %w", f, err))
-		}
-		moved = append(moved, f)
+	isKept := func(f string) bool {
+		_, ok := kept[filepath.Base(f)]
+		return ok
 	}
-	published = make([]string, 0, len(incoming))
-	for _, f := range incoming {
-		base := filepath.Base(f)
-		published = append(published, base)
-		if _, ok := kept[base]; ok {
-			continue
+	toMove := slices.DeleteFunc(slices.Clone(live), isKept)
+	errs := renameEach(len(toMove), func(i int) error {
+		return os.Rename(toMove[i], filepath.Join(aside, filepath.Base(toMove[i])))
+	})
+	var failed error
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			moved = append(moved, toMove[i])
+		case !os.IsNotExist(err) && failed == nil:
+			failed = fmt.Errorf("move live shard %s aside: %w", toMove[i], err)
 		}
-		dst := filepath.Join(indexDir, base)
-		// A directory at this path is not in live, so the move did not clear
-		// it. Remove any non-regular replacement before Rename.
-		if st, statErr := os.Lstat(dst); statErr == nil && !st.Mode().IsRegular() {
-			if rmErr := os.RemoveAll(dst); rmErr != nil {
-				return rollBack(fmt.Errorf("clear non-file at shard path %s: %w", base, rmErr))
-			}
+	}
+	if failed != nil {
+		return rollBack(failed)
+	}
+	toPublish := slices.DeleteFunc(slices.Clone(incoming), isKept)
+	errs = renameEach(len(toPublish), func(i int) error {
+		return publishFile(indexDir, toPublish[i])
+	})
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			renamed = append(renamed, filepath.Base(toPublish[i]))
+		case failed == nil:
+			failed = err
 		}
-		if err := os.Rename(f, dst); err != nil {
-			return rollBack(fmt.Errorf("publish shard %s: %w", base, err))
-		}
-		renamed = append(renamed, base)
+	}
+	if failed != nil {
+		return rollBack(failed)
+	}
+	published = make([]string, len(incoming))
+	for i, f := range incoming {
+		published[i] = filepath.Base(f)
 	}
 	return published, true, nil
+}
+
+// renameEach runs rename for each index and returns each error. The times
+// below are of swapFiles alone, from benchstat.
+//
+// On macOS the renames run at the same time (runEach). The test host was an
+// 18-core Mac with APFS, at load 55 to 75 (n=10). A swap of 401 renames took
+// 142 ms one after another and 39 ms at the same time (p<0.001). A swap of 9
+// renames took 2.6 ms and 1.6 ms (p=0.002).
+//
+// On Linux they run one after another. A rename between two folders holds a
+// lock of the whole file system (lock_rename), so the renames cannot overlap.
+// The test host was a container with 18 CPUs, at load 7 to 19 in the VM
+// (n=12). On ext4, a swap of 401 renames took 26 ms at the same time, and
+// 5.8 ms one after another. On overlayfs, it took 32 ms and 8.0 ms. Each
+// difference had p<0.001.
+func renameEach(n int, rename func(int) error) []error {
+	errs := make([]error, n)
+	if runtime.GOOS == "darwin" {
+		runEach(n, callWork, func(i int) { errs[i] = rename(i) })
+		return errs
+	}
+	for i := range n {
+		errs[i] = rename(i)
+	}
+	return errs
+}
+
+// publishFile renames the incoming file f into indexDir. A directory at its
+// path is not in live, so the move aside did not clear it. So it first removes
+// any entry at the path that is not a regular file.
+func publishFile(indexDir, f string) error {
+	base := filepath.Base(f)
+	dst := filepath.Join(indexDir, base)
+	if st, err := os.Lstat(dst); err == nil && !st.Mode().IsRegular() {
+		if err := os.RemoveAll(dst); err != nil {
+			return fmt.Errorf("clear non-file at shard path %s: %w", base, err)
+		}
+	}
+	if err := os.Rename(f, dst); err != nil {
+		return fmt.Errorf("publish shard %s: %w", base, err)
+	}
+	return nil
 }
 
 // keptLiveFiles returns the names of the incoming files that are the live file
@@ -581,16 +643,33 @@ const liveAsidePrefix = "live-"
 // recoverIncompleteSwap repairs a swap that left a .swapping marker (a crash,
 // or a failed move back). The named family can be torn: some shards moved
 // aside, some not renamed in. So it removes that family and the state files,
-// which forces a full rebuild. It does nothing when no marker exists.
-func (store corpusStore) recoverIncompleteSwap() {
+// which forces a full rebuild. It holds the corpus lock exclusive while it
+// reads the marker again and removes the family. A live swap holds that lock
+// from the marker write to its removal (publishShardFamilyLocked). So the
+// repair never removes the files of a live swap. This is also true when the
+// build lock fails to exclude a second process. A second holder of the build
+// lock then costs a second build only. With no marker it reads one missing
+// file and takes no lock.
+func (store corpusStore) recoverIncompleteSwap(ctx context.Context) error {
+	if readCacheFile(store.cacheDir, swappingMarkerFile) == "" {
+		return nil
+	}
+	pub, _, err := corpusLock.waitExisting(ctx, store.cacheDir, lockExclusive)
+	if errors.Is(err, errCorpusEvicted) {
+		return nil // the corpus is gone: nothing to repair
+	}
+	if err != nil {
+		return err
+	}
+	defer pub.release()
 	marker := readCacheFile(store.cacheDir, swappingMarkerFile)
 	if marker == "" {
-		return
+		return nil // the swap ended during the wait
 	}
 	torn, err := familyShardFiles(store.indexDir, shardFamilyFromLabel(marker))
 	if err != nil {
 		// Best-effort recovery: clearing state below still forces a rebuild.
-		slog.Warn("Cannot enumerate torn shard family", "index_dir", store.indexDir, "error", err)
+		slog.Warn("Cannot enumerate torn shard family", "path", store.indexDir, "error", err)
 	}
 	for _, f := range torn {
 		_ = os.Remove(f)
@@ -598,4 +677,5 @@ func (store corpusStore) recoverIncompleteSwap() {
 	removeFamilyManifest(store.indexDir)
 	deleteStateFiles(store.cacheDir)
 	removeCacheFile(store.cacheDir, swappingMarkerFile)
+	return nil
 }

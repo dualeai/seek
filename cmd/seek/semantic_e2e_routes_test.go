@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -22,23 +21,14 @@ import (
 // They read the semantic route of each node from the "Searched semantic
 // index" debug record.
 //
-// The route tests (mask kinds, saturated shard, dirty exclusion, shard plan)
-// use hybridTestScorer in its accept mode. Every row is near the query, and
-// the model accepts every candidate. So each route must print exactly the
-// files that the filters and the scope keep. Each case lists these files by
-// hand. Every fixture file holds zqrow, so the lexical-only search "zqrow
-// <filters>" must give them too: the text oracle.
-// The route tests prove which rows each route reads. They prove nothing about
-// meaning, the acceptance threshold, the radius or rank. Every row is near the
-// query, so each shard that a USearch route of these tests searches allows
-// more than 1,024 near coarse vectors. So the shard saturates: all of its
-// allowed rows go to the exact fine scores. The radius test shows the radius
-// cut.
-//
-// The build sizes the USearch shards from the row count and GOMAXPROCS, as
-// for a user. A test whose routes need a shard plan sets the CPU count that
-// gives it (setTestUSearchShardCPUs). A generation of fewer than 512 rows
-// gets shards of 256 rows on every host.
+// The route tests (mask kinds, dirty exclusion) use hybridTestScorer in its
+// accept mode. Every row is near the query, and the model accepts every
+// candidate. So each route must print exactly the files that the filters and
+// the scope keep. Each case lists these files by hand. Every fixture file
+// holds zqrow, so the lexical-only search "zqrow <filters>" must give them
+// too: the text oracle. The route tests prove which rows each route reads.
+// They prove nothing about meaning, the acceptance threshold, the radius or
+// rank. The radius test shows the radius cut.
 //
 // The geometry tests (radius, long query, model order) use e2eRouteModel,
 // whose cosines and scores the fixture text chooses.
@@ -65,10 +55,9 @@ const e2eRouteFloor = 0.6342
 // vector. A row whose text holds E2E_NEAR is near query axis 0, with a cosine
 // from 0.85 to 0.95. Any other row is orthogonal to both query axes. Text
 // markers change a near row:
-//   - E2E_FINE_dddd sets the cosine of the fine vectors to dddd/10000. The
-//     coarse vectors keep their cosine.
-//   - E2E_AXIS1 puts the coarse vectors near query axis 1, the first fine
-//     vector near axis 0, and the other fine vectors near axis 1.
+//   - E2E_FINE_dddd sets the cosine of the fine vectors to dddd/10000.
+//   - E2E_AXIS1 puts the first fine vector near query axis 0, and the other
+//     fine vectors near axis 1.
 //   - E2E_MODEL_ddd sets the model score of the document to ddd. A document
 //     with E2E_NEAR and no such marker scores 100, any other 0.
 //
@@ -88,8 +77,8 @@ func newE2ERouteModel(t *testing.T) *e2eRouteModel {
 	return &e2eRouteModel{tokenizer: tokenizer}
 }
 
-func (*e2eRouteModel) EmbedSemanticUnits(_ context.Context, units []semanticUnit) ([]semanticUnitEmbedding, error) {
-	embeddings := make([]semanticUnitEmbedding, len(units))
+func (*e2eRouteModel) EmbedSemanticUnits(_ context.Context, units []semanticUnit) ([]semanticFineVectors, error) {
+	embeddings := make([]semanticFineVectors, len(units))
 	for index, unit := range units {
 		embedding, err := e2eRouteEmbedding(unit)
 		if err != nil {
@@ -156,18 +145,16 @@ func e2eRouteNumber(text, prefix string) (float64, bool) {
 	return float64(value), true
 }
 
-// e2eRouteEmbedding gives one row its coarse and fine vectors (see
-// e2eRouteModel).
-func e2eRouteEmbedding(unit semanticUnit) (semanticUnitEmbedding, error) {
+// e2eRouteEmbedding gives one row its fine vectors (see e2eRouteModel).
+func e2eRouteEmbedding(unit semanticUnit) (semanticFineVectors, error) {
 	hash := fnv.New64a()
 	_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%s", unit.path, unit.start, unit.text)
 	seed := hash.Sum64()
 	text := string(unit.text)
-	axis, coarseCosine, fineCosine := -1, 0.0, 0.0
+	axis, fineCosine := -1, 0.0
 	if strings.Contains(text, e2eRouteNear) {
 		axis = 0
-		coarseCosine = 0.85 + 0.1*float64(seed%1000)/1000
-		fineCosine = coarseCosine
+		fineCosine = 0.85 + 0.1*float64(seed%1000)/1000
 		if value, ok := e2eRouteNumber(text, "E2E_FINE_"); ok {
 			fineCosine = value / 10000
 		}
@@ -175,32 +162,25 @@ func e2eRouteEmbedding(unit semanticUnit) (semanticUnitEmbedding, error) {
 			axis = 1
 		}
 	}
-	var embedding semanticUnitEmbedding
-	for centroid := range embedding.coarse {
-		vector, err := e2eRouteVector(seed, centroid, axis, coarseCosine)
-		if err != nil {
-			return semanticUnitEmbedding{}, err
-		}
-		embedding.coarse[centroid] = vector
-	}
-	for centroid := range embedding.fine {
+	var embedding semanticFineVectors
+	for centroid := range embedding {
 		fineAxis := axis
 		if axis == 1 && centroid == 0 {
 			fineAxis = 0
 		}
 		vector, err := e2eRouteVector(seed, 100+centroid, fineAxis, fineCosine)
 		if err != nil {
-			return semanticUnitEmbedding{}, err
+			return semanticFineVectors{}, err
 		}
-		embedding.fine[centroid] = vector
+		embedding[centroid] = vector
 	}
 	return embedding, nil
 }
 
-// e2eRouteVector returns a unit vector whose cosine with query axis axis is
-// cosine, and whose other part is seeded noise on the axes after 1. With axis
-// -1 the vector is noise only: orthogonal to both query axes. The noise keeps
-// every vector distinct after USearch's int8 cast.
+// e2eRouteVector returns a unit vector whose cosine with the query axis that
+// axis names is cosine. Its other part is seeded noise on the axes after 1.
+// With axis -1 the vector is noise only: orthogonal to both query axes. The
+// noise keeps every vector distinct.
 func e2eRouteVector(seed uint64, stream, axis int, cosine float64) (semanticVector, error) {
 	random := rand.New(rand.NewPCG(seed, uint64(stream)))
 	var noise [semanticEmbeddingDimensions]float64
@@ -221,17 +201,13 @@ func e2eRouteVector(seed uint64, stream, axis int, cosine float64) (semanticVect
 }
 
 // e2eRouteRun is one search command: its output and its error. backends
-// holds the sorted semantic backends of its debug records. saturated counts
-// the USearch shards that gave all of their allowed rows. fallback tells
-// that a USearch call failed over to exact vectors. scored holds the
+// holds the sorted semantic backends of its debug records. scored holds the
 // documents that the model scored, with node-relative paths.
 type e2eRouteRun struct {
-	output    string
-	err       error
-	backends  []string
-	saturated int64
-	fallback  bool
-	scored    []rerankDocument
+	output   string
+	err      error
+	backends []string
+	scored   []rerankDocument
 }
 
 // e2eRouteSearch runs query on operands through the root command with model
@@ -243,16 +219,8 @@ func e2eRouteSearch(t *testing.T, model semanticModel, query string, operands ..
 	output, err := seekWith(t, observed.factory(), append([]string{query}, operands...)...)
 	run := e2eRouteRun{output: output, err: err}
 	for _, record := range logs.Records() {
-		switch record.Message {
-		case "Searched semantic index":
-			attrs := testLogAttrs(record)
-			run.backends = append(run.backends, fmt.Sprint(attrs["backend"]))
-			if saturated, ok := attrs["saturated_shards"].(int64); ok {
-				run.saturated += saturated
-			}
-		case "Filtered USearch search failed; using exact vectors",
-			"USearch semantic search failed; using exact vectors":
-			run.fallback = true
+		if record.Message == "Searched semantic index" {
+			run.backends = append(run.backends, fmt.Sprint(testLogAttrs(record)["backend"]))
 		}
 	}
 	slices.Sort(run.backends)
@@ -308,10 +276,10 @@ func e2eRouteJoin(root string, rels ...string) []string {
 }
 
 // e2eRouteFiles returns the slash path that format gives for each number
-// from first to last, by step.
-func e2eRouteFiles(format string, first, last, step int) []string {
+// from first to last.
+func e2eRouteFiles(format string, first, last int) []string {
 	var files []string
-	for number := first; number <= last; number += step {
+	for number := first; number <= last; number++ {
 		files = append(files, fmt.Sprintf(format, number))
 	}
 	return files
@@ -329,9 +297,9 @@ type e2eRouteCase struct {
 	want     []string
 }
 
-// e2eRouteVerify checks one vector search against want. It checks the route,
-// that no USearch call failed over to exact vectors, and that the result set
-// equals want. The model must score only files that the output shows.
+// e2eRouteVerify checks one vector search against want. It checks the route
+// and that the result set equals want. The model must score only files that
+// the output shows.
 func e2eRouteVerify(t *testing.T, run e2eRouteRun, want, backends []string) {
 	t.Helper()
 	if len(want) == 0 {
@@ -341,14 +309,11 @@ func e2eRouteVerify(t *testing.T, run e2eRouteRun, want, backends []string) {
 	} else if run.err != nil {
 		t.Fatalf("description: %v\n%s", run.err, run.output)
 	}
-	if run.fallback {
-		t.Fatalf("a USearch call failed over to exact vectors (backends %v)", run.backends)
-	}
 	if !slices.Equal(run.backends, backends) {
 		t.Fatalf("semantic backends %v, want %v", run.backends, backends)
 	}
 	got := headerPaths(run.output)
-	t.Logf("backends %v, saturated shards %d: %d files", run.backends, run.saturated, len(got))
+	t.Logf("backends %v: %d files", run.backends, len(got))
 	if !slices.Equal(got, want) {
 		t.Fatalf("backends %v found %d files, want %d\ngot:  %v\nwant: %v",
 			run.backends, len(got), len(want), got, want)
@@ -411,42 +376,36 @@ func e2eRouteBulk(pkg string, file, funcs int) string {
 // tree/repo. Each small file is one row. Every file holds zqrow for the text
 // oracle and the version mark zqv1. The rows come in path order:
 //
-//	README.md             1 row
-//	dense/d000-d299.py  300 Python rows
-//	few/extra.go          1 Go row
-//	few/f00.go-f19.go    20 Go rows
-//	filler/g0.go-g3.go 1808 Go rows (452 in each file)
-//	tools/t0.rb-t7.rb     8 Ruby rows
+//	README.md            1 row
+//	dense/d00-d11.py    12 Python rows
+//	few/extra.go         1 Go row
+//	few/f00.go-f11.go   12 Go rows
+//	filler/g0.go-g1.go 604 Go rows (302 in each file)
+//	tools/t0.rb-t3.rb    4 Ruby rows
 //
-// It sets GOMAXPROCS (setTestUSearchShardCPUs) so that the 2,138 rows get
-// shards of 2,048 rows. The cut gives two shards. Shard 0 holds README.md,
-// dense/, few/, and filler/g0-g2 (1,678 rows). Shard 1 holds filler/g3.go and
-// tools/ (460 rows). e2eRouteRepoShards checks the row count of each shard and
-// the folders of its rows. The rows are in path order, so the 452 filler rows
-// of shard 1 are the rows of filler/g3.go. A partial selection of up to 256
-// rows takes the direct exact route. A selection takes the shard-exact route
-// when each shard that it reads allows few rows. Few rows is at most 64, or at
-// most a quarter of its rows plus one. Otherwise it takes the filtered USearch
-// route.
+// The test model gives a query two tokens, and a scan worker takes 512
+// row-token pairs (exactSemanticRowSelection). So with the filler rows, two
+// workers share the row list of a filtered scan. The tests of this fixture do
+// not check the filler rows. A row that the split loses fails
+// TestExactSemanticSearchParallelMatchesSerialExpected.
 func e2eRouteRepo(t *testing.T, f *graphFixture) string {
 	t.Helper()
-	setTestUSearchShardCPUs(t, 2_138, 2_048)
 	repo := f.GitRepo("tree/repo", "README.md", "zqrow readme zqv1\n")
-	for index := range 20 {
+	for index := range 12 {
 		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("few/f%02d.go", index)),
 			fmt.Sprintf("package few\n// zqrow few %02d zqv1\n", index))
 	}
 	writeFixtureFile(t, filepath.Join(repo, "few/extra.go"), "package few\n// zqrow few extra zqv1\n")
-	for index := range 300 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("dense/d%03d.py", index)),
-			fmt.Sprintf("# zqrow dense %03d zqv1\n", index))
+	for index := range 12 {
+		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("dense/d%02d.py", index)),
+			fmt.Sprintf("# zqrow dense %02d zqv1\n", index))
 	}
-	for index := range 8 {
+	for index := range 4 {
 		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("tools/t%d.rb", index)),
 			fmt.Sprintf("# zqrow tool %d zqv1\n", index))
 	}
-	for index := range 4 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("filler/g%d.go", index)), e2eRouteBulk("filler", index, 450))
+	for index := range 2 {
+		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("filler/g%d.go", index)), e2eRouteBulk("filler", index, 300))
 	}
 	gitRunIn(t, repo, "add", ".")
 	gitRunIn(t, repo, "commit", "-q", "-m", "routes")
@@ -462,10 +421,10 @@ type e2eRouteRepoFiles struct {
 // newE2ERouteRepoFiles returns the files that e2eRouteRepo commits.
 func newE2ERouteRepoFiles() e2eRouteRepoFiles {
 	return e2eRouteRepoFiles{
-		dense:  e2eRouteFiles("dense/d%03d.py", 0, 299, 1),
-		few:    slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 0, 19, 1)),
-		filler: e2eRouteFiles("filler/g%d.go", 0, 3, 1),
-		tools:  e2eRouteFiles("tools/t%d.rb", 0, 7, 1),
+		dense:  e2eRouteFiles("dense/d%02d.py", 0, 11),
+		few:    slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 0, 11)),
+		filler: e2eRouteFiles("filler/g%d.go", 0, 1),
+		tools:  e2eRouteFiles("tools/t%d.rb", 0, 3),
 	}
 }
 
@@ -474,32 +433,15 @@ func (files e2eRouteRepoFiles) all() []string {
 	return slices.Concat([]string{"README.md"}, files.dense, files.few, files.filler, files.tools)
 }
 
-// e2eRouteRepoShards checks the shards of the e2eRouteRepo build, the one
-// semantic generation of the test's cache, and returns their count. The shards
-// hold 1,678 and 460 rows. README.md, dense/ and few/ are in shard 0, filler/
-// in both, and tools/ in shard 1.
-func e2eRouteRepoShards(t *testing.T) int {
-	t.Helper()
-	rows, shards := e2eRouteShards(t)
-	if !slices.Equal(rows, []uint64{1_678, 460}) || !slices.Equal(shards["."], []int{0}) ||
-		!slices.Equal(shards["dense"], []int{0}) || !slices.Equal(shards["few"], []int{0}) ||
-		!slices.Equal(shards["filler"], []int{0, 1}) || !slices.Equal(shards["tools"], []int{1}) {
-		t.Fatalf("the route repository has shards of %v rows and shard map %v, want 1,678 and 460 rows, "+
-			"README.md, dense/ and few/ in shard 0, filler/ in both, and tools/ in shard 1", rows, shards)
-	}
-	return len(rows)
-}
-
-// TestE2ERouteMaskKindsTakeEveryRoute runs each kind of mask on the committed
+// TestE2ERouteMaskKindsTakeEveryRoute runs each kind of filter on the committed
 // rows of a Git node: file:, -file:, lang:, a path-operand scope, and a
-// combination. Each kind takes the direct exact route, the shard-exact route,
-// and the filtered USearch route. It also runs the unfiltered routes of the
-// Git node and a folder node. Then it runs a filter that keeps every row, one
-// that keeps no row, and two nodes together. The model accepts every row, so
-// each route must print exactly the files that the case lists. The
-// lexical-only search with the same filters must print them too. The model
-// scores only files that show, and the two-node result is the union of the
-// one-node results.
+// combination. Each kind reads exactly the rows that the filter keeps
+// (filtered-exact). It also runs the unfiltered route of the Git node and of a
+// folder node. Then it runs a filter that keeps every row, one that keeps no
+// row, and two nodes together. The model accepts every row, so each route must
+// print exactly the files that the case lists. The lexical-only search with the
+// same filters must print them too. The model scores only files that show, and
+// the two-node result is the union of the one-node results.
 func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
@@ -517,30 +459,20 @@ func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
 	notFew := slices.Concat([]string{"README.md"}, files.dense, files.filler, files.tools)
 	// -file:f0 drops few/f00.go to few/f09.go, and no filler file.
-	fewNoF0 := slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 10, 19, 1))
-	looseFiles := e2eRouteJoin(loose, slices.Concat([]string{"extra.go"}, e2eRouteFiles("l%d.go", 0, 5, 1))...)
+	fewNoF0 := slices.Concat([]string{"few/extra.go"}, e2eRouteFiles("few/f%02d.go", 10, 11))
+	looseFiles := e2eRouteJoin(loose, slices.Concat([]string{"extra.go"}, e2eRouteFiles("l%d.go", 0, 5))...)
 	cases := []e2eRouteCase{
 		{"file/filtered-exact", "file:few/", []string{repo}, []string{"filtered-exact"}, at(files.few)},
-		{"file/filtered-shard-exact", "file:dense/", []string{repo}, []string{"filtered-shard-exact"}, at(files.dense)},
-		{"negated-file/filtered-usearch", "-file:few/", []string{repo}, []string{"filtered-usearch"}, at(notFew)},
-		{"lang/filtered-exact", "lang:ruby", []string{repo}, []string{"filtered-exact"}, at(files.tools)},
-		{"lang/filtered-shard-exact", "lang:python", []string{repo}, []string{"filtered-shard-exact"}, at(files.dense)},
-		{"lang/filtered-usearch", "lang:go", []string{repo}, []string{"filtered-usearch"}, at(files.few, files.filler)},
-		{"scope/filtered-exact", "", in("few"), []string{"filtered-exact"}, at(files.few)},
-		{"scope/filtered-shard-exact", "", in("dense"), []string{"filtered-shard-exact"}, at(files.dense)},
-		{"scope/filtered-usearch", "", in("dense", "filler", "tools"), []string{"filtered-usearch"},
+		{"negated-file/filtered-exact", "-file:few/", []string{repo}, []string{"filtered-exact"}, at(notFew)},
+		{"lang/filtered-exact", "lang:python", []string{repo}, []string{"filtered-exact"}, at(files.dense)},
+		{"scope/filtered-exact", "", in("dense", "filler", "tools"), []string{"filtered-exact"},
 			at(files.dense, files.filler, files.tools)},
-		{"combination/filtered-exact", "lang:go -file:f0", in("few"), []string{"filtered-exact"}, at(fewNoF0)},
-		// -file:d29 drops dense/d290.py to dense/d299.py.
-		{"combination/filtered-shard-exact", "lang:python -file:d29", in("dense", "tools"), []string{"filtered-shard-exact"},
-			at(e2eRouteFiles("dense/d%03d.py", 0, 289, 1))},
-		{"combination/filtered-usearch", "lang:go -file:f0", in("few", "filler"), []string{"filtered-usearch"},
+		{"combination/filtered-exact", "lang:go -file:f0", in("few", "filler"), []string{"filtered-exact"},
 			at(fewNoF0, files.filler)},
-		{"no-mask/usearch", "", []string{repo}, []string{"usearch"}, at(files.all())},
-		{"filter-keeps-every-row/usearch", "-file:nomatchzq", []string{repo}, []string{"usearch"}, at(files.all())},
+		{"no-filter/exact", "", []string{repo}, []string{"exact"}, at(files.all())},
+		{"filter-keeps-every-row/exact", "-file:nomatchzq", []string{repo}, []string{"exact"}, at(files.all())},
 		{"filter-keeps-no-row", "file:nomatchzq", []string{repo}, nil, nil},
-		{"folder/no-mask/exact", "", []string{loose}, []string{"exact"}, looseFiles},
-		{"folder/filter-keeps-every-row/exact", "lang:go", []string{loose}, []string{"exact"}, looseFiles},
+		{"folder/no-filter/exact", "", []string{loose}, []string{"exact"}, looseFiles},
 		{"folder/file/filtered-exact", "file:l[0-2]", []string{loose}, []string{"filtered-exact"},
 			e2eRouteJoin(loose, "l0.go", "l1.go", "l2.go")},
 	}
@@ -550,7 +482,6 @@ func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 			if index == 0 {
 				// The first description built the vectors.
 				e2eRouteColdWarm(t, &hybridTestScorer{mode: payloadAccept}, run, "zqalpha zqbeta "+test.filters, test.operands...)
-				e2eRouteRepoShards(t)
 			}
 		})
 	}
@@ -559,7 +490,7 @@ func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 	// union of the one-node results.
 	t.Run("two-nodes", func(t *testing.T) {
 		const filters = "-file:few/"
-		test := e2eRouteCase{"two-nodes", filters, []string{repo, loose}, []string{"exact", "filtered-usearch"},
+		test := e2eRouteCase{"two-nodes", filters, []string{repo, loose}, []string{"exact", "filtered-exact"},
 			slices.Concat(at(notFew), looseFiles)}
 		run := e2eRouteCheck(t, test)
 		var union []string
@@ -578,54 +509,23 @@ func TestE2ERouteMaskKindsTakeEveryRoute(t *testing.T) {
 	})
 }
 
-// TestE2ERouteSaturatedShardGivesEveryAllowedRow searches the route
-// repository with a model that puts every row near the query. Its two USearch
-// shards hold 6,712 and 1,840 near keys, and 6,628 keys of shard 0 stay when
-// -file:few/ drops the few/ files. The query tokens still reach the deepen
-// bound after 1,024 keys, so each shard saturates and every allowed row goes
-// to the exact fine scores. The output must then hold every file that the
-// case lists and no other file, with and without the filter.
-func TestE2ERouteSaturatedShardGivesEveryAllowedRow(t *testing.T) {
-	requireTools(t)
-	f := newGraphFixture(t)
-	repo := e2eRouteRepo(t, f)
-	setTestUserCache(t)
-	e2eRouteChdir(t, f.path("tree"), &repo)
-	files := newE2ERouteRepoFiles()
-	notFew := slices.Concat([]string{"README.md"}, files.dense, files.filler, files.tools)
-	for _, test := range []e2eRouteCase{
-		{"no-mask/usearch", "", []string{repo}, []string{"usearch"}, e2eRouteJoin(repo, files.all()...)},
-		{"negated-file/filtered-usearch", "-file:few/", []string{repo}, []string{"filtered-usearch"}, e2eRouteJoin(repo, notFew...)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			run := e2eRouteCheck(t, test)
-			if count := e2eRouteRepoShards(t); run.saturated != int64(count) {
-				t.Fatalf("saturated shards=%d, want all %d shards", run.saturated, count)
-			}
-		})
-	}
-}
-
-// TestE2ERouteDirtyExclusionTakesEveryRoute makes a Git node dirty in three
-// steps. In each step, the dirty-file exclusion of the base rows alone takes
-// another route: the filtered USearch, the shard-exact, and the direct exact
-// route. The committed rows hold the version mark zqv1, and the edited and
-// untracked files zqv2. The dirty files are three edited files, a deleted
-// file, and two untracked files. Then the test edits the filler files and
-// deletes 80 dense files. The model accepts every row. At each step the output
-// must print the files of the work tree that the case lists, as the
-// lexical-only search does. The model never scores a deleted file or the zqv1
-// text of an edited file, and no edited file shows a zqv1 line.
+// TestE2ERouteDirtyExclusionTakesEveryRoute makes a Git node dirty. The
+// dirty-file exclusion changes the base rows that the scan reads. The
+// committed rows hold the version mark zqv1, and the edited and untracked
+// files zqv2. The dirty files are three edited files, a deleted file, and two
+// untracked files. The model accepts every row. Each case must print the
+// files of the work tree that it lists, as the lexical-only search does. The
+// model never scores a deleted file or the zqv1 text of an edited file, and no
+// edited file shows a zqv1 line.
 func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 	requireTools(t)
 	f := newGraphFixture(t)
 	repo := e2eRouteRepo(t, f)
 	setTestUserCache(t)
 	e2eRouteChdir(t, f.path("tree"), &repo)
-	if run := e2eRouteSearch(t, &hybridTestScorer{mode: payloadAccept}, "zqalpha zqbeta", repo); run.err != nil || !slices.Equal(run.backends, []string{"usearch"}) {
+	if run := e2eRouteSearch(t, &hybridTestScorer{mode: payloadAccept}, "zqalpha zqbeta", repo); run.err != nil || !slices.Equal(run.backends, []string{"exact"}) {
 		t.Fatalf("clean search: err=%v backends=%v", run.err, run.backends)
 	}
-	e2eRouteRepoShards(t)
 
 	writeFixtureFile(t, filepath.Join(repo, "few/f00.go"), "package few\n// zqrow few 00 zqv2\n")
 	if err := os.Remove(filepath.Join(repo, "few/f01.go")); err != nil {
@@ -634,15 +534,15 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(repo, "few/f02.go"), "package few\n// zqrow few 02 zqv2\n")
 	writeFixtureFile(t, filepath.Join(repo, "few/extra.go"), "package few\n// zqrow few extra zqv2\n")
 	writeFixtureFile(t, filepath.Join(repo, "few/u00.go"), "package few\n// zqrow few untracked zqv2\n")
-	writeFixtureFile(t, filepath.Join(repo, "tools/t8.rb"), "# zqrow tool untracked zqv2\n")
+	writeFixtureFile(t, filepath.Join(repo, "tools/t4.rb"), "# zqrow tool untracked zqv2\n")
 	edited := []string{"few/f00.go", "few/f02.go", "few/extra.go"}
 	gone := []string{"few/f01.go"}
 	// The work tree now has no few/f01.go, and it has few/u00.go and
-	// tools/t8.rb.
+	// tools/t4.rb.
 	files := newE2ERouteRepoFiles()
 	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
-	few := slices.Concat([]string{"few/extra.go", "few/f00.go"}, e2eRouteFiles("few/f%02d.go", 2, 19, 1), []string{"few/u00.go"})
-	tools := e2eRouteFiles("tools/t%d.rb", 0, 8, 1)
+	few := slices.Concat([]string{"few/extra.go", "few/f00.go"}, e2eRouteFiles("few/f%02d.go", 2, 11), []string{"few/u00.go"})
+	tools := e2eRouteFiles("tools/t%d.rb", 0, 4)
 	tree := slices.Concat([]string{"README.md"}, files.dense, few, files.filler, tools)
 	check := func(t *testing.T, test e2eRouteCase) e2eRouteRun {
 		t.Helper()
@@ -667,9 +567,9 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 		return run
 	}
 
-	// Four committed files are dirty: 2,134 base rows stay.
+	// Four committed files are dirty: 630 base rows stay.
 	for index, test := range []e2eRouteCase{
-		{"few-dirty/filtered-usearch", "", []string{repo}, []string{"filtered-usearch"}, at(tree)},
+		{"few-dirty/filtered-exact", "", []string{repo}, []string{"filtered-exact"}, at(tree)},
 		{"few-dirty-and-file/filtered-exact", "file:few/", []string{repo}, []string{"filtered-exact"}, at(few)},
 		{"few-dirty-scope-and-lang/filtered-exact", "lang:ruby", e2eRouteJoin(repo, "tools"), []string{"filtered-exact"}, at(tools)},
 	} {
@@ -681,150 +581,19 @@ func TestE2ERouteDirtyExclusionTakesEveryRoute(t *testing.T) {
 			}
 		})
 	}
-
-	// The four filler files are dirty too: 326 base rows stay.
-	for index := range 4 {
-		rel := fmt.Sprintf("filler/g%d.go", index)
-		writeFixtureFile(t, filepath.Join(repo, rel), strings.ReplaceAll(e2eRouteBulk("filler", index, 300), "zqv1", "zqv2"))
-		edited = append(edited, rel)
-	}
-	t.Run("filler-dirty/filtered-shard-exact", func(t *testing.T) {
-		check(t, e2eRouteCase{"", "", []string{repo}, []string{"filtered-shard-exact"}, at(tree)})
-	})
-
-	// 80 dense files are deleted too: 246 base rows stay.
-	for index := range 80 {
-		rel := fmt.Sprintf("dense/d%03d.py", index)
-		if err := os.Remove(filepath.Join(repo, rel)); err != nil {
-			t.Fatal(err)
-		}
-		gone = append(gone, rel)
-	}
-	t.Run("dense-deleted/filtered-exact", func(t *testing.T) {
-		check(t, e2eRouteCase{"", "", []string{repo}, []string{"filtered-exact"},
-			at([]string{"README.md"}, e2eRouteFiles("dense/d%03d.py", 80, 299, 1), few, files.filler, tools)})
-	})
-}
-
-// e2eRouteShards reads the one semantic generation in the test's cache. It
-// returns the row count of each of its USearch shards and, for each directory
-// of its rows, the shards that hold those rows. It checks the fixture, not a
-// result.
-func e2eRouteShards(t *testing.T) ([]uint64, map[string][]int) {
-	t.Helper()
-	root, err := seekUserCacheRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dirs, err := filepath.Glob(filepath.Join(root, "corpora", "*", "index", semanticGenerationPrefix+"*"))
-	if err != nil || len(dirs) != 1 {
-		t.Fatalf("semantic generations %v (err=%v), want one", dirs, err)
-	}
-	manifest, err := readSemanticManifestUnchecked(dirs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	generation, err := openGenerationAt(dirs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = generation.Close() }()
-	shards := make(map[string][]int)
-	for _, row := range generation.rows {
-		shard := slices.IndexFunc(manifest.USearchFiles, func(file semanticUSearchShard) bool {
-			return row.row >= file.Start && row.row < file.Start+file.Rows
-		})
-		dir := path.Dir(row.path)
-		if !slices.Contains(shards[dir], shard) {
-			shards[dir] = append(shards[dir], shard)
-		}
-	}
-	rows := make([]uint64, len(manifest.USearchFiles))
-	for index, file := range manifest.USearchFiles {
-		rows[index] = file.Rows
-	}
-	return rows, shards
-}
-
-// TestE2ERouteFilterInSomeUSearchShards builds a Git node of 4,963 rows on
-// one CPU, which gives shards of semanticUSearchMaxShardRows rows: two shards.
-// The files of a/anear lie in shard 0, and those of b/near in shard 1. Each
-// filter allows rows in some shards only. So the shard plan skips a shard,
-// searches a whole shard with no bitmap, scores a shard directly, or uses the
-// bitmap. The model accepts every row. So each route must print exactly the
-// files that the case lists, and the lexical-only search with the same filter
-// prints them too.
-func TestE2ERouteFilterInSomeUSearchShards(t *testing.T) {
-	requireTools(t)
-	setTestUSearchShardCPUs(t, 4_963, semanticUSearchMaxShardRows)
-	f := newGraphFixture(t)
-	repo := f.GitRepo("tree/repo", "README.md", "zqrow readme\n")
-	for index := range 240 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("a/anear/n%03d.go", index)),
-			fmt.Sprintf("package anear\n// zqrow a near %03d\n", index))
-	}
-	for index := range 10 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("a/bulk%02d.go", index)), e2eRouteBulk("a", index, 400))
-	}
-	for index := range 300 {
-		writeFixtureFile(t, filepath.Join(repo, fmt.Sprintf("b/near/m%03d.go", index)),
-			fmt.Sprintf("package near\n// zqrow b near %03d\n", index))
-	}
-	writeFixtureFile(t, filepath.Join(repo, "b/zfar/z0.go"), e2eRouteBulk("zfar", 0, 400))
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "shards")
-	setTestUserCache(t)
-	e2eRouteChdir(t, f.path("tree"), &repo)
-
-	// Rows: README 1, a/anear 240, a/bulk 4,020 (402 for each file), b/near
-	// 300, b/zfar 402. A file of 402 rows is always an anchor. The cut falls
-	// after a/bulk08.go, the first file after which shard 0 holds 3,840 rows
-	// (15/16 of 4,096). So shard 0 holds rows 0-3,858; shard 1 holds
-	// a/bulk09.go, b/near, and b/zfar: 1,104 rows.
-	anear := e2eRouteFiles("a/anear/n%03d.go", 0, 239, 1)
-	bulk := e2eRouteFiles("a/bulk%02d.go", 0, 9, 1)
-	near := e2eRouteFiles("b/near/m%03d.go", 0, 299, 1)
-	at := func(sets ...[]string) []string { return e2eRouteJoin(repo, slices.Concat(sets...)...) }
-	cold := e2eRouteCheck(t, e2eRouteCase{"", "", []string{repo}, []string{"usearch"},
-		at([]string{"README.md"}, anear, bulk, near, []string{"b/zfar/z0.go"})})
-	e2eRouteColdWarm(t, &hybridTestScorer{mode: payloadAccept}, cold, "zqalpha zqbeta", repo)
-	rows, shards := e2eRouteShards(t)
-	if len(rows) != 2 || !slices.Equal(shards["a/anear"], []int{0}) || !slices.Equal(shards["b/near"], []int{1}) {
-		t.Fatalf("fixture has %d shards and shard map %v, want a/anear in shard 0 and b/near in shard 1", len(rows), shards)
-	}
-	for _, test := range []e2eRouteCase{
-		// Shard 0 has no allowed row; 300 of shard 1's 1,104 rows take the
-		// bitmap search.
-		{"second-shard-only/filtered-usearch", "file:b/near/", []string{repo}, []string{"filtered-usearch"}, at(near)},
-		// 120 rows of shard 0 and 150 rows of shard 1: each at most a
-		// quarter of its shard, so both score directly.
-		{"both-shards-direct/filtered-shard-exact", `file:near/ file:[02468]\.go$`, []string{repo}, []string{"filtered-shard-exact"},
-			at(e2eRouteFiles("a/anear/n%03d.go", 0, 238, 2), e2eRouteFiles("b/near/m%03d.go", 0, 298, 2))},
-		// Shard 0 scores its 240 rows directly; shard 1 takes the bitmap
-		// search.
-		{"direct-and-bitmap/filtered-usearch", "file:near/", []string{repo}, []string{"filtered-usearch"}, at(anear, near)},
-		// Shard 0 is whole, so its search has no bitmap; shard 1 takes the
-		// bitmap search for the 402 rows of a/bulk09.go.
-		{"whole-first-shard/filtered-usearch", "-file:b/", []string{repo}, []string{"filtered-usearch"},
-			at([]string{"README.md"}, anear, bulk)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			e2eRouteCheck(t, test)
-		})
-	}
 }
 
 // TestE2ERouteRadiusBoundsEveryRoute gives a folder node and a Git node files
 // near the retrieval radius. Their fine lift is 0.0018 above it (inside) or
 // 0.0018 under it (outside). The lift is the fine cosine minus the
 // empty-document score of the one query token. So a scan that leaves out that
-// score takes the outside files too. All have near coarse vectors, so USearch
-// returns each of them; only the radius tells them apart. The Git node has an
-// inside and an outside file in its committed rows and in its untracked
-// overlay. The model would accept every one of them. On every route the
-// inside files show, and the outside files never reach the model. The test
-// chooses the cosines. It proves the radius cut on each route. It proves
-// neither where real vectors put a file nor that tau or delta are right.
+// score takes the outside files too. The scan reads each of them; only the
+// radius tells them apart. The Git node has an inside and an outside file in
+// its committed rows and in its untracked overlay. The model would accept every
+// one of them. On every route the inside files show, and the outside files
+// never reach the model. The test chooses the cosines. It proves the radius cut
+// on each route. It proves neither where real vectors put a file nor that tau
+// or delta are right.
 func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 	requireTools(t)
 	const margin = 0.0018
@@ -843,11 +612,10 @@ func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 	fold := f.path("tree/fold")
 	writeFixtureFile(t, filepath.Join(fold, "radius/in.go"), "package radius\n// "+inside+" inside\n")
 	writeFixtureFile(t, filepath.Join(fold, "radius/out.go"), "package radius\n// "+outside+" outside\n")
-	writeFixtureFile(t, filepath.Join(fold, "filler/big.go"), e2eRouteBulk("filler", 0, 300))
+	writeFixtureFile(t, filepath.Join(fold, "filler/big.go"), e2eRouteBulk("filler", 0, 4))
 	repo := f.GitRepo("tree/repo", "README.md", "readme\n")
 	writeFixtureFile(t, filepath.Join(repo, "radius/cin.go"), "package radius\n// "+inside+" committed inside\n")
 	writeFixtureFile(t, filepath.Join(repo, "radius/cout.go"), "package radius\n// "+outside+" committed outside\n")
-	writeFixtureFile(t, filepath.Join(repo, "filler/big.go"), e2eRouteBulk("filler", 1, 300))
 	gitRunIn(t, repo, "add", ".")
 	gitRunIn(t, repo, "commit", "-q", "-m", "radius")
 	writeFixtureFile(t, filepath.Join(repo, "radius/uin.go"), "package radius\n// "+inside+" untracked inside\n")
@@ -868,11 +636,11 @@ func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 		backends []string
 		want     []string
 	}{
-		{"folder/usearch", "", []string{fold}, []string{"usearch"}, inFold},
+		{"folder/exact", "", []string{fold}, []string{"exact"}, inFold},
 		{"folder/filtered-exact", "file:radius/", []string{fold}, []string{"filtered-exact"}, inFold},
-		{"git/usearch", "", []string{repo}, []string{"usearch"}, inRepo},
+		{"git/exact", "", []string{repo}, []string{"exact"}, inRepo},
 		{"git/filtered-exact", "file:radius/", []string{repo}, []string{"filtered-exact"}, inRepo},
-		{"two-nodes/usearch", "", []string{fold, repo}, []string{"usearch", "usearch"}, both},
+		{"two-nodes/exact", "", []string{fold, repo}, []string{"exact", "exact"}, both},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			query := strings.TrimSpace("zqalpha zqbeta " + test.filters)
@@ -891,17 +659,20 @@ func TestE2ERouteRadiusBoundsEveryRoute(t *testing.T) {
 }
 
 // TestE2ERouteLongQueryWindowsOnEveryRoute runs a 130-word description. The
-// bundled tokenizer splits it into W query windows (5). e2eRouteModel gives
-// each window one scoring token: window 0 on the first axis, the other windows
-// on the second. The w/b files have their coarse vectors on the second axis
-// and a fine vector on each axis. So only the tokens of windows 1 and up find
-// them in USearch. The w/s files lie on the first axis only. Each row has the
-// fine cosine c, chosen so that c/W < e2eRouteFloor < c. Over the W tokens, a
-// w/b row has a fine MeanMaxSim of about c, in the radius. A w/s row has about
-// c/W, outside it. On every route the long query returns every w/b file and no
-// other file. A two-word description has one window, and on the exact route
-// it returns both kinds. The test chooses the cosines; only the window count
-// comes from the tokenizer.
+// bundled tokenizer splits it into W query windows, 2 or more. e2eRouteModel
+// gives each window one scoring token: window 0 on the first axis, the other
+// windows on the second. The w/b files have a fine vector on each axis. The w/s
+// files lie on the first axis only. Each row has the fine cosine c, chosen so
+// that c/W < e2eRouteFloor < c. Over the W tokens, a w/b row has a fine
+// MeanMaxSim of about c, in the radius. A w/s row has about c/W, outside it. On
+// every route the long query returns every w/b file that its filter keeps, and
+// no other file. A two-word description has one window, and on the
+// filtered-exact route it returns both kinds. The test chooses the cosines;
+// only the window count comes from the tokenizer.
+//
+// Each w file is one row. W is 5 with the bundled tokenizer, so the 321 rows are
+// enough work for three scan workers (exactSemanticRowSelection). So the search
+// with no filter also shows a row that the split between the workers loses.
 func TestE2ERouteLongQueryWindowsOnEveryRoute(t *testing.T) {
 	requireTools(t)
 	model := newE2ERouteModel(t)
@@ -958,8 +729,7 @@ func TestE2ERouteLongQueryWindowsOnEveryRoute(t *testing.T) {
 		backends []string
 		want     []string
 	}{
-		{"long/usearch", long, []string{"usearch"}, e2eRouteJoin(folder, every...)},
-		{"long/filtered-usearch", long + " file:w/", []string{"filtered-usearch"}, e2eRouteJoin(folder, every...)},
+		{"long/exact", long, []string{"exact"}, e2eRouteJoin(folder, every...)},
 		{"long/filtered-exact", long + ` file:w/[bs]0`, []string{"filtered-exact"}, e2eRouteJoin(folder, both...)},
 		{"short/filtered-exact", `zqalpha zqbeta file:w/[bs]0`, []string{"filtered-exact"},
 			e2eRouteJoin(folder, append(slices.Clone(both), first...)...)},
@@ -982,8 +752,10 @@ func TestE2ERouteLongQueryWindowsOnEveryRoute(t *testing.T) {
 // no lexical match has no lexical evidence. So the output must follow the
 // model scores when the vector scores order the files the other way. It must
 // also follow them when all vector scores are equal. The expected order comes
-// from the fixture. The test chooses the scores. It proves the fusion rule
-// for vector-only hits; it proves nothing about the real model's ranking.
+// from the fixture. The first search builds the vectors of rank/ only, so it
+// scans every row of that generation. The test chooses the scores. It proves
+// the fusion rule for vector-only hits; it proves nothing about the real
+// model's ranking.
 func TestE2ERouteModelScoresOrderVectorHits(t *testing.T) {
 	requireTools(t)
 	model := newE2ERouteModel(t)
@@ -1005,14 +777,15 @@ func TestE2ERouteModelScoresOrderVectorHits(t *testing.T) {
 	e2eRouteChdir(t, folder, &folder)
 	for _, test := range []struct {
 		name, filter string
+		backends     []string
 		want         []string
 	}{
-		{"vector-order-reversed", "file:rank/", []string{"rank/r4.go", "rank/r3.go", "rank/r2.go", "rank/r1.go"}},
-		{"vector-scores-equal", "file:tie/", []string{"tie/d.go", "tie/c.go", "tie/b.go", "tie/a.go"}},
+		{"vector-order-reversed", "file:rank/", []string{"exact"}, []string{"rank/r4.go", "rank/r3.go", "rank/r2.go", "rank/r1.go"}},
+		{"vector-scores-equal", "file:tie/", []string{"filtered-exact"}, []string{"tie/d.go", "tie/c.go", "tie/b.go", "tie/a.go"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			run := e2eRouteSearch(t, model, "zqalpha zqbeta "+test.filter, folder)
-			e2eRouteVerify(t, run, e2eRouteJoin(folder, test.want...), []string{"filtered-exact"})
+			e2eRouteVerify(t, run, e2eRouteJoin(folder, test.want...), test.backends)
 			var got []string
 			for _, result := range printedResults(run.output) {
 				rel, err := filepath.Rel(folder, result.path)

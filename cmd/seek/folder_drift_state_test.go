@@ -40,8 +40,8 @@ func TestFolderDrift_NextBuildIndexesTheDrift(t *testing.T) {
 	// second.go makes the next build run, and late.go arrives while that
 	// build waits to publish.
 	writeFileAt(t, folder, "second.go", "package sample\n// forces a rebuild\n")
-	release := holdReadLock(t, plan.cacheDir)
-	_, waiting := captureTestLogsWithSignal(t, slog.LevelWarn, lockWaitReaders, filepath.Join(plan.cacheDir, lockFile))
+	release := holdLock(t, corpusLock, plan.cacheDir, lockShared)
+	_, waiting := signalLockWait(t, slog.LevelWarn, corpusLock, plan.cacheDir, lockExclusive)
 	acted := onLockWait(t, waiting, func() error {
 		return os.WriteFile(filepath.Join(folder, "late.go"), []byte("package sample\n// arrived during the build\n"), 0o644)
 	}, release)
@@ -57,11 +57,11 @@ func TestFolderDrift_NextBuildIndexesTheDrift(t *testing.T) {
 	// The next build indexes the late file as a delta. A delta seeds the
 	// prior shards with hard links, so the base shard stays the same file. A
 	// full rebuild writes a new one.
-	baseBefore := firstShardInfo(t, plan.indexDir)
+	baseBefore := firstShardInfo(t, plan.indexDir, false)
 	if _, err := ensureFolderCorpusFresh(ctx, plan); err != nil {
 		t.Fatalf("next build: %v", err)
 	}
-	baseAfter := firstShardInfo(t, plan.indexDir)
+	baseAfter := firstShardInfo(t, plan.indexDir, false)
 	if !os.SameFile(baseBefore, baseAfter) {
 		t.Fatal("the next build rewrote the base shard, so it was not a delta")
 	}
@@ -79,25 +79,14 @@ func TestFolderDrift_NextBuildIndexesTheDrift(t *testing.T) {
 	}
 }
 
-// firstShardInfo returns the FileInfo of shard 0, which a delta build keeps and
-// a full build replaces. It asks the family scan for the shard number rather
-// than sorting names, so it does not restate the rule of shard names.
-func firstShardInfo(tb testing.TB, indexDir string) os.FileInfo {
-	tb.Helper()
-	scan, err := scanFamily(indexDir)
+// firstShardInfo returns the FileInfo of shard 0 of the committed or the
+// uncommitted family, which a delta build keeps and a full build replaces. The
+// shards of a folder are a committed family.
+func firstShardInfo(t *testing.T, indexDir string, uncommitted bool) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(indexDir, familyShard(t, indexDir, uncommitted, 0).name))
 	if err != nil {
-		tb.Fatalf("scan family in %s: %v", indexDir, err)
+		t.Fatal(err)
 	}
-	for _, member := range scan.members {
-		if !member.shard || !member.numbered || member.num != 0 {
-			continue
-		}
-		info, statErr := os.Stat(filepath.Join(indexDir, member.name))
-		if statErr != nil {
-			tb.Fatalf("stat %s: %v", member.name, statErr)
-		}
-		return info
-	}
-	tb.Fatalf("no shard 0 in %s", indexDir)
-	return nil
+	return info
 }

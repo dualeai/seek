@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
-	"hash"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -45,6 +44,14 @@ const (
 type semanticContentID [sha256.Size]byte
 type semanticUnitID [sha256.Size]byte
 
+// semanticUnit is one row of a semantic generation: one window of a file.
+//
+// NOTE: a generation open makes one 232-byte semanticUnit for each row, and
+// its string fields are pointers. For 204,694 rows that is 47 MB, and the
+// garbage collector scans it: scanObject took 19% of the open profile. A row
+// type with no pointers, such as offsets into the rows.bin buffer, would
+// remove that scan. It changes the row model of the build and of the read, so
+// the owner decides.
 type semanticUnit struct {
 	row          uint64
 	id           semanticUnitID
@@ -264,28 +271,12 @@ func makeSemanticUnitIDBuffered(unit semanticUnit, buffer []byte) (semanticUnitI
 		len(unit.language) + len(unit.symbol)
 	buffer = slices.Grow(buffer[:0], wantBytes)
 	buffer = append(buffer, prefix...)
-	buffer = appendSemanticUnitIDField(buffer, unit.path)
-	buffer = appendSemanticUnitIDField(buffer, unit.contentID[:])
+	buffer = appendKeyField(buffer, unit.path)
+	buffer = appendKeyField(buffer, unit.contentID[:])
 	buffer = binary.LittleEndian.AppendUint64(buffer, unit.start)
 	buffer = binary.LittleEndian.AppendUint64(buffer, unit.end)
 	buffer = append(buffer, byte(unit.kind), byte(unit.parserResult))
-	buffer = appendSemanticUnitIDField(buffer, unit.language)
-	buffer = appendSemanticUnitIDField(buffer, unit.symbol)
+	buffer = appendKeyField(buffer, unit.language)
+	buffer = appendKeyField(buffer, unit.symbol)
 	return semanticUnitID(sha256.Sum256(buffer)), buffer
-}
-
-// appendSemanticUnitIDField appends the little-endian length of value, then
-// value.
-func appendSemanticUnitIDField[T ~string | ~[]byte](buffer []byte, value T) []byte {
-	buffer = binary.LittleEndian.AppendUint64(buffer, uint64(len(value)))
-	return append(buffer, value...)
-}
-
-// writeSemanticHashField writes the little-endian length of value, then
-// value. So two lists of fields give the same bytes only when they are equal.
-func writeSemanticHashField(writer hash.Hash, value []byte) {
-	var size [8]byte
-	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-	_, _ = writer.Write(size[:])
-	_, _ = writer.Write(value)
 }

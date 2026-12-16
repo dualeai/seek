@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -27,18 +28,11 @@ const (
 	rootTypeDirectory rootType = "directory"
 	rootTypeFile      rootType = "file"
 
-	// seekIndexGeneration v3 marks the corpora that have the published-family
-	// manifest (.family-v1). A corpus that an older binary built has no
-	// manifest. To treat that as damage would rebuild every corpus on every
-	// machine at once. With a new ID, a binary that writes the manifest meets
-	// only corpora that it built. Two binary versions also do not share one
-	// corpus directory, so one of them does not publish with no manifest on
-	// every other run.
-	seekIndexGeneration = "v3"
-	// seekCacheLayoutVersion changes, once per release, when a state-hash
-	// formula changes. A new binary then never reads a state file that an old
-	// one wrote.
-	seekCacheLayoutVersion    = "v3"
+	// seekIndexGeneration is the version of the corpus format: v3 has the
+	// published-family manifest (.family). It is a part of every corpus ID
+	// (corpusFormatParts), so a change gives every corpus a new folder, which
+	// a new build fills.
+	seekIndexGeneration       = "v3"
 	seekDocumentNamingVersion = "slash-relative-v1"
 )
 
@@ -48,6 +42,25 @@ var zoektCompatibilityVersion = fmt.Sprintf(
 	index.IndexFormatVersion,
 	index.FeatureVersion,
 )
+
+// corpusFormatParts are the format versions and the build options that every
+// corpus ID of this binary holds in its layout key (corpusLayoutKey). A change
+// of one gives every corpus a new folder, which a new build fills, so no state
+// hash repeats them. The tag of each state hash (gitCorpusStateHash,
+// newFolderStateHasher) changes with its formula. So a new binary never reads a
+// state file that an old formula wrote.
+func corpusFormatParts() []string {
+	return []string{
+		"index_generation", seekIndexGeneration,
+		"document_naming", seekDocumentNamingVersion,
+		"zoekt_compatibility", zoektCompatibilityVersion,
+		"ctags_must_succeed", "true",
+		// TrigramMax always equals SizeMax (indexBuildOptions), so size_max
+		// covers both.
+		"size_max", strconv.FormatInt(documentContentLimit, 10),
+		"shard_max", strconv.Itoa(shardMax),
+	}
+}
 
 // corpusStore is the on-disk place of one corpus: cacheDir holds the state
 // files and locks; indexDir holds the published shards.
@@ -74,7 +87,7 @@ type node struct {
 	// of the unscoped result set that the scope holds.
 	scope query.Q
 	// behavior is the kind's work (nodeKind); nil when the node only names a
-	// cache place, as for the error of a failed Git node (gitNodeError).
+	// cache place, as for a Git corpus plan before scopeGitPlan completes it.
 	behavior nodeKind
 	// folder is the graph expansion's capture of a folder node: its walk
 	// fingerprint and the directories below its root that hold other nodes.
@@ -84,26 +97,28 @@ type node struct {
 	// gitState is the graph expansion's git status of a Git node. Every index
 	// preparation of the command uses it instead of a second status, until a
 	// route sees the tree change.
-	gitState *capturedGitState
+	gitState *capture[repoState]
 }
 
-// capturedGitState is the git status that the graph expansion captured. It
-// serves every preparation of the command until a route sees the tree change.
-type capturedGitState struct {
-	state repoState
+// capture is what the graph expansion read of a node. It serves every
+// preparation of the command until a route sees the tree change.
+type capture[T any] struct {
+	value T
 	stale atomic.Bool
 }
 
-// current returns the capture while no route has seen a change.
-func (c *capturedGitState) current() (repoState, bool) {
+// current returns the value while no route has seen a change; a nil capture
+// has none.
+func (c *capture[T]) current() (T, bool) {
 	if c == nil || c.stale.Load() {
-		return repoState{}, false
+		var zero T
+		return zero, false
 	}
-	return c.state, true
+	return c.value, true
 }
 
 // invalidate marks the capture stale; a nil capture does nothing.
-func (c *capturedGitState) invalidate() {
+func (c *capture[T]) invalidate() {
 	if c != nil {
 		c.stale.Store(true)
 	}
@@ -151,43 +166,42 @@ const (
 	corpusStale
 )
 
-// planCorpora resolves the path operands and expands the graph from them.
-// The caller gives "." when the user gave no path.
-func planCorpora(ctx context.Context, operands []string) ([]node, error) {
+// planGraph resolves the path operands and expands the graph from them. The
+// caller gives "." when the user gave no path. It also gives the operands as
+// the resolve found them: their display form and their regular files. So the
+// display and the unindexed-file warning do not run Abs, Stat and EvalSymlinks
+// again to find them.
+func planGraph(ctx context.Context, operands []string) ([]node, displayOperands, error) {
 	seeds, err := resolveOperands(ctx, operands)
 	if err != nil {
-		return nil, err
+		return nil, displayOperands{}, err
 	}
 	plans, err := expandGraph(ctx, seeds)
 	if err != nil {
-		return nil, err
+		return nil, displayOperands{}, err
 	}
 	// Every node failed, each with its warning: the search has no result.
 	if len(plans) == 0 {
-		return nil, errNoMatch
+		return nil, displayOperands{}, errNoMatch
 	}
-	return plans, nil
+	return plans, seeds.display, nil
 }
 
 // buildGitCorpusPlan gives one physical repository one corpus identity, so
 // every route to it uses one cache directory.
 //
-// The ID part git_committed_backend=native-v1 names the reader of committed
-// content. A corpus that another committed reader built has another ID, so a
-// native delta never extends a shard family that another reader made.
-//
 // The root type is rootTypeWorktree for every on-disk layout: the corpus
 // models the working tree, not the .git layout. The identity is the file
 // identity (dev:ino) of the worktree and of the common directory, never a
 // path. So the typed letter case or a symlink in the path does not change it.
+// The stat of each identity follows symlinks, so neither path needs a resolve
+// first. newCorpusPlan resolves the root once, for its display path.
 func buildGitCorpusPlan(repoDir, commonDir string) (node, error) {
-	root := canonicalCorpusPath(repoDir)
-	commonID, err := filesystemIdentity(canonicalCorpusPath(commonDir))
+	commonID, err := filesystemIdentity(commonDir)
 	if err != nil {
 		return node{}, fmt.Errorf("stat git common dir: %w", err)
 	}
-	return newCorpusPlan(corpusKindGit, rootTypeWorktree, root,
-		"git_common_dir", commonID, "git_committed_backend", "native-v1")
+	return newCorpusPlan(corpusKindGit, rootTypeWorktree, repoDir, "git_common_dir", commonID)
 }
 
 // planFolderCorpus plans a folder node: a directory or a single file.
@@ -210,10 +224,9 @@ func planFolderCorpus(root string, info os.FileInfo) (node, error) {
 	return plan, nil
 }
 
-// newCorpusPlan gives the node of one corpus. Its ID hashes the kind, the root
-// type, the root's file identity, the format versions, the build options
-// (indexOptionsHash), and extraIDParts. A stat error of the root names the
-// kind.
+// newCorpusPlan gives the node of one corpus. Its ID is the layout key of kind
+// (corpusLayoutKey), then a hash of the kind, the root type, the root's file
+// identity, and extraIDParts. A stat error of the root names the kind.
 func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...string) (node, error) {
 	cacheRoot, err := seekUserCacheRoot()
 	if err != nil {
@@ -228,19 +241,13 @@ func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...st
 
 	// The root identity (dev:ino) names the corpus; the root path is for
 	// display only.
-	idParts := []string{
+	idParts := append([]string{
 		"kind", string(kind),
 		"root_type", string(rt),
 		"root_identity", rootID,
-		"index_generation", seekIndexGeneration,
-		"cache_layout", seekCacheLayoutVersion,
-		"document_naming", seekDocumentNamingVersion,
-		"zoekt_compatibility", zoektCompatibilityVersion,
-		"index_options", indexOptionsHash(),
-	}
-	idParts = append(idParts, extraIDParts...)
-	id := newCorpusID(idParts...)
-	cacheDir := filepath.Join(cacheRoot, corporaDir, string(id))
+	}, extraIDParts...)
+	id := newCorpusID(kind, idParts...)
+	cacheDir := corpusCacheDir(cacheRoot, id)
 	return node{
 		id:          id,
 		kind:        kind,
@@ -248,27 +255,8 @@ func newCorpusPlan(kind corpusKind, rt rootType, root string, extraIDParts ...st
 		root:        root,
 		displayRoot: root,
 		cacheDir:    cacheDir,
-		indexDir:    filepath.Join(cacheDir, corpusIndexDir),
+		indexDir:    corpusIndexDirOf(cacheDir),
 	}, nil
-}
-
-// planGitCorpus plans a Git node. operands are the paths that the search
-// covers; none, or the work-tree root, covers the whole node.
-func planGitCorpus(paths gitPaths, operands []gitScopeOperand) (node, error) {
-	plan, err := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir)
-	if err != nil {
-		return node{}, err
-	}
-	plan.behavior = &gitNode{paths: paths}
-	if len(operands) == 0 {
-		return plan, nil
-	}
-	// A scoped search reads the combined whole-repo index; the scope applies
-	// at search time.
-	if plan.scope, err = gitScopeQuery(plan.root, operands); err != nil {
-		return node{}, err
-	}
-	return plan, nil
 }
 
 // pathWithin reports whether path is root or a descendant of it (bool-only
@@ -294,8 +282,10 @@ func relWithin(root, path string) (string, bool) {
 func seekUserCacheRoot() (string, error) {
 	// SEEK_CACHE_DIR overrides the default user-cache location.
 	// Benchmarks, tests, and package checks use it for an isolated cache.
-	if dir := os.Getenv("SEEK_CACHE_DIR"); dir != "" {
-		return dir, nil
+	if dir := os.Getenv(envCacheDir); dir != "" {
+		// Git resolves a relative GIT_INDEX_FILE in the work tree, where it
+		// names a missing file: an empty index. So the root is absolute.
+		return filepath.Abs(dir)
 	}
 	dir, err := os.UserCacheDir()
 	if err != nil {
@@ -376,13 +366,15 @@ func (listings dirListings) read(dir string) []os.DirEntry {
 }
 
 // realCaseEntry returns the on-disk name of parent/name, given entries, the
-// listing of parent.
+// listing of parent sorted by name (os.ReadDir). It finds an exact name by a
+// binary search of entries. Then many operands in one large folder do not
+// each scan the whole listing.
 func realCaseEntry(parent, name string, entries []os.DirEntry) string {
 	// First check for an exact on-disk byte name.
-	for _, e := range entries {
-		if e.Name() == name {
-			return name
-		}
+	if _, found := slices.BinarySearchFunc(entries, name, func(e os.DirEntry, name string) int {
+		return strings.Compare(e.Name(), name)
+	}); found {
+		return name
 	}
 	// For a case or normalization mismatch on an insensitive filesystem, find
 	// the same file by device and inode.

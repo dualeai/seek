@@ -68,19 +68,19 @@ func TestCacheKeyIncludesModelInput(t *testing.T) {
 	}
 }
 
-// TestEmbeddingCacheReusesUnchangedFilesAcrossCommits changes 1 of 200 files
-// in a new commit: the next build embeds rows of that file only.
+// TestEmbeddingCacheReusesUnchangedFilesAcrossCommits changes 1 of 130 files
+// in a new commit: the next build embeds rows of that file only. The files give
+// more rows than one batch of the model (semanticModelBatchRows).
 func TestEmbeddingCacheReusesUnchangedFilesAcrossCommits(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "seed.go", "package sample\n// alpha beta seed\n")
-	for i := range 200 {
+	repo := t.TempDir()
+	for i := range 130 {
 		writeFileAt(t, repo, fmt.Sprintf("pkg/f%03d.go", i), fmt.Sprintf("package sample\n// alpha beta file %d\n", i))
 	}
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "files")
+	initGitRepoNoRemoteAt(t, repo, "seed.go", "package sample\n// alpha beta seed\n")
 	t.Chdir(t.TempDir())
-	if first := reuseSearch(t, repo); len(first) < 201 {
+	if first := reuseSearch(t, repo); len(first) < 131 {
 		t.Fatalf("the first build embedded %d rows, want every file", len(first))
 	}
 	writeFileAt(t, repo, "pkg/f100.go", "package sample\n// alpha beta changed file\n")
@@ -120,10 +120,9 @@ func TestOneLineEditReembedsOneUnit(t *testing.T) {
 func TestLinkedWorktreesEmbedNothingNew(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "a.go", "package sample\n// alpha beta one\n")
+	repo := t.TempDir()
 	writeFileAt(t, repo, "b.go", "package sample\n// alpha beta two\n")
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "two")
+	initGitRepoNoRemoteAt(t, repo, "a.go", "package sample\n// alpha beta one\n")
 	t.Chdir(t.TempDir())
 	if first := reuseSearch(t, repo); len(first) == 0 {
 		t.Fatal("the first build embedded nothing")
@@ -170,32 +169,43 @@ func TestRunFolderChangeEmbedsOnlyChangedFile(t *testing.T) {
 
 // TestRowsIntegrityCheckedOnceAtBind builds a generation, then opens it for a
 // search: the open runs no full check of rows.bin. A touched rows.bin runs the
-// full check again.
+// full check again. The manifest holds a wrong digest, so an open that passes
+// ran no full check, and a full check fails.
 func TestRowsIntegrityCheckedOnceAtBind(t *testing.T) {
 	units, embeddings := testSemanticRowsAndVectors(t)
 	dir := filepath.Join(t.TempDir(), "semantic")
 	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head", units, embeddings); err != nil {
 		t.Fatal(err)
 	}
-	open := func() int64 {
-		t.Helper()
-		before := semanticRowsHashed.Load()
-		generation, err := openSemanticGenerationForSearch(dir, "head")
-		if err != nil {
-			t.Fatal(err)
-		}
+	setWrongRowsDigest(t, dir)
+	open := func() error {
+		generation, err := openSemanticGeneration(dir, "head")
 		_ = generation.Close()
-		return semanticRowsHashed.Load() - before
+		return err
 	}
-	if checks := open(); checks != 0 {
-		t.Fatalf("a search open ran %d full checks, want 0", checks)
+	if err := open(); err != nil {
+		t.Fatalf("a search open ran the full check: %v", err)
 	}
 	later := time.Now().Add(time.Minute)
 	if err := os.Chtimes(filepath.Join(dir, semanticRowsFile), later, later); err != nil {
 		t.Fatal(err)
 	}
-	if checks := open(); checks == 0 {
-		t.Fatal("a touched rows.bin opened with no full check")
+	if err := open(); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("a touched rows.bin opened with no full check: err=%v", err)
+	}
+}
+
+// setWrongRowsDigest writes a valid digest that does not match rows.bin into
+// the manifest of dir. rows.bin keeps its stamp.
+func setWrongRowsDigest(t *testing.T, dir string) {
+	t.Helper()
+	manifest, err := readSemanticManifestUnchecked(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.RowsFile.SHA256 = strings.Repeat("0", 2*sha256.Size)
+	if err := writeCacheJSON(dir, semanticManifestFile, manifest); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -218,7 +228,7 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 		documents := make(chan fileContent, 1)
 		documents <- makeFileContent(t, path, content)
 		close(documents)
-		if err := buildSemanticGeneration(t.Context(), dir, "source", embedder, searchResources{},
+		if err := buildSemanticGeneration(t.Context(), dir, "source", embedder, liveSearchResources(),
 			func(context.Context) (<-chan fileContent, func() error) {
 				return documents, func() error { return nil }
 			},
@@ -236,7 +246,7 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 	if !ok {
 		t.Fatal("the reuse index has no rows for the same tail and content")
 	}
-	fresh, err := openSemanticGenerationRows(build(t.TempDir(), path), "source")
+	fresh, err := openSemanticGeneration(build(t.TempDir(), path), "source")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +264,7 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 		if copied[index].reuse == nil {
 			t.Fatalf("row %d names no vectors to copy", index)
 		}
-		if fine, coarse := copied[index].reuse.vectors(); *fine != fresh.vectors[index] || *coarse != fresh.coarse[index] {
+		if *copied[index].reuse.vectors() != fresh.vectors[index] {
 			t.Fatalf("row %d copies other vectors than the fresh build stores for it", index)
 		}
 	}
@@ -266,28 +276,25 @@ func TestFileReuseRowsMatchFreshRows(t *testing.T) {
 func TestBranchSwitchEmbedsNothingNew(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
-	repo := initGitRepo(t, "seed.go", "package sample\n// alpha beta seed\n")
+	repo := t.TempDir()
 	for i := range 20 {
 		writeFileAt(t, repo, fmt.Sprintf("f%02d.go", i), fmt.Sprintf("package sample\n// alpha beta branch a %d\n", i))
 	}
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "a")
-	gitRunIn(t, repo, "branch", "a")
+	initGitRepoNoRemoteAt(t, repo, "seed.go", "package sample\n// alpha beta seed\n")
+	t.Chdir(t.TempDir())
+	if first := reuseSearch(t, repo); len(first) < 21 {
+		t.Fatalf("branch a embedded %d rows", len(first))
+	}
 	gitRunIn(t, repo, "checkout", "-q", "-b", "b")
 	for i := range 5 {
 		writeFileAt(t, repo, fmt.Sprintf("f%02d.go", i), fmt.Sprintf("package sample\n// alpha beta branch b %d\n", i))
 	}
 	gitRunIn(t, repo, "commit", "-q", "-am", "b")
-	t.Chdir(t.TempDir())
-	gitRunIn(t, repo, "checkout", "-q", "a")
-	if first := reuseSearch(t, repo); len(first) < 21 {
-		t.Fatalf("branch a embedded %d rows", len(first))
-	}
-	gitRunIn(t, repo, "checkout", "-q", "b")
 	if second := reuseSearch(t, repo); len(second) != 5 {
 		t.Fatalf("branch b embedded %d rows, want the 5 changed files", len(second))
 	}
-	gitRunIn(t, repo, "checkout", "-q", "a")
+	// Back to branch A, the branch before this one.
+	gitRunIn(t, repo, "checkout", "-q", "-")
 	if third := reuseSearch(t, repo); len(third) != 0 {
 		t.Fatalf("back on branch a the search embedded %v, want nothing", third)
 	}
@@ -354,27 +361,37 @@ func fileRowCount(t *testing.T, dir string) int {
 }
 
 // TestRowsCheckRefreshedAfterAFullCheck touches rows.bin: the next open runs
-// the full check and records it, so the open after that hashes nothing.
+// the full check and records the new stamp. Then the manifest gets a wrong
+// digest, and the open after that still passes: it hashes nothing.
 func TestRowsCheckRefreshedAfterAFullCheck(t *testing.T) {
 	units, embeddings := testSemanticRowsAndVectors(t)
 	dir := filepath.Join(t.TempDir(), "semantic")
 	if _, err := writeTestSemanticGeneration(t.Context(), dir, "head", units, embeddings); err != nil {
 		t.Fatal(err)
 	}
+	rowsPath := filepath.Join(dir, semanticRowsFile)
 	later := time.Now().Add(time.Minute)
-	if err := os.Chtimes(filepath.Join(dir, semanticRowsFile), later, later); err != nil {
+	if err := os.Chtimes(rowsPath, later, later); err != nil {
 		t.Fatal(err)
 	}
-	for index, wantHashed := range []bool{true, false} {
-		before := semanticRowsHashed.Load()
-		generation, err := openSemanticGenerationForSearch(dir, "head")
-		if err != nil {
-			t.Fatal(err)
-		}
+	open := func() error {
+		generation, err := openSemanticGeneration(dir, "head")
 		_ = generation.Close()
-		if hashed := semanticRowsHashed.Load() > before; hashed != wantHashed {
-			t.Fatalf("open %d hashed=%t, want %t", index, hashed, wantHashed)
-		}
+		return err
+	}
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(rowsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest, err := readSemanticManifestUnchecked(dir); err != nil || manifest.RowsCheck != fileStampOf(info) {
+		t.Fatalf("the full check did not record the stamp of rows.bin: err=%v", err)
+	}
+	setWrongRowsDigest(t, dir)
+	if err := open(); err != nil {
+		t.Fatalf("the open after a recorded check ran the full check: %v", err)
 	}
 }
 
@@ -388,10 +405,9 @@ func TestColdFolderReadsNoOtherCorpus(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
 	const name, content = "p/q/r/a.go", "package sample\n// alpha beta one\n"
-	repo := initGitRepo(t, "seed.go", "package sample\n// alpha beta seed\n")
+	repo := t.TempDir()
 	writeFileAt(t, repo, name, content)
-	gitRunIn(t, repo, "add", ".")
-	gitRunIn(t, repo, "commit", "-q", "-m", "tail")
+	initGitRepoNoRemoteAt(t, repo, "seed.go", "package sample\n// alpha beta seed\n")
 	first := t.TempDir()
 	writeFileAt(t, first, name, content)
 	cold := t.TempDir()
@@ -793,10 +809,10 @@ func TestCopiedOrMovedSubfolderReusesTheFolderRows(t *testing.T) {
 }
 
 // TestUnitStoreSegmentsStayFew writes a new version of one file before each
-// of 9 searches. Each bind after the first archives that file's old window,
+// of 5 searches. Each bind after the first archives that file's old window,
 // and the store merges its segments, so it holds few segments. An old version
 // still comes back with no new embedding. One segment per bind would grow the
-// store without end: 8 segments here.
+// store without end: 4 segments here.
 func TestUnitStoreSegmentsStayFew(t *testing.T) {
 	requireTools(t)
 	setTestUserCache(t)
@@ -807,7 +823,7 @@ func TestUnitStoreSegmentsStayFew(t *testing.T) {
 	version := func(n int) string {
 		return fmt.Sprintf("package sample\n// alpha changing version %d\n", n)
 	}
-	for n := range 9 {
+	for n := range 5 {
 		writeFileAt(t, folder, "change.go", version(n))
 		reuseSearch(t, folder)
 	}
@@ -815,11 +831,11 @@ func TestUnitStoreSegmentsStayFew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	segments := semanticUnitsSegments(cacheRoot)
-	if len(segments) == 0 || len(segments) > 4 {
-		t.Fatalf("segments=%d after 8 archives, want 1 to 4 (about log2 of the records)", len(segments))
+	segments, _ := semanticUnitsSegments(cacheRoot)
+	if len(segments) == 0 || len(segments) > 2 {
+		t.Fatalf("segments=%d after 4 archives, want 1 or 2 (about log2 of the records)", len(segments))
 	}
-	writeFileAt(t, folder, "change.go", version(3))
+	writeFileAt(t, folder, "change.go", version(1))
 	if embedded := reuseSearch(t, folder); len(embedded) != 0 {
 		t.Fatalf("an archived version embedded %v again", embedded)
 	}

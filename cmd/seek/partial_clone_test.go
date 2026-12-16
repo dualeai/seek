@@ -40,22 +40,6 @@ func TestPartialCloneIndexesWithoutFetch(t *testing.T) {
 	assertOneMissingBlobWarning(t, logs)
 }
 
-// TestPartialCloneWarnsOncePerCommand runs a descriptive search: the lexical
-// and the semantic build each read the tree, and the command still warns once.
-func TestPartialCloneWarnsOncePerCommand(t *testing.T) {
-	requireTools(t)
-	clone := newPartialClone(t)
-	logs := captureTestLogs(t, slog.LevelWarn)
-	_, scorer, err := stubSearch(t, payloadFar, "zqpartialmarker kept", clone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if scorer.embeds.Load() == 0 {
-		t.Fatal("the semantic build did not run, so the test proves nothing")
-	}
-	assertOneMissingBlobWarning(t, logs)
-}
-
 // TestPartialCloneNeedsNoLazyFetchGit searches a partial clone with a Git
 // that ignores GIT_NO_LAZY_FETCH. No Git command other than git config runs in
 // the clone: Seek skips the node with one warning that gives the version
@@ -166,7 +150,7 @@ func TestPartialCloneBlobArrivesLater(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := readHeadFile(plans[0].cacheDir)
-	generation, err := openSemanticGenerationForSearch(semanticGenerationDir(plans[0].indexDir, head), head)
+	generation, err := openSemanticGeneration(semanticGenerationDir(plans[0].indexDir, head), head)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,9 +163,8 @@ func TestPartialCloneBlobArrivesLater(t *testing.T) {
 	if got := objectChecks(t, func() { lexical(t) }); got != 0 {
 		t.Fatalf("a search with an unchanged object store ran %d object checks", got)
 	}
-	writeFixtureFile(t, filepath.Join(source, "late.txt"), "late\n")
-	gitRunIn(t, source, "add", ".")
-	gitRunIn(t, source, "commit", "-q", "-m", "late")
+	writeFixtureFile(t, filepath.Join(source, "kept.txt"), "late\n")
+	gitRunIn(t, source, "commit", "-qam", "late")
 	gitRunIn(t, clone, "fetch", "-q", "origin")
 	if got := objectChecks(t, func() { lexical(t) }); got != 1 {
 		t.Fatalf("a fetch with no missing blob ran %d object checks, want 1", got)
@@ -197,18 +180,72 @@ func TestPartialCloneBlobArrivesLater(t *testing.T) {
 func newPartialClone(t *testing.T, extra ...string) string {
 	t.Helper()
 	f := newGraphFixture(t)
-	source := f.GitRepo("source", "kept.txt", "zqpartialmarker kept\n")
-	writeFixtureFile(t, filepath.Join(source, "dir", "missing.txt"), "zqpartialmarker missing\n")
+	writeFixtureFile(t, f.path("source/dir/missing.txt"), "zqpartialmarker missing\n")
 	for _, name := range extra {
-		writeFixtureFile(t, filepath.Join(source, name), "zqpartialmarker "+name+"\n")
+		writeFixtureFile(t, filepath.Join(f.path("source"), name), "zqpartialmarker "+name+"\n")
 	}
-	gitRunIn(t, source, "add", ".")
-	gitRunIn(t, source, "commit", "-m", "add a file outside the sparse cone")
+	source := f.GitRepo("source", "kept.txt", "zqpartialmarker kept\n")
 	gitRunIn(t, source, "config", "uploadpack.allowFilter", "true")
 	clone := f.path("clone")
 	gitRunIn(t, f.root, "clone", "--quiet", "--filter=blob:none", "--sparse", "file://"+source, clone)
 	setTestUserCache(t)
 	return clone
+}
+
+// TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs sums the committed
+// blobs of a partial clone that lacks one blob. Without the probe, ls-tree -l
+// prints "BAD" as the size of that blob; with the probe, the batch finds it
+// missing. Both sums count it 0, and so does the sum of a commit range. The
+// estimate writes no missing-blob warning: the build writes it, with the count
+// of its own read. The estimate counts the present blob, so a budget below it
+// stops a cold search before any build, and a large budget lets it run.
+func TestCommittedBytesOfAPartialCloneCountOnlyLocalBlobs(t *testing.T) {
+	requireTools(t)
+	clone := newPartialClone(t)
+	head := gitOutputIn(t, clone, "rev-parse", "HEAD")
+	want := int64(len("zqpartialmarker kept\n"))
+	logs := captureTestLogs(t, slog.LevelWarn)
+	for _, probe := range []bool{false, true} {
+		got, err := committedContentBytes(t.Context(), gitPaths{RepoDir: clone}, head, probe)
+		if err != nil || got != want {
+			t.Errorf("committedContentBytes(probe=%t) = %d, %v; want %d", probe, got, err, want)
+		}
+	}
+	t.Run("cache budget", func(t *testing.T) {
+		captureTestLogs(t, slog.LevelWarn) // the build of the second search warns
+		t.Setenv(envCacheBudget, "1")
+		err := seekRoot(t.Context(), t, nil, "--lexical-only", "zqpartialmarker", clone)
+		if _, ok := errors.AsType[*cacheBudgetError](err); !ok || exitCodeForError(err) != 2 {
+			t.Fatalf("search under a 1-byte budget: %v, want a cache budget error with exit code 2", err)
+		}
+		t.Setenv(envCacheBudget, "1G")
+		if err := seekRoot(t.Context(), t, nil, "--lexical-only", "zqpartialmarker", clone); err != nil {
+			t.Fatalf("search under a 1G budget: %v", err)
+		}
+	})
+	// A commit range that adds a blob outside the sparse cone and changes one
+	// inside it. The fetch brings the trees, and the merge checks out the cone,
+	// which brings its blob. The delta estimate counts only that blob.
+	source := filepath.Join(filepath.Dir(clone), "source")
+	const changed = "zqpartialmarker kept two\n"
+	writeFixtureFile(t, filepath.Join(source, "kept.txt"), changed)
+	writeFixtureFile(t, filepath.Join(source, "dir", "added.txt"), "zqpartialmarker added\n")
+	gitRunIn(t, source, "add", ".")
+	gitRunIn(t, source, "commit", "-m", "change a file in the cone, add one outside it")
+	gitRunIn(t, clone, "fetch", "--quiet", "origin")
+	gitRunIn(t, clone, "merge", "--quiet", "--ff-only", "FETCH_HEAD")
+	next := gitOutputIn(t, clone, "rev-parse", "HEAD")
+	for _, probe := range []bool{false, true} {
+		got, err := committedDeltaBytes(t.Context(), gitPaths{RepoDir: clone}, head, next, probe)
+		if err != nil || got != int64(len(changed)) {
+			t.Errorf("committedDeltaBytes(probe=%t) = %d, %v; want %d", probe, got, err, len(changed))
+		}
+	}
+	for _, record := range logs.Records() {
+		if strings.Contains(record.Message, "missing locally") {
+			t.Errorf("the estimate wrote the missing-blob warning: %q", record.Message)
+		}
+	}
 }
 
 // assertOneMissingBlobWarning fails the test unless logs hold exactly one
@@ -228,10 +265,10 @@ func assertOneMissingBlobWarning(t *testing.T, logs *testLogRecorder) {
 
 // TestPartialCloneBlobArrivesDuringDelta fetches a missing blob after the
 // recheck of a delta build and before its reads. A Git shim runs the fetch
-// when the recheck ends: the first `git cat-file --batch-command` of the
-// delta search. The record keeps the store from before the recheck
-// (buildObjectStoreFingerprint). So the next search sees the change and
-// indexes the content.
+// when the recheck ends: the first `git cat-file --batch-command` after Seek
+// read the object store (`git count-objects`). The record keeps the store from
+// before the recheck (buildObjectStoreFingerprint). So the next search sees the
+// change and indexes the content.
 func TestPartialCloneBlobArrivesDuringDelta(t *testing.T) {
 	requireTools(t)
 	clone := newPartialClone(t)
@@ -253,13 +290,18 @@ func TestPartialCloneBlobArrivesDuringDelta(t *testing.T) {
 	// The shim keeps its stdout open until the fetch ends, so the recheck
 	// reads the end of the cat-file output only after the blob arrived. The
 	// rename of the armed file lets one cat-file run the fetch. The cache
-	// estimate before the build runs `git cat-file --batch`, which the shim
-	// passes on.
+	// estimate runs a cat-file before the store read, so count-objects makes
+	// the armed file.
 	armed := filepath.Join(t.TempDir(), "armed")
 	t.Setenv("SEEK_TEST_ARMED", armed)
 	t.Setenv("SEEK_TEST_CLONE", clone)
 	t.Setenv("SEEK_TEST_OID", gitOutputIn(t, clone, "rev-parse", "HEAD:dir/missing.txt"))
 	installGitShim(t, "case \"$subcommand $*\" in\n"+
+		"count-objects*)\n"+
+		"  \"$SEEK_TEST_REAL_GIT\" \"$@\"\n"+
+		"  status=$?\n"+
+		"  [ -e \"$SEEK_TEST_ARMED.done\" ] || touch \"$SEEK_TEST_ARMED\"\n"+
+		"  exit $status ;;\n"+
 		"cat-file*--batch-command*)\n"+
 		"  if mv \"$SEEK_TEST_ARMED\" \"$SEEK_TEST_ARMED.done\" 2>/dev/null; then\n"+
 		"    \"$SEEK_TEST_REAL_GIT\" \"$@\"\n"+
@@ -269,7 +311,6 @@ func TestPartialCloneBlobArrivesDuringDelta(t *testing.T) {
 		"  fi ;;\n"+
 		"esac\n"+
 		"exec \"$SEEK_TEST_REAL_GIT\" \"$@\"\n")
-	writeFixtureFile(t, armed, "")
 	lexical()
 	if _, err := os.Stat(armed + ".done"); err != nil {
 		t.Fatalf("no cat-file ran the fetch: %v", err)
@@ -283,7 +324,9 @@ func TestPartialCloneBlobArrivesDuringDelta(t *testing.T) {
 // blob arrived, as a kill there would. The publish replaces the generation of
 // HEAD, and each folder of that generation takes no change, so the publish
 // fails. The pending record (writePendingMissingBlobRecord) still names the
-// blob, so the next descriptive search rebuilds the generation.
+// blob, so the next descriptive search rebuilds the generation. In the first,
+// cold search the lexical and the semantic build each read the tree, and the
+// command still warns once about the missing blob.
 func TestPartialCloneSemanticPublishStops(t *testing.T) {
 	requireTools(t)
 	clone := newPartialClone(t)
@@ -307,14 +350,16 @@ func TestPartialCloneSemanticPublishStops(t *testing.T) {
 	rowsHaveArrivedBlob := func() bool {
 		t.Helper()
 		dir, head := generationDir()
-		generation, err := openSemanticGenerationForSearch(dir, head)
+		generation, err := openSemanticGeneration(dir, head)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = generation.Close() }()
 		return slices.ContainsFunc(generation.rows, func(row semanticUnit) bool { return row.path == "dir/missing.txt" })
 	}
+	logs := captureTestLogs(t, slog.LevelWarn)
 	describe()
+	assertOneMissingBlobWarning(t, logs)
 	if rowsHaveArrivedBlob() {
 		t.Fatal("the generation has rows for a missing blob")
 	}

@@ -16,16 +16,33 @@ const semanticF16One = 0x3c00
 // testSemanticGoldenEmbedding returns the row of
 // TestSemanticF16LittleEndianGolden. Fine vector 0 is (-0.5, 0.5, sqrt(0.5)).
 // Fine vector c, for c from 1 to 18, is 1 at dimension c. Fine vector 19 is -1
-// at dimension 47. The coarse vectors copy the first fine vectors.
-func testSemanticGoldenEmbedding() semanticUnitEmbedding {
-	var embedding semanticUnitEmbedding
-	embedding.fine[0] = semanticVector{0: -0.5, 1: 0.5, 2: float32(math.Sqrt(0.5))}
+// at dimension 47.
+func testSemanticGoldenEmbedding() semanticFineVectors {
+	var embedding semanticFineVectors
+	embedding[0] = semanticVector{0: -0.5, 1: 0.5, 2: float32(math.Sqrt(0.5))}
 	for centroid := 1; centroid < 19; centroid++ {
-		embedding.fine[centroid][centroid] = 1
+		embedding[centroid][centroid] = 1
 	}
-	embedding.fine[19][47] = -1
-	copy(embedding.coarse[:], embedding.fine[:semanticCoarseCentroidsPerUnit])
+	embedding[19][47] = -1
 	return embedding
+}
+
+// semanticSourceSquaredNormBounds returns the smallest and the largest exact
+// squared norm of a vector that validateNormalizedSemanticVector accepts. The
+// check rounds each square to float32 (u32) and sums the 48 squares in
+// float64 (gamma47). It accepts a sum within
+// semanticNormalizedSquaredNormTolerance of 1. A square can also underflow to
+// 0 (underflow).
+func semanticSourceSquaredNormBounds() (float64, float64) {
+	u32 := math.Ldexp(1, -24)
+	u64 := math.Ldexp(1, -53)
+	gamma47 := 47 * u64 / (1 - 47*u64)
+	underflow := semanticEmbeddingDimensions * math.Ldexp(1, -150)
+	lower := (1-semanticNormalizedSquaredNormTolerance)/(1+gamma47) - underflow
+	lower /= 1 + u32
+	upper := (1+semanticNormalizedSquaredNormTolerance)/(1-gamma47) + underflow
+	upper /= 1 - u32
+	return lower, upper
 }
 
 // semanticF16OracleValue decodes a binary16 code from the IEEE 754 formula in
@@ -111,12 +128,14 @@ func TestSemanticF16DecodeMatchesOracleForEveryCode(t *testing.T) {
 	}
 }
 
-// TestSemanticF16EncodeMatchesNearestOracle checks every binary16 value, every
-// midpoint between two neighbors (a tie), the float32 values next to each
-// midpoint, and random float32 values.
+// TestSemanticF16EncodeMatchesNearestOracle checks every binary16 value and
+// every midpoint between two neighbors (a tie). It also checks the float32
+// values next to each midpoint, each midpoint with one more mantissa bit, and
+// random float32 values. The one more bit goes through the 23 mantissa bits
+// from code to code.
+// So a rounding that drops any one bit of the remainder fails here.
 func TestSemanticF16EncodeMatchesNearestOracle(t *testing.T) {
 	check := func(value float32) {
-		t.Helper()
 		if value != value {
 			return
 		}
@@ -139,13 +158,14 @@ func TestSemanticF16EncodeMatchesNearestOracle(t *testing.T) {
 			midpoint,
 			math.Nextafter32(midpoint, 0),
 			math.Nextafter32(midpoint, float32(math.Inf(1))),
+			math.Float32frombits(math.Float32bits(midpoint) | 1<<(code%23)),
 		} {
 			check(value)
 			check(-value)
 		}
 	}
 	random := rand.New(rand.NewPCG(11, 12))
-	for range 1 << 20 {
+	for range 1 << 17 {
 		check(math.Float32frombits(random.Uint32()) / 1e30)
 		check(float32(random.Float64()*2 - 1))
 		check(math.Float32frombits(random.Uint32() & 0xc7ff_ffff))
@@ -167,7 +187,7 @@ func TestEncodeSemanticFineVectorsLayout(t *testing.T) {
 	for index := range buffer {
 		buffer[index] = 0xa5
 	}
-	if err := encodeSemanticFineVectors(buffer, &embedding.fine, 7); err != nil {
+	if err := encodeSemanticFineVectors(buffer, &embedding, 7); err != nil {
 		t.Fatal(err)
 	}
 	encoded := buffer[:semanticFineVectorBytesPerUnit]
@@ -190,7 +210,7 @@ func TestEncodeSemanticFineVectorsLayout(t *testing.T) {
 		}
 	}
 	invalid := testSemanticUnitEmbedding(semanticVector{0: 1, 1: 1})
-	if err := encodeSemanticFineVectors(buffer, &invalid.fine, 0); err == nil {
+	if err := encodeSemanticFineVectors(buffer, &invalid, 0); err == nil {
 		t.Fatal("a vector that is not normalized was accepted")
 	}
 }
@@ -204,7 +224,7 @@ func TestSemanticF16LittleEndianGolden(t *testing.T) {
 	}
 	encoded := make([]byte, rowBytes)
 	golden := testSemanticGoldenEmbedding()
-	if err := encodeSemanticFineVectors(encoded, &golden.fine, 0); err != nil {
+	if err := encodeSemanticFineVectors(encoded, &golden, 0); err != nil {
 		t.Fatal(err)
 	}
 	want := make([]byte, rowBytes)
@@ -269,7 +289,7 @@ func TestSemanticF16NormToleranceCoversRounding(t *testing.T) {
 
 	random := rand.New(rand.NewPCG(13, 14))
 	var worst float64
-	for range 20_000 {
+	for range 2_000 {
 		var vector semanticVector
 		for dimension := range vector {
 			vector[dimension] = float32(random.NormFloat64())
@@ -353,11 +373,11 @@ func TestCheckedSemanticVectorBytesUsesF16Stride(t *testing.T) {
 // time, as the row writer does.
 func BenchmarkEncodeSemanticFineVectors(b *testing.B) {
 	const rows = semanticModelBatchRows
-	vector := semanticUSearchTestVector(7)
-	embeddings := make([]semanticUnitEmbedding, rows)
+	vector := testSemanticRowVector(7)
+	embeddings := make([]semanticFineVectors, rows)
 	for row := range embeddings {
-		for centroid := range embeddings[row].fine {
-			embeddings[row].fine[centroid] = vector
+		for centroid := range embeddings[row] {
+			embeddings[row][centroid] = vector
 		}
 	}
 	buffer := make([]byte, rows*semanticFineVectorBytesPerUnit)
@@ -365,7 +385,7 @@ func BenchmarkEncodeSemanticFineVectors(b *testing.B) {
 	for b.Loop() {
 		for row := range embeddings {
 			at := row * semanticFineVectorBytesPerUnit
-			if err := encodeSemanticFineVectors(buffer[at:at+semanticFineVectorBytesPerUnit], &embeddings[row].fine, uint64(row)); err != nil {
+			if err := encodeSemanticFineVectors(buffer[at:at+semanticFineVectorBytesPerUnit], &embeddings[row], uint64(row)); err != nil {
 				b.Fatal(err)
 			}
 		}

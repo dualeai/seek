@@ -128,7 +128,7 @@ func TestResolveOperands(t *testing.T) {
 func TestFailureClasses(t *testing.T) {
 	requireGit(t)
 	f := newGraphFixture(t)
-	repo := f.GitRepo("repo", "a.txt", "a\n")
+	repo := initEmptyGitRepoNoRemoteAt(t, f.path("repo"))
 	missing := f.path("missing")
 	gitDir := filepath.Join(repo, ".git")
 	bare := f.path("bare.git")
@@ -270,7 +270,8 @@ func TestFailureClasses(t *testing.T) {
 			// Git refuses the repository; no folder content shows.
 			name: "dubious owner",
 			setup: func(t *testing.T, f *graphFixture) ([]string, string) {
-				repo := f.GitRepo("owned", ".gitignore", "secret.env\n")
+				repo := initEmptyGitRepoNoRemoteAt(t, f.path("owned"))
+				writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "secret.env\n")
 				writeFixtureFile(t, filepath.Join(repo, "secret.env"), nodeMarker)
 				t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
 				if err := exec.Command("git", "-C", repo, "status").Run(); err == nil {
@@ -283,7 +284,8 @@ func TestFailureClasses(t *testing.T) {
 			// Git is missing: each Git node fails; folder nodes still run.
 			name: "Git missing with an explicit operand",
 			setup: func(t *testing.T, f *graphFixture) ([]string, string) {
-				repo := f.GitRepo("repo-no-git", "a.txt", nodeMarker)
+				repo := initEmptyGitRepoNoRemoteAt(t, f.path("repo-no-git"))
+				writeFixtureFile(t, filepath.Join(repo, "a.txt"), nodeMarker)
 				f.graphFile("plain/b.txt", nodeMarker)
 				t.Setenv("PATH", t.TempDir())
 				return []string{repo, f.path("plain")}, repo
@@ -295,7 +297,8 @@ func TestFailureClasses(t *testing.T) {
 			// never a folder search that shows Git-ignored files.
 			name: "subfolder operand, corrupt index",
 			setup: func(t *testing.T, f *graphFixture) ([]string, string) {
-				repo := f.GitRepo("broken", ".gitignore", "secret.env\n")
+				repo := initEmptyGitRepoNoRemoteAt(t, f.path("broken"))
+				writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "secret.env\n")
 				writeFixtureFile(t, filepath.Join(repo, "sub", "secret.env"), nodeMarker)
 				writeFixtureFile(t, filepath.Join(repo, ".git", "index"), "not an index\n")
 				f.graphFile("plain/c.txt", nodeMarker)
@@ -328,7 +331,8 @@ func TestFailureClasses(t *testing.T) {
 		{
 			name: "subfolder operand, dubious owner",
 			setup: func(t *testing.T, f *graphFixture) ([]string, string) {
-				repo := f.GitRepo("owned", ".gitignore", "secret.env\n")
+				repo := initEmptyGitRepoNoRemoteAt(t, f.path("owned"))
+				writeFixtureFile(t, filepath.Join(repo, ".gitignore"), "secret.env\n")
 				writeFixtureFile(t, filepath.Join(repo, "sub", "secret.env"), nodeMarker)
 				t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
 				if err := exec.Command("git", "-C", repo, "status").Run(); err == nil {
@@ -403,7 +407,8 @@ func TestFailureClasses(t *testing.T) {
 			requireTools(t)
 			f := newGraphFixture(t)
 			f.graphFile("one/a.txt", nodeMarker)
-			repo := f.graphRepo("two", "b.txt", nodeMarker)
+			repo := initEmptyGitRepoNoRemoteAt(t, f.path("two"))
+			f.graphFile("two/b.txt", nodeMarker)
 			setTestUserCache(t)
 			tc.setup(t, f)
 			logs := captureTestLogs(t, slog.LevelWarn)
@@ -515,25 +520,27 @@ func TestFailureClasses(t *testing.T) {
 func TestOperandBelowAStrayGitEntryStaysInItsRepository(t *testing.T) {
 	requireTools(t)
 	const marker = "zqstraysubmarker"
+	f := newGraphFixture(t)
+	writeFixtureFile(t, f.path("repo/sub/tracked.txt"), marker)
+	repo := f.GitRepo("repo", ".gitignore", "sub/secret.env\n")
+	writeFixtureFile(t, filepath.Join(repo, "sub", "secret.env"), marker)
+	gitEntry := filepath.Join(repo, "sub", ".git")
 	for _, tc := range []struct {
 		name  string
-		stray func(t *testing.T, sub string)
+		stray func(t *testing.T)
 	}{
-		{name: "junk file", stray: func(t *testing.T, sub string) {
-			writeFixtureFile(t, filepath.Join(sub, ".git"), "junk text\n")
+		{name: "junk file", stray: func(t *testing.T) {
+			writeFixtureFile(t, gitEntry, "junk text\n")
 		}},
-		{name: "HEAD-only directory", stray: func(t *testing.T, sub string) {
-			writeFixtureFile(t, filepath.Join(sub, ".git", "HEAD"), "ref: refs/heads/main\n")
+		{name: "HEAD-only directory", stray: func(t *testing.T) {
+			writeFixtureFile(t, filepath.Join(gitEntry, "HEAD"), "ref: refs/heads/main\n")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newGraphFixture(t)
-			repo := f.GitRepo("repo", ".gitignore", "sub/secret.env\n")
-			writeFixtureFile(t, filepath.Join(repo, "sub", "tracked.txt"), marker)
-			gitRunIn(t, repo, "add", "sub/tracked.txt")
-			gitRunIn(t, repo, "commit", "-q", "-m", "tracked")
-			writeFixtureFile(t, filepath.Join(repo, "sub", "secret.env"), marker)
-			tc.stray(t, filepath.Join(repo, "sub"))
+			if err := os.RemoveAll(gitEntry); err != nil {
+				t.Fatal(err)
+			}
+			tc.stray(t)
 			setTestUserCache(t)
 			logs := captureTestLogs(t, slog.LevelWarn)
 			out, err := seek(t, "--lexical-only", marker, filepath.Join(repo, "sub"))

@@ -3,14 +3,22 @@ package main
 import (
 	"context"
 	"testing"
-
-	"github.com/sourcegraph/zoekt/query"
 )
+
+// planGitCorpus plans the Git node at paths as the graph expansion does: the
+// corpus plan (buildGitCorpusPlan), then its behavior and scope (scopeGitPlan).
+func planGitCorpus(paths gitPaths, operands []gitScopeOperand) (node, error) {
+	plan, err := buildGitCorpusPlan(paths.RepoDir, paths.CommonDir)
+	if err != nil {
+		return node{}, err
+	}
+	return scopeGitPlan(plan, paths, operands)
+}
 
 // testLexicalSearchExecution is the execution of a --lexical-only search: no
 // model and no vectors.
 func testLexicalSearchExecution() searchExecution {
-	return searchExecution{policy: lexicalOnlySearch}
+	return searchExecution{policy: lexicalOnlySearch, resources: liveSearchResources()}
 }
 
 // testSemanticSearchExecution offers a model to a corpus build, so the build
@@ -21,18 +29,21 @@ func testLexicalSearchExecution() searchExecution {
 // a whole search must not use this.
 func testSemanticSearchExecution(tb testing.TB, factory semanticModelFactory) searchExecution {
 	tb.Helper()
-	future := newSemanticModelFuture(factory)
+	future := newSemanticModelFuture(tb.Context(), factory)
 	tb.Cleanup(func() { _ = future.Close() })
 	return searchExecution{
-		policy: semanticSearch,
-		model:  future,
+		policy:    semanticSearch,
+		model:     future,
+		resources: liveSearchResources(),
 	}
 }
 
 // ensureFolderCorpusFresh brings the folder node at plan up to date with a
-// lexical execution, as a --lexical-only search does before its read.
+// lexical execution. It calls the build entry, not the preparation of a search
+// (folderNode.prepare). So a failed build returns its error, also when shards
+// exist, and a build test sees each failure. A search serves those shards.
 func ensureFolderCorpusFresh(ctx context.Context, plan node) (corpusIndexState, error) {
-	return ensureFolderCorpusFreshWithExecution(ctx, plan, testLexicalSearchExecution())
+	return ensureFolderCorpusFreshWithExecution(ctx, plan, testLexicalSearchExecution(), &semanticDemand{plan: plan})
 }
 
 // runIndexingWithCache builds the Git node of paths into store for state, with
@@ -49,15 +60,16 @@ func runIndexingWithCache(
 	return err
 }
 
-// prepareAndSearchCorpus makes the node at plan current and runs userQ on it
-// with a lexical execution (strictNode).
+// prepareAndSearchCorpus makes the node at plan current and runs qp on it
+// with a lexical execution (strictNode). planQuery gives qp, as for a
+// --lexical-only search.
 func prepareAndSearchCorpus(
 	ctx context.Context,
 	plan node,
-	userQ query.Q,
+	qp queryPlan,
 	config searchConfig,
 ) ([]corpusSearchResult, dirtyFileSet, error) {
-	return strictNode(ctx, plan, queryPlan{strict: userQ}, config, testLexicalSearchExecution())
+	return strictNode(ctx, plan, qp, config, testLexicalSearchExecution())
 }
 
 // ensureGitCorpusFresh runs the node refresh of a search (gitNode.prepare) on

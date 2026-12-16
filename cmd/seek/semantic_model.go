@@ -18,8 +18,8 @@ const (
 // semanticQueryEmbedding holds the token vectors of one query model call: one
 // or more 128-token query windows, row after row. So a long query keeps every
 // token, in up to semanticModelBatchRows - 1 windows, because the last row of
-// the call holds the empty document. The token vectors drive both USearch and
-// LateOn MaxSim.
+// the call holds the empty document. The token vectors drive both the fine
+// scan and the LateOn MaxSim.
 type semanticQueryEmbedding struct {
 	tokens    []float32
 	scoreMask []bool
@@ -42,9 +42,9 @@ func validSemanticQuery(query *semanticQueryEmbedding) bool {
 // and final scoring. Implementations must permit concurrent method calls while
 // the command is active. The production implementation shares one inference
 // session, plus a CPU session for the index build when the first one is sized
-// for one call. Zoekt and USearch stay outside this boundary.
+// for one call. Zoekt and NumKong stay outside this boundary.
 type semanticModel interface {
-	EmbedSemanticUnits(context.Context, []semanticUnit) ([]semanticUnitEmbedding, error)
+	EmbedSemanticUnits(context.Context, []semanticUnit) ([]semanticFineVectors, error)
 	PrepareSemanticQuery(context.Context, string) (*semanticQueryEmbedding, error)
 	ScoresWithSemanticQuery(context.Context, *semanticQueryEmbedding, []rerankDocument) ([]float32, error)
 	// SemanticCallCPUs returns the estimated CPU reservation for one
@@ -68,30 +68,26 @@ func semanticModelCallLimit(cpuLimit, callCPUs int) int {
 	return max(1, (cpuLimit+callCPUs-1)/callCPUs)
 }
 
-type semanticModelResult struct {
-	model semanticModel
-	err   error
-}
-
 // semanticModelFuture owns the model of one command. Index build, semantic
 // query, and final reranking borrow the same model. searchGraph makes the
 // future only when the model stages run, always with a factory, and the model
 // stages are its only users. So no method accepts a nil future or factory.
+// The model and the query build with the command's context (lazy), so a
+// canceled node cannot become the model error of the command.
 type semanticModelFuture struct {
 	factory semanticModelFactory
-	once    sync.Once
-	started atomic.Bool
-	ready   chan struct{}
-	result  semanticModelResult
-
-	queryOnce    sync.Once
-	queryStarted atomic.Bool
-	queryReady   chan struct{}
-	queryText    string
-	queryResult  semanticQueryResult
+	// instance is the model; a field cannot share the name of the model
+	// method.
+	instance  *lazy[semanticModel]
+	query     *lazy[semanticQueryResult]
+	queryText atomic.Pointer[string]
 
 	faultOnce sync.Once
 }
+
+// errSemanticModelClosed is the error of every model or query request of a
+// future after its Close.
+var errSemanticModelClosed = errors.New("the semantic model of the command is closed")
 
 // recordFault records the first provider fault of the command's model and
 // ignores later ones. One bad query fails the vector build, the scans, and the
@@ -107,64 +103,56 @@ func (future *semanticModelFuture) recordFault(err error) {
 	future.faultOnce.Do(func() { rejectLateOnAcceleratedProvider(err.Error()) })
 }
 
-func newSemanticModelFuture(factory semanticModelFactory) *semanticModelFuture {
+// newSemanticModelFuture makes the future of the command whose context is
+// owner.
+func newSemanticModelFuture(owner context.Context, factory semanticModelFactory) *semanticModelFuture {
 	return &semanticModelFuture{
-		factory:    factory,
-		ready:      make(chan struct{}),
-		queryReady: make(chan struct{}),
+		factory:  factory,
+		instance: newLazy[semanticModel](owner, errSemanticModelClosed),
+		query:    newLazy[semanticQueryResult](owner, errSemanticModelClosed),
 	}
 }
 
 type semanticQueryResult struct {
 	model semanticModel
 	query *semanticQueryEmbedding
-	err   error
 }
 
-func (future *semanticModelFuture) start(ctx context.Context) {
-	future.once.Do(func() {
-		future.started.Store(true)
-		go func() {
-			future.result.model, future.result.err = future.factory(ctx)
-			close(future.ready)
-		}()
-	})
-}
+// start begins the model build.
+func (future *semanticModelFuture) start() { future.instance.start(future.factory) }
 
 func (future *semanticModelFuture) model(ctx context.Context) (semanticModel, error) {
-	future.start(ctx)
-	select {
-	case <-future.ready:
-		return future.result.model, future.result.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	return future.instance.get(ctx, future.factory)
+}
+
+// queryBuild gives the build of the prepared query: it waits for the model and
+// prepares query with it.
+func (future *semanticModelFuture) queryBuild(query string) func(context.Context) (semanticQueryResult, error) {
+	return func(owner context.Context) (semanticQueryResult, error) {
+		model, err := future.instance.get(owner, future.factory)
+		if err != nil {
+			return semanticQueryResult{}, err
+		}
+		prepared, err := model.PrepareSemanticQuery(owner, query)
+		return semanticQueryResult{model: model, query: prepared}, err
 	}
 }
 
-// startQuery records ownership before returning so Close waits for query work
-// even when index preparation returns before the query goroutine starts.
-func (future *semanticModelFuture) startQuery(ctx context.Context, query string) {
+// startQuery begins the build of the prepared query and reports whether query
+// is the text of the future. The future prepares one query text: the first
+// text wins, and a call with another text, or with no text, starts nothing.
+// Close waits for a started query even when index preparation returns before
+// the query build starts.
+func (future *semanticModelFuture) startQuery(query string) bool {
 	if query == "" {
-		return
+		return false
 	}
-	future.queryOnce.Do(func() {
-		future.queryText = query
-		future.queryStarted.Store(true)
-		go func() {
-			defer close(future.queryReady)
-			model, err := future.model(ctx)
-			if err != nil {
-				future.queryResult.err = err
-				return
-			}
-			prepared, err := model.PrepareSemanticQuery(ctx, query)
-			future.queryResult = semanticQueryResult{
-				model: model,
-				query: prepared,
-				err:   err,
-			}
-		}()
-	})
+	future.queryText.CompareAndSwap(nil, &query)
+	if *future.queryText.Load() != query {
+		return false
+	}
+	future.query.start(future.queryBuild(query))
+	return true
 }
 
 // prepareQuery waits for the model and the prepared query of the command. The
@@ -174,33 +162,18 @@ func (future *semanticModelFuture) prepareQuery(
 	ctx context.Context,
 	query string,
 ) (semanticModel, *semanticQueryEmbedding, error) {
-	if query == "" {
+	if !future.startQuery(query) {
 		return nil, nil, errRerankUnavailable
 	}
-	future.startQuery(ctx, query)
-	if future.queryText != query {
-		return nil, nil, errRerankUnavailable
-	}
-	select {
-	case <-future.queryReady:
-		return future.queryResult.model, future.queryResult.query, future.queryResult.err
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	}
+	result, err := future.query.get(ctx, future.queryBuild(query))
+	return result.model, result.query, err
 }
 
+// Close waits for a started query, then closes the model. A request after
+// Close gets errSemanticModelClosed.
 func (future *semanticModelFuture) Close() error {
-	if future.queryStarted.Load() {
-		<-future.queryReady
-	}
-	if !future.started.Load() {
-		return nil
-	}
-	<-future.ready
-	if future.result.model == nil {
-		return nil
-	}
-	return future.result.model.Close()
+	_ = future.query.close(nil)
+	return future.instance.close(func(model semanticModel) error { return model.Close() })
 }
 
 type searchExecution struct {
@@ -210,8 +183,10 @@ type searchExecution struct {
 	policy searchPolicy
 	// model is the command's model. It is set only when the model stages run:
 	// for a query that the semanticSearch policy plans with model text. Then
-	// every node builds and binds its vector generation before its read. A Git
-	// node with no commit has no base to build; the overlay adds its files.
+	// every node builds and binds the vectors that its read scans before its
+	// read. For a folder, these are the vectors of the files that the query's
+	// filters can select (semanticDemand). A Git node with no commit has no
+	// base to build; the overlay adds its files.
 	model     *semanticModelFuture
 	resources searchResources
 	// opened records the nodes that the command opened (openNode), for the
@@ -221,6 +196,11 @@ type searchExecution struct {
 	// With no operand, file: filters read node-relative paths and headers
 	// show absolute paths.
 	operands displayOperands
+	// query is the command's query plan, the plan that every read gets. A
+	// folder build reads its filters, so it embeds only the files that the
+	// read can select (semanticDemand). A plan with no filters needs every
+	// file.
+	query queryPlan
 }
 
 // buildsVectors reports whether a node with the commit head builds and binds a
@@ -237,9 +217,21 @@ func (e searchExecution) buildsOverlay(dirty bool) bool {
 	return e.model != nil && dirty
 }
 
-// semanticBuildFailed logs a failed vector build that keeps the text index,
-// and records a provider that produced degenerate output, once per command.
-func semanticBuildFailed(model *semanticModelFuture, message string, err error) {
-	slog.Debug(message, "provider", semanticProviderName(), "error", err)
-	model.recordFault(err)
+// semanticDegraded handles the error of a vector step that keeps the node's
+// text results. It returns false when ctx has ended, and the caller then
+// returns an error. Else it writes one debug line (message, root, provider,
+// error) and passes err to recordFault, which records the first provider fault
+// of the command. A step of no one node (the model stages) passes an empty
+// root, and the line has no root.
+func (e searchExecution) semanticDegraded(ctx context.Context, root, message string, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	attrs := []any{"provider", semanticProviderName(), "error", err}
+	if root != "" {
+		attrs = append([]any{"root", root}, attrs...)
+	}
+	slog.Debug(message, attrs...)
+	e.model.recordFault(err)
+	return true
 }

@@ -108,7 +108,7 @@ func guardWrappedShards(opts index.Options, firstShard int, isolated, later []in
 	for i := first; i < len(isolated); i++ {
 		doc := isolated[i]
 		if wrapped[i] {
-			slog.Debug("Indexing a document by name only: its shard exceeds the Zoekt format", "file", doc.Name)
+			slog.Debug("Indexing a document by name only: its shard exceeds the Zoekt format", "path", doc.Name)
 			doc.Content = nil
 			doc.SkipReason = index.SkipReasonTooLarge
 		}

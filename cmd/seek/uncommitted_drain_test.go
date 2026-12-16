@@ -79,7 +79,8 @@ func TestReadUncommittedCandidates_BoundedDrainOnOversize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, candidates[i].Ino, candidates[i].Mtime = fileInfoIdentity(info)
+		stamp := fileStampOf(info)
+		candidates[i].Ino, candidates[i].Mtime = stamp.Inode, stamp.MtimeNs
 	}
 
 	docs, _, err := readUncommittedCandidates(t.Context(), repoDir, candidates)
